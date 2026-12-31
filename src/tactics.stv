@@ -11,6 +11,7 @@ import lkernel;
 import tac_macro;
 import unify_elab;
 import omega_lin;
+import grind_ring;
 import simp_engine;
 import delab;
 import bignat;
@@ -2947,8 +2948,8 @@ fn split_tac_sequence(s: &[u8]) -> vec.Vec<(usize, usize)> {
     let mut angle: u32 = 0u32;
     let mut saw_nl: bool = false;
     let mut bars: usize = 1000000usize; // the column of the alternatives of this tactic
-    let mut in_dot: bool = false; // behind `<;> ·`: the block goes on after a `;`
-    let mut inline: u32 = 0u32; // terms `have x := v; b` that wait for their `;`
+    let mut in_dot: bool = false;       // behind `<;> ·`: the block goes on after a `;`
+    let mut inline: u32 = 0u32;         // terms `have x := v; b` that wait for their `;`
 
     while i < end0 {
         let ch: u8 = s[i];
@@ -12280,6 +12281,171 @@ fn tac_omega(ts: &mut TacState, ctx: &mut unify_elab.ElabCtx, env: &mut arena_as
     }
 }
 
+rec fn try_grind_leaf(ts: &mut TacState, ctx: &mut unify_elab.ElabCtx, env: &mut arena_ast.Env) -> bool {
+    if ts.goals.len() == 0usize {
+        return true;
+    }
+    let snap = ts_snapshot(ts, ctx, env);
+    if tac_rfl(ts, ctx, env).is_ok() { return true; }
+    ts_restore(ts, ctx, env, snap);
+    let snap = ts_snapshot(ts, ctx, env);
+    if tac_assumption(ts, ctx, env).is_ok() { return true; }
+    ts_restore(ts, ctx, env, snap);
+    let snap = ts_snapshot(ts, ctx, env);
+    if tac_contradiction(ts, ctx, env).is_ok() { return true; }
+    ts_restore(ts, ctx, env, snap);
+    let snap = ts_snapshot(ts, ctx, env);
+    if trivial_parts(ts, ctx, env).is_ok() { return true; }
+    ts_restore(ts, ctx, env, snap);
+
+    let snap = ts_snapshot(ts, ctx, env);
+    let goal_ty: u32 = unify_elab.zonk_expr(ctx, env, ts.goals[0usize].target);
+    let hyps = lkernel.clone_u32_vec(ts.goals[0usize].hyps.as_slice());
+    zonk_hyps(ctx, env, hyps.as_slice());
+    match grind_ring.prove_comm_ring_goal(ctx, env, hyps.as_slice(), goal_ty) {
+        Option.Some(pf) => {
+            if check_pf_ty(env, pf, goal_ty) {
+                ts_close_goal(ts, ctx, env, pf);
+                return true;
+            }
+        }
+        Option.None => {}
+    }
+    ts_restore(ts, ctx, env, snap);
+
+    let snap = ts_snapshot(ts, ctx, env);
+    if tac_omega(ts, ctx, env).is_ok() { return true; }
+    ts_restore(ts, ctx, env, snap);
+    return false;
+}
+
+fn grind_simp_all_args(env: &mut arena_ast.Env, rest: &[u8]) -> vec.Vec<u8> {
+    let mut extras = vec.Vec::<&[u8]>.new();
+    let cand: [&[u8]; 2] = [b"List.getElem?_set", b"List.getElem?_insertIdx"];
+    for i in 0usize..cand.len() {
+        let nm: u32 = arena_ast.parse_dotted_name(env, cand[i]);
+        if olean_io.env_ensure_decl(env, nm).is_some() {
+            extras.push(cand[i]);
+        }
+    }
+    let (a, b) = trim_slice(rest);
+    let tr: &[u8] = &rest[a..b];
+    if tr.len() > 0usize && (tr[0usize] == 91u8 || bytes_util.bytes_starts_with(tr, b"only")) {
+        return bytes_util.clone_bytes(tr);
+    }
+    let mut out = bytes_util.clone_bytes(b"[");
+    for i in 0usize..extras.len() {
+        if i > 0usize { out.extend_from_slice(b", "); }
+        out.extend_from_slice(extras[i]);
+    }
+    out.push(93u8);
+    return if extras.len() > 0usize then out else vec.Vec::<u8>.new();
+}
+
+fn bytes_has(hay: &[u8], needle: &[u8]) -> bool {
+    let n: usize = needle.len();
+    if n == 0usize { return true; }
+    if hay.len() < n { return false; }
+    let mut i: usize = 0usize;
+    while i + n <= hay.len() {
+        if bytes_util.bytes_eq(&hay[i..i + n], needle) {
+            return true;
+        }
+        i = i + 1usize;
+    }
+    return false;
+}
+
+fn grind_find_splittable_hyp(env: &mut arena_ast.Env, hyps: &[u32]) -> Option<vec.Vec<u8>> {
+    for i in 0usize..hyps.len() {
+        let h: u32 = hyps[i];
+        if arena_ast.node(env, h).kind != arena_ast.EK_FVAR {
+            continue;
+        }
+        let fi: usize = arena_ast.node(env, h).a as usize;
+        let ty: u32 = env.fvar_types[fi];
+        let nm: u32 = env.fvar_names[fi];
+        if nm == 0u32 { continue; }
+        let s = arena_ast.pp_expr(env, ty);
+        if bytes_has(s.as_slice(), b"if ")
+            || bytes_has(s.as_slice(), b"ite ")
+            || bytes_has(s.as_slice(), b"dite ")
+            || bytes_has(s.as_slice(), b"cond ")
+            || bytes_has(s.as_slice(), b"match ") {
+            let mut out = vec.Vec::<u8>.new();
+            out.extend_from_slice(b"at ");
+            out.extend_from_slice(arena_ast.name_to_string(env, nm).as_slice());
+            return Option.Some(out);
+        }
+    }
+    return Option.None;
+}
+
+rec fn tac_grind(ts: &mut TacState, ctx: &mut unify_elab.ElabCtx, env: &mut arena_ast.Env, rest: &[u8], depth: u32) -> Result<(), vec.Vec<u8>> {
+    if ts.goals.len() == 0usize {
+        return no_goals_err();
+    }
+    let outer_snap = ts_snapshot(ts, ctx, env);
+    let simp_args = grind_simp_all_args(env, rest);
+    for _round in 0u32..16u32 {
+        if ts.goals.len() == 0usize {
+            return Result.Ok(());
+        }
+        let _ = exec_single_tac(ts, ctx, env, b"try intros", depth + 1u32);
+        if try_grind_leaf(ts, ctx, env) {
+            continue;
+        }
+        let _ = exec_single_tac(ts, ctx, env, b"try subst_vars", depth + 1u32);
+        let _ = exec_single_tac(ts, ctx, env, b"try injections", depth + 1u32);
+        if try_grind_leaf(ts, ctx, env) {
+            continue;
+        }
+        let s_snap = ts_snapshot(ts, ctx, env);
+        let mut s_ok: bool = false;
+        if tac_simp(ts, ctx, env, simp_args.as_slice(), SIMP_ALL).is_ok() {
+            s_ok = true;
+        } else {
+            ts_restore(ts, ctx, env, s_snap);
+            if simp_args.len() > 0usize && tac_simp(ts, ctx, env, b"", SIMP_ALL).is_ok() {
+                s_ok = true;
+            }
+        }
+        if s_ok {
+            if ts.goals.len() == 0usize {
+                return Result.Ok(());
+            }
+            if try_grind_leaf(ts, ctx, env) {
+                continue;
+            }
+        }
+        if ts.goals.len() == 0usize {
+            return Result.Ok(());
+        }
+        let sp_snap = ts_snapshot(ts, ctx, env);
+        if tac_split(ts, ctx, env).is_ok() {
+            continue;
+        }
+        ts_restore(ts, ctx, env, sp_snap);
+        let hyps = lkernel.clone_u32_vec(ts.goals[0usize].hyps.as_slice());
+        match grind_find_splittable_hyp(env, hyps.as_slice()) {
+            Option.Some(at_arg) => {
+                let sph_snap = ts_snapshot(ts, ctx, env);
+                if tac_split_at(ts, ctx, env, at_arg.as_slice()).is_ok() {
+                    continue;
+                }
+                ts_restore(ts, ctx, env, sph_snap);
+            }
+            Option.None => {}
+        }
+        break;
+    }
+    if ts.goals.len() == 0usize {
+        return Result.Ok(());
+    }
+    ts_restore(ts, ctx, env, outer_snap);
+    return Result.Err(bytes_util.clone_bytes(b"grind failed"));
+}
+
 // ---------------------------------------------------------------------------
 // Tactic macro expansion (`env.tactic_macros`)
 // ---------------------------------------------------------------------------
@@ -12481,7 +12647,10 @@ fn ac_sorted(ctx: &mut unify_elab.ElabCtx, env: &mut arena_ast.Env, a: &AcOp, e:
         while at < atoms.len() && atoms[at] < found[i] { at = at + 1usize; }
         atoms.push(0u32);
         let mut j: usize = atoms.len() - 1usize;
-        while j > at { atoms[j] = atoms[j - 1usize]; j = j - 1usize; }
+        while j > at {
+            atoms[j] = atoms[j - 1usize];
+            j = j - 1usize;
+        }
         atoms[at] = found[i];
     }
     let mut neutral = vec.Vec::<u32>.new();
@@ -12505,7 +12674,10 @@ fn ac_sorted(ctx: &mut unify_elab.ElabCtx, env: &mut arena_ast.Env, a: &AcOp, e:
         }
         xs.push(0usize);
         let mut j: usize = xs.len() - 1usize;
-        while j > at { xs[j] = xs[j - 1usize]; j = j - 1usize; }
+        while j > at {
+            xs[j] = xs[j - 1usize];
+            j = j - 1usize;
+        }
         xs[at] = n;
     }
     if xs.len() == 0usize { xs.push(first); }
@@ -14813,6 +14985,7 @@ rec fn exec_single_tac(ts: &mut TacState, ctx: &mut unify_elab.ElabCtx, env: &mu
     if bytes_util.bytes_eq(head, b"sorry") || bytes_util.bytes_eq(head, b"admit") { return tac_exact(ts, ctx, env, b"sorry", false); }
     if bytes_util.bytes_eq(head, b"subst") { return tac_subst(ts, ctx, env, rest); }
     if bytes_util.bytes_eq(head, b"omega") { return tac_omega(ts, ctx, env); }
+    if bytes_util.bytes_eq(head, b"grind") { return tac_grind(ts, ctx, env, rest, depth); }
 
     // `open N in tac`
     if bytes_util.bytes_eq(head, b"open") {

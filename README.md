@@ -7,7 +7,7 @@ An independent checker for [Lean](https://lean-lang.org) 4.37.1 proofs, written 
 ## What it does
 
 - **Checks exports.** `--export` reads a file of [`lean4export`](https://github.com/leanprover/lean4export) 3.1.0 and type-checks every declaration with its own kernel.
-- **Compiles Lean files** (experimental). It elaborates `.lean` files, runs tactics such as `simp`, `omega`, and `rw`, and reads and writes `.olean` files.
+- **Compiles Lean files** (experimental). It elaborates `.lean` files, runs tactics such as `simp`, `omega`, `grind`, and `rw`, and reads and writes `.olean` files.
 - **Builds packages** (experimental). `lake build`, `clean`, `exe`, and `env` for packages with a `lakefile.toml`.
 
 ## Install
@@ -36,7 +36,7 @@ On an Intel i7-10700F, checking Lean's `Std` with everything below it (100,375 d
 
 ## Known limits
 
-- **Many Lean files do not compile yet.** Of 37 files of proofs in Stave's `formal/` that we try, 28 do. `simproc_decl`, `elab`, `macro_rules`, `trace_state`, and most uses of `run_cmd` are missing, and `simp`, `omega`, and unification fail on some proofs that Lean accepts.
+- **Many Lean files do not compile yet.** Of 1,369 files of proofs in Stave's `formal/`, 1,019 do, including all 326 of the IR proof libraries. `simproc_decl`, `elab`, `macro_rules`, `trace_state`, and most uses of `run_cmd` are missing, and `simp`, `omega`, and unification fail on some proofs that Lean accepts.
 - **A few tactics accept more than Lean.** `congr` closes some goals that Lean leaves open. The kernel still checks the finished proof.
 - **Lean cannot always build on modules that barline-lean wrote.** `simp` lemmas, instances, and macros are missing in them. `lake` of the original Lean builds such modules again.
 - **Error messages differ from Lean's**, and there are no linters.

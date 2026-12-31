@@ -1487,6 +1487,7 @@ struct FrontendState {
     last_err: vec.Vec<u8>,
     // First part of the name of this module
     main_root: vec.Vec<u8>,
+    vm: Option<values.Machine>,
 }
 
 fn current_ns_name(env: &mut arena_ast.Env, st: &FrontendState) -> u32 {
@@ -1553,7 +1554,7 @@ fn emit_diag(st: &mut FrontendState, line: u32, col: u32, end_line: u32, end_col
 
 // `#guard e`: `e` has to be a well-typed `Bool`, or a proposition with a decision, that evaluates
 // to `true`. Anything else, also a term that gets stuck, fails.
-fn guard_holds(env: &mut arena_ast.Env, ctx: &mut unify_elab.ElabCtx, e0: u32, init_loaded: bool) -> bool {
+fn guard_holds(env: &mut arena_ast.Env, st: &mut FrontendState, ctx: &mut unify_elab.ElabCtx, e0: u32, init_loaded: bool) -> bool {
     let mut e: u32 = e0;
     let none: [u32; 0] = [];
     let n_bool: u32 = env.n_bool;
@@ -1573,7 +1574,7 @@ fn guard_holds(env: &mut arena_ast.Env, ctx: &mut unify_elab.ElabCtx, e0: u32, i
     }
     if init_loaded {
         // Lean runs it as a program
-        let r = values.eval_text(env, e);
+        let r = values.eval_text_cached(&mut st.vm, env, e);
         let _ = take_env_err(env);
         match r {
             Result.Ok(s) => { return bytes_util.bytes_eq(s.as_slice(), b"true"); }
@@ -2004,7 +2005,7 @@ fn eval_question(env: &mut arena_ast.Env, st: &mut FrontendState, ctx: &mut unif
         }
     }
     let mut out = vec.Vec::<u8>.new();
-    let r = if is_action then values.run_action(env, prog, &mut out) else values.eval_text(env, prog);
+    let r = if is_action then values.run_action(env, prog, &mut out) else values.eval_text_cached(&mut st.vm, env, prog);
     let _ = take_env_err(env);
     if out.len() > 0usize { answer(st, t, json_out, out.as_slice()); }
     match r {
@@ -2076,7 +2077,7 @@ fn elab_hash_command(env: &mut arena_ast.Env, st: &mut FrontendState, ctx: &mut 
     if bytes_util.bytes_eq(word, b"guard") {
         p.pos = end;
         let Option.Some(e) = elab_question(env, st, ctx, src, toks, p, first, end) else { return; };
-        if !guard_holds(env, ctx, e, true) {
+        if !guard_holds(env, st, ctx, e, true) {
             let mut m = vec.Vec::<u8>.new();
             if env.has_err {
                 m = take_env_err(env);
@@ -9696,7 +9697,9 @@ fn find_measures(env: &mut arena_ast.Env, ctx: &mut unify_elab.ElabCtx, fns: &ve
             let ty: u32 = fv_type(env, x);
             if !lkernel.is_prop(env, ty, 0u32) {
                 env.has_err = false;
-                if ty == nat_type(env) { own.push(x); } else {
+                if ty == nat_type(env) {
+                    own.push(x);
+                } else {
                     match size_of(env, ctx, ty, x) {
                         Option.Some(s) => { own.push(s); }
                         Option.None => {}
@@ -13215,6 +13218,7 @@ pub fn compile_lean_file(
         cmd_failed: false,
         last_err: vec.Vec::<u8>.new(),
         main_root: bytes_util.clone_bytes(if opts.setup.mod_name.len() > 0usize then first_part(opts.setup.mod_name.as_slice()) else b"_stdin"),
+        vm: Option.None,
     };
     env.trust_level = opts.trust_level;
 
@@ -13225,7 +13229,7 @@ pub fn compile_lean_file(
         }
         Result.Err(e) => {
             emit_diag(&mut st, 1u32, 0u32, 1u32, 0u32, 2u32, e.as_slice());
-            let FrontendState.{ file_name: _, line_starts: _, ns_stack: _, scopes: _, vars: _, simp_undo: _, local_insts: _, var_lparams: _, opens: _, auto_implicit: _, max_heartbeats: _, profiler: _, profiler_threshold_ms: _, has_prelude: _, is_module, init_loaded: _, direct_imports, diags, stdout_bytes, has_error: _, cmd_failed: _, last_err: _, main_root: _ } = st;
+            let FrontendState.{ file_name: _, line_starts: _, ns_stack: _, scopes: _, vars: _, simp_undo: _, local_insts: _, var_lparams: _, opens: _, auto_implicit: _, max_heartbeats: _, profiler: _, profiler_threshold_ms: _, has_prelude: _, is_module, init_loaded: _, direct_imports, diags, stdout_bytes, has_error: _, cmd_failed: _, last_err: _, main_root: _, vm: _ } = st;
             return CompileResult.{
                 ok: false,
                 exit_code: 1i32,
@@ -14116,7 +14120,8 @@ pub fn compile_lean_file(
                     let mut e: u32 = 0u32;
                     e = parse_expr(env, src, toks.as_slice(), &mut p);
                     if p.has_err { break; }
-                    if !guard_holds(env, &mut ctx, e, st.init_loaded) {
+                    let init_ok: bool = st.init_loaded;
+                    if !guard_holds(env, &mut st, &mut ctx, e, init_ok) {
                         let msg = if env.has_err then bytes_util.clone_bytes(env.err_msg.as_slice())
                             else bytes_util.clone_bytes(b"expression did not evaluate to 'true'");
                         env.has_err = false;
@@ -14232,7 +14237,7 @@ pub fn compile_lean_file(
                 if st.init_loaded {
                     match eval_meta.run_main_io(env, nm_main, opts.run_args.as_slice(), &mut st.stdout_bytes) {
                         Result.Ok(rc) => {
-                            let FrontendState.{ file_name: _, line_starts: _, ns_stack: _, scopes: _, vars: _, simp_undo: _, local_insts: _, var_lparams: _, opens: _, auto_implicit: _, max_heartbeats: _, profiler: _, profiler_threshold_ms: _, has_prelude: _, is_module, init_loaded: _, direct_imports, diags, stdout_bytes, has_error: _, cmd_failed: _, last_err: _, main_root: _ } = st;
+                            let FrontendState.{ file_name: _, line_starts: _, ns_stack: _, scopes: _, vars: _, simp_undo: _, local_insts: _, var_lparams: _, opens: _, auto_implicit: _, max_heartbeats: _, profiler: _, profiler_threshold_ms: _, has_prelude: _, is_module, init_loaded: _, direct_imports, diags, stdout_bytes, has_error: _, cmd_failed: _, last_err: _, main_root: _, vm: _ } = st;
                             return CompileResult.{
                                 ok: rc == 0i32,
                                 exit_code: rc,
@@ -14261,7 +14266,7 @@ pub fn compile_lean_file(
     }
 
     let ok: bool = !st.has_error;
-    let FrontendState.{ file_name: _, line_starts: _, ns_stack: _, scopes: _, vars: _, simp_undo: _, local_insts: _, var_lparams: _, opens: _, auto_implicit: _, max_heartbeats: _, profiler: _, profiler_threshold_ms: _, has_prelude: _, is_module, init_loaded: _, direct_imports, diags, stdout_bytes, has_error: _, cmd_failed: _, last_err: _, main_root: _ } = st;
+    let FrontendState.{ file_name: _, line_starts: _, ns_stack: _, scopes: _, vars: _, simp_undo: _, local_insts: _, var_lparams: _, opens: _, auto_implicit: _, max_heartbeats: _, profiler: _, profiler_threshold_ms: _, has_prelude: _, is_module, init_loaded: _, direct_imports, diags, stdout_bytes, has_error: _, cmd_failed: _, last_err: _, main_root: _, vm: _ } = st;
     return CompileResult.{
         ok: ok,
         exit_code: if ok then 0i32 else 1i32,

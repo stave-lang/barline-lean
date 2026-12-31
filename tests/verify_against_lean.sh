@@ -10,17 +10,21 @@ SUMMARY=""
 
 BARLINE_ARG=""
 LEAN_BIN=""
+LEAN_SYSROOT_ARG=""
+BARLINE_ONLY=0
 IRCODE="${IRCODE_BIN:-}"
 
 usage() {
   cat <<'EOF'
-Usage: sh tests/verify_against_lean.sh --barline <path/to/barline-lean> [--lean-bin <dir>] [--ircode <path/to/ircode>]
+Usage: sh tests/verify_against_lean.sh --barline <path/to/barline-lean> [--lean-bin <dir>] [--lean-sysroot <dir>] [--barline-only] [--ircode <path/to/ircode>]
 
 Options:
-  --barline <path>   Path to barline-lean executable (required)
-  --lean-bin <dir>   Directory containing lean/lake (default: dirname of `command -v lean`)
-  --ircode <path>    Path to ircode binary (default: $IRCODE_BIN)
-  -h, --help         Show this help message
+  --barline <path>      Path to barline-lean executable (required)
+  --lean-bin <dir>      Directory containing lean/lake (default: dirname of `command -v lean`)
+  --lean-sysroot <dir>  Lean sysroot containing lib/lean/*.olean (default: $LEAN_SYSROOT or parent of --lean-bin)
+  --barline-only        Run gates using barline-lean only (for pull requests)
+  --ircode <path>       Path to ircode binary (default: $IRCODE_BIN)
+  -h, --help            Show this help message
 EOF
 }
 
@@ -160,6 +164,19 @@ while [ $# -gt 0 ]; do
       LEAN_BIN="$2"
       shift 2
       ;;
+    --lean-sysroot)
+      if [ $# -lt 2 ]; then
+        printf 'error: --lean-sysroot requires a directory\n' >&2
+        usage >&2
+        exit 2
+      fi
+      LEAN_SYSROOT_ARG="$2"
+      shift 2
+      ;;
+    --barline-only)
+      BARLINE_ONLY=1
+      shift
+      ;;
     --ircode)
       if [ $# -lt 2 ]; then
         printf 'error: --ircode requires a path\n' >&2
@@ -193,24 +210,45 @@ if [ -z "$BARLINE" ] || [ ! -x "$BARLINE" ]; then
   exit 2
 fi
 
-if [ -z "$LEAN_BIN" ]; then
-  LEAN_CMD="$(command -v lean 2>/dev/null || true)"
-  if [ -z "$LEAN_CMD" ]; then
-    printf 'error: lean not found on PATH; pass --lean-bin <dir>\n' >&2
+if [ "$BARLINE_ONLY" -eq 1 ]; then
+  if [ -n "$LEAN_SYSROOT_ARG" ]; then
+    LEAN_PREFIX="$(resolve_abs "$LEAN_SYSROOT_ARG")"
+  elif [ -n "${LEAN_SYSROOT:-}" ]; then
+    LEAN_PREFIX="$(resolve_abs "$LEAN_SYSROOT")"
+  elif [ -n "$LEAN_BIN" ]; then
+    LEAN_PREFIX="$(dirname "$(resolve_abs "$LEAN_BIN")")"
+  else
+    LEAN_CMD="$(command -v lean 2>/dev/null || true)"
+    if [ -n "$LEAN_CMD" ]; then
+      LEAN_PREFIX="$(dirname "$(dirname "$(resolve_abs "$LEAN_CMD")")")"
+    else
+      LEAN_PREFIX=""
+    fi
+  fi
+  if [ -z "$LEAN_PREFIX" ] || [ ! -d "$LEAN_PREFIX/lib/lean" ]; then
+    printf 'error: lean sysroot lib/lean not found; pass --lean-sysroot <dir>\n' >&2
     exit 2
   fi
-  LEAN_BIN="$(dirname "$LEAN_CMD")"
+else
+  if [ -z "$LEAN_BIN" ]; then
+    LEAN_CMD="$(command -v lean 2>/dev/null || true)"
+    if [ -z "$LEAN_CMD" ]; then
+      printf 'error: lean not found on PATH; pass --lean-bin <dir>\n' >&2
+      exit 2
+    fi
+    LEAN_BIN="$(dirname "$LEAN_CMD")"
+  fi
+  LEAN_BIN="$(resolve_abs "$LEAN_BIN")"
+  if [ -z "$LEAN_BIN" ] || [ ! -x "$LEAN_BIN/lean" ]; then
+    printf 'error: official lean binary not found in %s\n' "$LEAN_BIN" >&2
+    exit 2
+  fi
+  if [ ! -x "$LEAN_BIN/lake" ]; then
+    printf 'error: official lake binary not found in %s\n' "$LEAN_BIN" >&2
+    exit 2
+  fi
+  LEAN_PREFIX="$(dirname "$LEAN_BIN")"
 fi
-LEAN_BIN="$(resolve_abs "$LEAN_BIN")"
-if [ -z "$LEAN_BIN" ] || [ ! -x "$LEAN_BIN/lean" ]; then
-  printf 'error: official lean binary not found in %s\n' "$LEAN_BIN" >&2
-  exit 2
-fi
-if [ ! -x "$LEAN_BIN/lake" ]; then
-  printf 'error: official lake binary not found in %s\n' "$LEAN_BIN" >&2
-  exit 2
-fi
-LEAN_PREFIX="$(dirname "$LEAN_BIN")"
 
 if [ -n "$IRCODE" ]; then
   IRCODE="$(resolve_abs "$IRCODE")"
@@ -229,30 +267,39 @@ ln -s "$BARLINE" "$WORK/dropin/lake"
 printf 'barline-lean cross-verification\n'
 printf '  root:     %s\n' "$ROOT"
 printf '  barline:  %s\n' "$BARLINE"
-printf '  lean-bin: %s\n' "$LEAN_BIN"
+if [ "$BARLINE_ONLY" -eq 1 ]; then
+  printf '  mode:     barline-only\n'
+  printf '  sysroot:  %s\n' "$LEAN_PREFIX"
+else
+  printf '  lean-bin: %s\n' "$LEAN_BIN"
+fi
 printf '  work:     %s\n\n' "$WORK"
 
 # ---------------------------------------------------------------------------
-# Gate 1: Formal IR proofs checked by original Lean/Lake
+# Gate 1: Formal IR proofs checked by original Lean/Lake (skipped in --barline-only)
 # ---------------------------------------------------------------------------
-printf '=== Gate 1: Formal IR proofs checked by original Lean/Lake ===\n'
+if [ "$BARLINE_ONLY" -eq 1 ]; then
+  printf '=== Gate 1: IR extraction drift check ===\n'
+else
+  printf '=== Gate 1: Formal IR proofs checked by original Lean/Lake ===\n'
 
-if "$LEAN_BIN/lake" --dir "$ROOT/formal" build > "$WORK/g1_lake.out" 2> "$WORK/g1_lake.err"; then
-  if "$LEAN_BIN/lake" --dir "$ROOT/formal" env lean "$ROOT/formal/Axioms.lean" > "$WORK/g1_axioms.out" 2> "$WORK/g1_axioms.err"; then
-    cat "$WORK/g1_axioms.out" "$WORK/g1_axioms.err" > "$WORK/g1_axioms.all"
-    if grep -q 'sorryAx' "$WORK/g1_axioms.all"; then
-      record_fail "Gate 1a: formal/ Axioms.lean audit (found sorryAx)"
-      show_tail "$WORK/g1_axioms.all"
+  if "$LEAN_BIN/lake" --dir "$ROOT/formal" build > "$WORK/g1_lake.out" 2> "$WORK/g1_lake.err"; then
+    if "$LEAN_BIN/lake" --dir "$ROOT/formal" env lean "$ROOT/formal/Axioms.lean" > "$WORK/g1_axioms.out" 2> "$WORK/g1_axioms.err"; then
+      cat "$WORK/g1_axioms.out" "$WORK/g1_axioms.err" > "$WORK/g1_axioms.all"
+      if grep -q 'sorryAx' "$WORK/g1_axioms.all"; then
+        record_fail "Gate 1a: formal/ Axioms.lean audit (found sorryAx)"
+        show_tail "$WORK/g1_axioms.all"
+      else
+        record_pass "Gate 1a: formal/ built and Axioms.lean verified by original lake/lean"
+      fi
     else
-      record_pass "Gate 1a: formal/ built and Axioms.lean verified by original lake/lean"
+      record_fail "Gate 1a: formal/ Axioms.lean check failed"
+      show_tail "$WORK/g1_axioms.err"
     fi
   else
-    record_fail "Gate 1a: formal/ Axioms.lean check failed"
-    show_tail "$WORK/g1_axioms.err"
+    record_fail "Gate 1a: original lake --dir formal build failed"
+    show_tail "$WORK/g1_lake.err"
   fi
-else
-  record_fail "Gate 1a: original lake --dir formal build failed"
-  show_tail "$WORK/g1_lake.err"
 fi
 
 STAVE_CMD="${STAVE_BIN:-}"
@@ -327,32 +374,51 @@ fi
 
 G2_LEAN_PATH="$(build_formal_lean_path "$WORK/formal_copy" "$LEAN_PREFIX")"
 if [ "$G2_BUILD_OK" -eq 1 ]; then
-  if LEAN_PATH="$G2_LEAN_PATH" "$LEAN_BIN/lean" "$WORK/formal_copy/Axioms.lean" > "$WORK/g2_audit.out" 2> "$WORK/g2_audit.err"; then
-    cat "$WORK/g2_audit.out" "$WORK/g2_audit.err" > "$WORK/g2_audit.all"
-    if grep -q 'sorryAx' "$WORK/g2_audit.all"; then
-      record_fail "Gate 2b: original lean audit of barline-built Axioms.lean (found sorryAx)"
-      show_tail "$WORK/g2_audit.all"
+  if [ "$BARLINE_ONLY" -eq 1 ]; then
+    if LEAN_SYSROOT="$LEAN_PREFIX" LEAN_PATH="$G2_LEAN_PATH" "$BARLINE" "$WORK/formal_copy/Axioms.lean" > "$WORK/g2_audit.out" 2> "$WORK/g2_audit.err"; then
+      cat "$WORK/g2_audit.out" "$WORK/g2_audit.err" > "$WORK/g2_audit.all"
+      if grep -q 'sorryAx' "$WORK/g2_audit.all"; then
+        record_fail "Gate 2b: barline-lean audit of barline-built Axioms.lean (found sorryAx)"
+        show_tail "$WORK/g2_audit.all"
+      else
+        record_pass "Gate 2b: barline-lean audited barline-built formal/ Axioms.lean"
+      fi
     else
-      record_pass "Gate 2b: original lean audited barline-built formal/ Axioms.lean"
+      record_fail "Gate 2b: barline-lean rejected barline-built formal/ Axioms.lean"
+      show_tail "$WORK/g2_audit.err"
     fi
   else
-    record_fail "Gate 2b: original lean rejected barline-built formal/ Axioms.lean"
-    show_tail "$WORK/g2_audit.err"
-  fi
+    if LEAN_PATH="$G2_LEAN_PATH" "$LEAN_BIN/lean" "$WORK/formal_copy/Axioms.lean" > "$WORK/g2_audit.out" 2> "$WORK/g2_audit.err"; then
+      cat "$WORK/g2_audit.out" "$WORK/g2_audit.err" > "$WORK/g2_audit.all"
+      if grep -q 'sorryAx' "$WORK/g2_audit.all"; then
+        record_fail "Gate 2b: original lean audit of barline-built Axioms.lean (found sorryAx)"
+        show_tail "$WORK/g2_audit.all"
+      else
+        record_pass "Gate 2b: original lean audited barline-built formal/ Axioms.lean"
+      fi
+    else
+      record_fail "Gate 2b: original lean rejected barline-built formal/ Axioms.lean"
+      show_tail "$WORK/g2_audit.err"
+    fi
 
-  if [ -x "$LEAN_BIN/leanchecker" ]; then
-    if PATH="$LEAN_BIN:$PATH" LEAN_PATH="$G2_LEAN_PATH" "$LEAN_BIN/leanchecker" Axioms > "$WORK/g2_chk.out" 2> "$WORK/g2_chk.err"; then
-      record_pass "Gate 2c: leanchecker verified barline-built Axioms"
+    if [ -x "$LEAN_BIN/leanchecker" ]; then
+      if PATH="$LEAN_BIN:$PATH" LEAN_PATH="$G2_LEAN_PATH" "$LEAN_BIN/leanchecker" Axioms > "$WORK/g2_chk.out" 2> "$WORK/g2_chk.err"; then
+        record_pass "Gate 2c: leanchecker verified barline-built Axioms"
+      else
+        record_fail "Gate 2c: leanchecker rejected barline-built Axioms"
+        show_tail "$WORK/g2_chk.err"
+      fi
     else
-      record_fail "Gate 2c: leanchecker rejected barline-built Axioms"
-      show_tail "$WORK/g2_chk.err"
+      record_skip "Gate 2c: leanchecker audit of barline-built Axioms (not checked: leanchecker missing)"
     fi
-  else
-    record_skip "Gate 2c: leanchecker audit of barline-built Axioms (not checked: leanchecker missing)"
   fi
 else
-  record_skip "Gate 2b: original lean audit of barline-built formal/ (skipped: Gate 2a failed)"
-  record_skip "Gate 2c: leanchecker audit of barline-built Axioms (skipped: Gate 2a failed)"
+  if [ "$BARLINE_ONLY" -eq 1 ]; then
+    record_skip "Gate 2b: barline-lean audit of barline-built formal/ (skipped: Gate 2a failed)"
+  else
+    record_skip "Gate 2b: original lean audit of barline-built formal/ (skipped: Gate 2a failed)"
+    record_skip "Gate 2c: leanchecker audit of barline-built Axioms (skipped: Gate 2a failed)"
+  fi
 fi
 
 # ---------------------------------------------------------------------------
@@ -360,114 +426,159 @@ fi
 # ---------------------------------------------------------------------------
 printf '\n=== Gate 3: Bidirectional .olean module interop ===\n'
 
-# Direction A: barline-lean -> original lean
-G3A_OK=0
-if LEAN_SYSROOT="$LEAN_PREFIX" "$WORK/dropin/lean" "$ROOT/tests/valid/OleanProducer.lean" -o "$WORK/interop_a/OleanProducer.olean" > "$WORK/g3a_prod.out" 2> "$WORK/g3a_prod.err"; then
-  if LEAN_PATH="$WORK/interop_a:$LEAN_PREFIX/lib/lean" "$LEAN_BIN/lean" "$ROOT/tests/valid/OleanConsumer.lean" -o "$WORK/interop_a/OleanConsumer.olean" > "$WORK/g3a_cons.out" 2> "$WORK/g3a_cons.err"; then
-    record_pass "Gate 3a: barline-lean OleanProducer.olean -> original lean OleanConsumer.olean"
-    G3A_OK=1
-  else
-    record_fail "Gate 3a: original lean failed consuming barline-lean OleanProducer.olean"
-    show_tail "$WORK/g3a_cons.err"
-  fi
-else
-  record_fail "Gate 3a: barline-lean failed producing OleanProducer.olean"
-  show_tail "$WORK/g3a_prod.err"
-fi
-
-if [ "$G3A_OK" -eq 1 ]; then
-  if [ -x "$LEAN_BIN/leanchecker" ]; then
-    if PATH="$LEAN_BIN:$PATH" LEAN_PATH="$WORK/interop_a:$LEAN_PREFIX/lib/lean" "$LEAN_BIN/leanchecker" OleanConsumer > "$WORK/g3a_chk.out" 2> "$WORK/g3a_chk.err"; then
-      record_pass "Gate 3a-chk: leanchecker verified OleanConsumer (Direction A)"
+if [ "$BARLINE_ONLY" -eq 1 ]; then
+  G3B_OK=0
+  if LEAN_SYSROOT="$LEAN_PREFIX" "$WORK/dropin/lean" "$ROOT/tests/valid/OleanProducer.lean" -o "$WORK/interop_b/OleanProducer.olean" > "$WORK/g3a_prod.out" 2> "$WORK/g3a_prod.err"; then
+    if LEAN_SYSROOT="$LEAN_PREFIX" LEAN_PATH="$WORK/interop_b:$LEAN_PREFIX/lib/lean" "$WORK/dropin/lean" "$ROOT/tests/valid/OleanConsumer.lean" -o "$WORK/interop_b/OleanConsumer.olean" > "$WORK/g3a_cons.out" 2> "$WORK/g3a_cons.err"; then
+      record_pass "Gate 3a: barline-lean OleanProducer.olean -> barline-lean OleanConsumer.olean"
+      G3B_OK=1
     else
-      record_fail "Gate 3a-chk: leanchecker rejected OleanConsumer (Direction A)"
-      show_tail "$WORK/g3a_chk.err"
+      record_fail "Gate 3a: barline-lean failed consuming barline-lean OleanProducer.olean"
+      show_tail "$WORK/g3a_cons.err"
     fi
   else
-    record_skip "Gate 3a-chk: leanchecker Direction A (not checked: leanchecker missing)"
+    record_fail "Gate 3a: barline-lean failed producing OleanProducer.olean"
+    show_tail "$WORK/g3a_prod.err"
   fi
-else
-  record_skip "Gate 3a-chk: leanchecker Direction A (skipped: Gate 3a failed)"
-fi
 
-# Direction B: original lean -> barline-lean -> original lean
-G3B_OK=0
-if "$LEAN_BIN/lean" "$ROOT/tests/valid/OleanProducer.lean" -o "$WORK/interop_b/OleanProducer.olean" > "$WORK/g3b_prod.out" 2> "$WORK/g3b_prod.err"; then
-  if LEAN_SYSROOT="$LEAN_PREFIX" LEAN_PATH="$WORK/interop_b:$LEAN_PREFIX/lib/lean" "$WORK/dropin/lean" "$ROOT/tests/valid/OleanConsumer.lean" -o "$WORK/interop_b/OleanConsumer.olean" > "$WORK/g3b_cons.out" 2> "$WORK/g3b_cons.err"; then
-    record_pass "Gate 3b: original lean OleanProducer.olean -> barline-lean OleanConsumer.olean"
-    G3B_OK=1
-  else
-    record_fail "Gate 3b: barline-lean failed consuming original lean OleanProducer.olean"
-    show_tail "$WORK/g3b_cons.err"
-  fi
-else
-  record_fail "Gate 3b: original lean failed producing OleanProducer.olean"
-  show_tail "$WORK/g3b_prod.err"
-fi
-
-if [ "$G3B_OK" -eq 1 ]; then
-  if [ -x "$LEAN_BIN/leanchecker" ]; then
-    if PATH="$LEAN_BIN:$PATH" LEAN_PATH="$WORK/interop_b:$LEAN_PREFIX/lib/lean" "$LEAN_BIN/leanchecker" OleanConsumer > "$WORK/g3b_chk.out" 2> "$WORK/g3b_chk.err"; then
-      record_pass "Gate 3b-chk: leanchecker verified barline-lean OleanConsumer.olean"
-    else
-      record_fail "Gate 3b-chk: leanchecker rejected barline-lean OleanConsumer.olean"
-      show_tail "$WORK/g3b_chk.err"
-    fi
-  else
-    printf 'import OleanConsumer\n' > "$WORK/check_consumer_b.lean"
-    if LEAN_PATH="$WORK/interop_b:$LEAN_PREFIX/lib/lean" "$LEAN_BIN/lean" "$WORK/check_consumer_b.lean" > "$WORK/g3b_chk.out" 2> "$WORK/g3b_chk.err"; then
-      record_pass "Gate 3b-chk: original lean imported barline-lean OleanConsumer.olean"
-    else
-      record_fail "Gate 3b-chk: original lean failed importing barline-lean OleanConsumer.olean"
-      show_tail "$WORK/g3b_chk.err"
-    fi
-  fi
-else
-  record_skip "Gate 3b-chk: original lean validation of Direction B (skipped: Gate 3b failed)"
-fi
-
-# Direction C: attributes, instances, macros and default arguments of a module, for its importers.
-# Each compiler reads its own files; the source of the first module is out of reach.
-for _who in orig bar; do
-  mkdir -p "$WORK/notes_$_who"
-  if [ "$_who" = orig ]; then _bin="$LEAN_BIN/lean"; else _bin="$BARLINE"; fi
+  mkdir -p "$WORK/notes_bar"
   _rc=0
-  LEAN_SYSROOT="$LEAN_PREFIX" "$_bin" "$ROOT/tests/modules/NotesProducer.lean" -o "$WORK/notes_$_who/NotesProducer.olean" > "$WORK/notes_$_who/p.out" 2>&1 || _rc=$?
+  LEAN_SYSROOT="$LEAN_PREFIX" "$BARLINE" "$ROOT/tests/modules/NotesProducer.lean" -o "$WORK/notes_bar/NotesProducer.olean" > "$WORK/notes_bar/p.out" 2>&1 || _rc=$?
   for _f in NotesConsumer NotesHidden NotesProtected; do
-    cp "$ROOT/tests/modules/$_f.lean" "$WORK/notes_$_who/$_f.lean"
+    cp "$ROOT/tests/modules/$_f.lean" "$WORK/notes_bar/$_f.lean"
     _frc=0
-    (cd "$WORK/notes_$_who" && LEAN_SYSROOT="$LEAN_PREFIX" LEAN_PATH="$WORK/notes_$_who:$LEAN_PREFIX/lib/lean" "$_bin" "$_f.lean") > "$WORK/notes_$_who/$_f.out" 2>&1 || _frc=$?
-    echo "$_f $_frc" >> "$WORK/notes_$_who/rc"
+    (cd "$WORK/notes_bar" && LEAN_SYSROOT="$LEAN_PREFIX" LEAN_PATH="$WORK/notes_bar:$LEAN_PREFIX/lib/lean" "$BARLINE" "$_f.lean") > "$WORK/notes_bar/$_f.out" 2>&1 || _frc=$?
+    echo "$_f $_frc" >> "$WORK/notes_bar/rc"
   done
-  echo "NotesProducer $_rc" >> "$WORK/notes_$_who/rc"
-done
-if [ "$(tr '\n' ' ' < "$WORK/notes_orig/rc")" != "NotesConsumer 0 NotesHidden 1 NotesProtected 1 NotesProducer 0 " ]; then
-  record_fail "Gate 3c: original lean gives $(tr '\n' ' ' < "$WORK/notes_orig/rc")"
-elif ! cmp -s "$WORK/notes_orig/rc" "$WORK/notes_bar/rc"; then
-  record_fail "Gate 3c: barline-lean gives $(tr '\n' ' ' < "$WORK/notes_bar/rc")"
-  show_tail "$WORK/notes_bar/p.out"
-  show_tail "$WORK/notes_bar/NotesConsumer.out"
-elif ! cmp -s "$WORK/notes_orig/NotesConsumer.out" "$WORK/notes_bar/NotesConsumer.out"; then
-  record_fail "Gate 3c: the types that #check prints differ"
-  show_tail "$WORK/notes_bar/NotesConsumer.out"
-else
-  record_pass "Gate 3c: attributes, instances, macros and default arguments reach importing modules"
-fi
-
-# A module of another build of Lean is refused, and so is a changed one of ours
-for _who in orig bar; do
-  mkdir -p "$WORK/otherbuild_$_who"
-  { head -c 40 "$WORK/notes_orig/NotesProducer.olean"; printf 'f'; tail -c +42 "$WORK/notes_orig/NotesProducer.olean"; } > "$WORK/otherbuild_$_who/NotesProducer.olean"
-  if [ "$_who" = orig ]; then _bin="$LEAN_BIN/lean"; else _bin="$BARLINE"; fi
-  _rc=0
-  LEAN_SYSROOT="$LEAN_PREFIX" LEAN_PATH="$WORK/otherbuild_$_who:$LEAN_PREFIX/lib/lean" "$_bin" "$ROOT/tests/modules/NotesConsumer.lean" > "$WORK/otherbuild_$_who/out" 2>&1 || _rc=$?
-  if [ "$_rc" -ne 0 ] && grep -q 'incompatible header' "$WORK/otherbuild_$_who/out"; then
-    record_pass "Gate 3d ($_who): .olean of another Lean build is refused"
+  echo "NotesProducer $_rc" >> "$WORK/notes_bar/rc"
+  if [ "$(tr '\n' ' ' < "$WORK/notes_bar/rc")" != "NotesConsumer 0 NotesHidden 1 NotesProtected 1 NotesProducer 0 " ]; then
+    record_fail "Gate 3c: barline-lean gives $(tr '\n' ' ' < "$WORK/notes_bar/rc")"
+    show_tail "$WORK/notes_bar/p.out"
+    show_tail "$WORK/notes_bar/NotesConsumer.out"
   else
-    record_fail "Gate 3d ($_who): .olean of another Lean build (exit $_rc)"
-    show_tail "$WORK/otherbuild_$_who/out"
+    record_pass "Gate 3c: attributes, instances, macros and default arguments reach importing modules"
   fi
-done
+
+  mkdir -p "$WORK/otherbuild_bar"
+  { head -c 40 "$WORK/notes_bar/NotesProducer.olean"; printf 'f'; tail -c +42 "$WORK/notes_bar/NotesProducer.olean"; } > "$WORK/otherbuild_bar/NotesProducer.olean"
+  _rc=0
+  LEAN_SYSROOT="$LEAN_PREFIX" LEAN_PATH="$WORK/otherbuild_bar:$LEAN_PREFIX/lib/lean" "$BARLINE" "$ROOT/tests/modules/NotesConsumer.lean" > "$WORK/otherbuild_bar/out" 2>&1 || _rc=$?
+  if [ "$_rc" -ne 0 ] && grep -q 'incompatible header' "$WORK/otherbuild_bar/out"; then
+    record_pass "Gate 3d (bar): .olean of another Lean build is refused"
+  else
+    record_fail "Gate 3d (bar): .olean of another Lean build (exit $_rc)"
+    show_tail "$WORK/otherbuild_bar/out"
+  fi
+else
+  # Direction A: barline-lean -> original lean
+  G3A_OK=0
+  if LEAN_SYSROOT="$LEAN_PREFIX" "$WORK/dropin/lean" "$ROOT/tests/valid/OleanProducer.lean" -o "$WORK/interop_a/OleanProducer.olean" > "$WORK/g3a_prod.out" 2> "$WORK/g3a_prod.err"; then
+    if LEAN_PATH="$WORK/interop_a:$LEAN_PREFIX/lib/lean" "$LEAN_BIN/lean" "$ROOT/tests/valid/OleanConsumer.lean" -o "$WORK/interop_a/OleanConsumer.olean" > "$WORK/g3a_cons.out" 2> "$WORK/g3a_cons.err"; then
+      record_pass "Gate 3a: barline-lean OleanProducer.olean -> original lean OleanConsumer.olean"
+      G3A_OK=1
+    else
+      record_fail "Gate 3a: original lean failed consuming barline-lean OleanProducer.olean"
+      show_tail "$WORK/g3a_cons.err"
+    fi
+  else
+    record_fail "Gate 3a: barline-lean failed producing OleanProducer.olean"
+    show_tail "$WORK/g3a_prod.err"
+  fi
+
+  if [ "$G3A_OK" -eq 1 ]; then
+    if [ -x "$LEAN_BIN/leanchecker" ]; then
+      if PATH="$LEAN_BIN:$PATH" LEAN_PATH="$WORK/interop_a:$LEAN_PREFIX/lib/lean" "$LEAN_BIN/leanchecker" OleanConsumer > "$WORK/g3a_chk.out" 2> "$WORK/g3a_chk.err"; then
+        record_pass "Gate 3a-chk: leanchecker verified OleanConsumer (Direction A)"
+      else
+        record_fail "Gate 3a-chk: leanchecker rejected OleanConsumer (Direction A)"
+        show_tail "$WORK/g3a_chk.err"
+      fi
+    else
+      record_skip "Gate 3a-chk: leanchecker Direction A (not checked: leanchecker missing)"
+    fi
+  else
+    record_skip "Gate 3a-chk: leanchecker Direction A (skipped: Gate 3a failed)"
+  fi
+
+  # Direction B: original lean -> barline-lean -> original lean
+  G3B_OK=0
+  if "$LEAN_BIN/lean" "$ROOT/tests/valid/OleanProducer.lean" -o "$WORK/interop_b/OleanProducer.olean" > "$WORK/g3b_prod.out" 2> "$WORK/g3b_prod.err"; then
+    if LEAN_SYSROOT="$LEAN_PREFIX" LEAN_PATH="$WORK/interop_b:$LEAN_PREFIX/lib/lean" "$WORK/dropin/lean" "$ROOT/tests/valid/OleanConsumer.lean" -o "$WORK/interop_b/OleanConsumer.olean" > "$WORK/g3b_cons.out" 2> "$WORK/g3b_cons.err"; then
+      record_pass "Gate 3b: original lean OleanProducer.olean -> barline-lean OleanConsumer.olean"
+      G3B_OK=1
+    else
+      record_fail "Gate 3b: barline-lean failed consuming original lean OleanProducer.olean"
+      show_tail "$WORK/g3b_cons.err"
+    fi
+  else
+    record_fail "Gate 3b: original lean failed producing OleanProducer.olean"
+    show_tail "$WORK/g3b_prod.err"
+  fi
+
+  if [ "$G3B_OK" -eq 1 ]; then
+    if [ -x "$LEAN_BIN/leanchecker" ]; then
+      if PATH="$LEAN_BIN:$PATH" LEAN_PATH="$WORK/interop_b:$LEAN_PREFIX/lib/lean" "$LEAN_BIN/leanchecker" OleanConsumer > "$WORK/g3b_chk.out" 2> "$WORK/g3b_chk.err"; then
+        record_pass "Gate 3b-chk: leanchecker verified barline-lean OleanConsumer.olean"
+      else
+        record_fail "Gate 3b-chk: leanchecker rejected barline-lean OleanConsumer.olean"
+        show_tail "$WORK/g3b_chk.err"
+      fi
+    else
+      printf 'import OleanConsumer\n' > "$WORK/check_consumer_b.lean"
+      if LEAN_PATH="$WORK/interop_b:$LEAN_PREFIX/lib/lean" "$LEAN_BIN/lean" "$WORK/check_consumer_b.lean" > "$WORK/g3b_chk.out" 2> "$WORK/g3b_chk.err"; then
+        record_pass "Gate 3b-chk: original lean imported barline-lean OleanConsumer.olean"
+      else
+        record_fail "Gate 3b-chk: original lean failed importing barline-lean OleanConsumer.olean"
+        show_tail "$WORK/g3b_chk.err"
+      fi
+    fi
+  else
+    record_skip "Gate 3b-chk: original lean validation of Direction B (skipped: Gate 3b failed)"
+  fi
+
+  # Direction C: attributes, instances, macros and default arguments of a module, for its importers.
+  # Each compiler reads its own files; the source of the first module is out of reach.
+  for _who in orig bar; do
+    mkdir -p "$WORK/notes_$_who"
+    if [ "$_who" = orig ]; then _bin="$LEAN_BIN/lean"; else _bin="$BARLINE"; fi
+    _rc=0
+    LEAN_SYSROOT="$LEAN_PREFIX" "$_bin" "$ROOT/tests/modules/NotesProducer.lean" -o "$WORK/notes_$_who/NotesProducer.olean" > "$WORK/notes_$_who/p.out" 2>&1 || _rc=$?
+    for _f in NotesConsumer NotesHidden NotesProtected; do
+      cp "$ROOT/tests/modules/$_f.lean" "$WORK/notes_$_who/$_f.lean"
+      _frc=0
+      (cd "$WORK/notes_$_who" && LEAN_SYSROOT="$LEAN_PREFIX" LEAN_PATH="$WORK/notes_$_who:$LEAN_PREFIX/lib/lean" "$_bin" "$_f.lean") > "$WORK/notes_$_who/$_f.out" 2>&1 || _frc=$?
+      echo "$_f $_frc" >> "$WORK/notes_$_who/rc"
+    done
+    echo "NotesProducer $_rc" >> "$WORK/notes_$_who/rc"
+  done
+  if [ "$(tr '\n' ' ' < "$WORK/notes_orig/rc")" != "NotesConsumer 0 NotesHidden 1 NotesProtected 1 NotesProducer 0 " ]; then
+    record_fail "Gate 3c: original lean gives $(tr '\n' ' ' < "$WORK/notes_orig/rc")"
+  elif ! cmp -s "$WORK/notes_orig/rc" "$WORK/notes_bar/rc"; then
+    record_fail "Gate 3c: barline-lean gives $(tr '\n' ' ' < "$WORK/notes_bar/rc")"
+    show_tail "$WORK/notes_bar/p.out"
+    show_tail "$WORK/notes_bar/NotesConsumer.out"
+  elif ! cmp -s "$WORK/notes_orig/NotesConsumer.out" "$WORK/notes_bar/NotesConsumer.out"; then
+    record_fail "Gate 3c: the types that #check prints differ"
+    show_tail "$WORK/notes_bar/NotesConsumer.out"
+  else
+    record_pass "Gate 3c: attributes, instances, macros and default arguments reach importing modules"
+  fi
+
+  # A module of another build of Lean is refused, and so is a changed one of ours
+  for _who in orig bar; do
+    mkdir -p "$WORK/otherbuild_$_who"
+    { head -c 40 "$WORK/notes_orig/NotesProducer.olean"; printf 'f'; tail -c +42 "$WORK/notes_orig/NotesProducer.olean"; } > "$WORK/otherbuild_$_who/NotesProducer.olean"
+    if [ "$_who" = orig ]; then _bin="$LEAN_BIN/lean"; else _bin="$BARLINE"; fi
+    _rc=0
+    LEAN_SYSROOT="$LEAN_PREFIX" LEAN_PATH="$WORK/otherbuild_$_who:$LEAN_PREFIX/lib/lean" "$_bin" "$ROOT/tests/modules/NotesConsumer.lean" > "$WORK/otherbuild_$_who/out" 2>&1 || _rc=$?
+    if [ "$_rc" -ne 0 ] && grep -q 'incompatible header' "$WORK/otherbuild_$_who/out"; then
+      record_pass "Gate 3d ($_who): .olean of another Lean build is refused"
+    else
+      record_fail "Gate 3d ($_who): .olean of another Lean build (exit $_rc)"
+      show_tail "$WORK/otherbuild_$_who/out"
+    fi
+  done
+fi
 
 # ---------------------------------------------------------------------------
 # Gate 4: Differential valid, --run, --json profiler, and negative soundness
@@ -482,55 +593,86 @@ for _f in "$ROOT/tests/valid"/*.lean; do
 
   _orig_rc=0
   _bar_rc=0
-  LEAN_PATH="$G4_LP" "$LEAN_BIN/lean" "$_f" > "$WORK/v_${_stem}_orig.out" 2> "$WORK/v_${_stem}_orig.err" || _orig_rc=$?
+  if [ "$BARLINE_ONLY" -eq 0 ]; then
+    LEAN_PATH="$G4_LP" "$LEAN_BIN/lean" "$_f" > "$WORK/v_${_stem}_orig.out" 2> "$WORK/v_${_stem}_orig.err" || _orig_rc=$?
+  fi
   LEAN_SYSROOT="$LEAN_PREFIX" LEAN_PATH="$G4_LP" "$BARLINE" "$_f" > "$WORK/v_${_stem}_bar.out" 2> "$WORK/v_${_stem}_bar.err" || _bar_rc=$?
 
-  if [ "$_orig_rc" -ne 0 ]; then
+  if [ "$BARLINE_ONLY" -eq 0 ] && [ "$_orig_rc" -ne 0 ]; then
     record_fail "Gate 4 valid $_name: original lean exited $_orig_rc"
     show_tail "$WORK/v_${_stem}_orig.err"
   elif [ "$_bar_rc" -ne 0 ]; then
     record_fail "Gate 4 valid $_name: barline-lean exited $_bar_rc"
     show_tail "$WORK/v_${_stem}_bar.err"
   else
-    cat "$WORK/v_${_stem}_orig.out" "$WORK/v_${_stem}_orig.err" > "$WORK/v_${_stem}_orig.all"
     cat "$WORK/v_${_stem}_bar.out" "$WORK/v_${_stem}_bar.err" > "$WORK/v_${_stem}_bar.all"
-    if grep -q '#print axioms' "$_f"; then
-      _orig_cnt="$(count_axiom_lines "$WORK/v_${_stem}_orig.all")"
-      _bar_cnt="$(count_axiom_lines "$WORK/v_${_stem}_bar.all")"
-      extract_axiom_names "$WORK/v_${_stem}_orig.all" > "$WORK/v_${_stem}_orig.ax"
-      extract_axiom_names "$WORK/v_${_stem}_bar.all" > "$WORK/v_${_stem}_bar.ax"
-      if [ "${_orig_cnt:-0}" -eq 0 ] || [ "${_bar_cnt:-0}" -eq 0 ]; then
-        record_fail "Gate 4 valid $_name: missing #print axioms output (orig=$_orig_cnt, bar=$_bar_cnt)"
-      elif cmp -s "$WORK/v_${_stem}_orig.ax" "$WORK/v_${_stem}_bar.ax"; then
-        record_pass "Gate 4 valid $_name (exit 0, axiom sets match)"
+    if [ "$BARLINE_ONLY" -eq 1 ]; then
+      if grep -q '#print axioms' "$_f"; then
+        _bar_cnt="$(count_axiom_lines "$WORK/v_${_stem}_bar.all")"
+        extract_axiom_names "$WORK/v_${_stem}_bar.all" > "$WORK/v_${_stem}_bar.ax"
+        if [ "${_bar_cnt:-0}" -eq 0 ]; then
+          record_fail "Gate 4 valid $_name: missing #print axioms output (bar=$_bar_cnt)"
+        elif grep -q 'sorryAx' "$WORK/v_${_stem}_bar.ax"; then
+          record_fail "Gate 4 valid $_name: found sorryAx in #print axioms output"
+        else
+          record_pass "Gate 4 valid $_name (exit 0, axioms checked)"
+        fi
       else
-        record_fail "Gate 4 valid $_name: axiom set mismatch"
-        printf '    orig: %s\n' "$(tr '\n' ' ' < "$WORK/v_${_stem}_orig.ax")" >&2
-        printf '    bar:  %s\n' "$(tr '\n' ' ' < "$WORK/v_${_stem}_bar.ax")" >&2
+        record_pass "Gate 4 valid $_name (exit 0)"
       fi
     else
-      record_pass "Gate 4 valid $_name (exit 0)"
+      cat "$WORK/v_${_stem}_orig.out" "$WORK/v_${_stem}_orig.err" > "$WORK/v_${_stem}_orig.all"
+      if grep -q '#print axioms' "$_f"; then
+        _orig_cnt="$(count_axiom_lines "$WORK/v_${_stem}_orig.all")"
+        _bar_cnt="$(count_axiom_lines "$WORK/v_${_stem}_bar.all")"
+        extract_axiom_names "$WORK/v_${_stem}_orig.all" > "$WORK/v_${_stem}_orig.ax"
+        extract_axiom_names "$WORK/v_${_stem}_bar.all" > "$WORK/v_${_stem}_bar.ax"
+        if [ "${_orig_cnt:-0}" -eq 0 ] || [ "${_bar_cnt:-0}" -eq 0 ]; then
+          record_fail "Gate 4 valid $_name: missing #print axioms output (orig=$_orig_cnt, bar=$_bar_cnt)"
+        elif cmp -s "$WORK/v_${_stem}_orig.ax" "$WORK/v_${_stem}_bar.ax"; then
+          record_pass "Gate 4 valid $_name (exit 0, axiom sets match)"
+        else
+          record_fail "Gate 4 valid $_name: axiom set mismatch"
+          printf '    orig: %s\n' "$(tr '\n' ' ' < "$WORK/v_${_stem}_orig.ax")" >&2
+          printf '    bar:  %s\n' "$(tr '\n' ' ' < "$WORK/v_${_stem}_bar.ax")" >&2
+        fi
+      else
+        record_pass "Gate 4 valid $_name (exit 0)"
+      fi
     fi
   fi
 done
 
 # --run byte-for-byte parity
-_run_orig_rc=0
-_run_bar_rc=0
-"$LEAN_BIN/lean" --run "$ROOT/tests/valid/EvalRunnerMain.lean" > "$WORK/run_orig.out" 2> "$WORK/run_orig.err" || _run_orig_rc=$?
-LEAN_SYSROOT="$LEAN_PREFIX" "$BARLINE" --run "$ROOT/tests/valid/EvalRunnerMain.lean" > "$WORK/run_bar.out" 2> "$WORK/run_bar.err" || _run_bar_rc=$?
-if [ "$_run_orig_rc" -ne 0 ]; then
-  record_fail "Gate 4 --run EvalRunnerMain.lean: original lean exited $_run_orig_rc"
-  show_tail "$WORK/run_orig.err"
-elif [ "$_run_bar_rc" -ne 0 ]; then
-  record_fail "Gate 4 --run EvalRunnerMain.lean: barline-lean exited $_run_bar_rc"
-  show_tail "$WORK/run_bar.err"
-elif cmp -s "$WORK/run_orig.out" "$WORK/run_bar.out"; then
-  record_pass "Gate 4 --run EvalRunnerMain.lean byte-for-byte stdout match"
+if [ "$BARLINE_ONLY" -eq 1 ]; then
+  _run_bar_rc=0
+  LEAN_SYSROOT="$LEAN_PREFIX" "$BARLINE" --run "$ROOT/tests/valid/EvalRunnerMain.lean" > "$WORK/run_bar.out" 2> "$WORK/run_bar.err" || _run_bar_rc=$?
+  if [ "$_run_bar_rc" -ne 0 ]; then
+    record_fail "Gate 4 --run EvalRunnerMain.lean: barline-lean exited $_run_bar_rc"
+    show_tail "$WORK/run_bar.err"
+  elif [ -s "$WORK/run_bar.out" ]; then
+    record_pass "Gate 4 --run EvalRunnerMain.lean produced output"
+  else
+    record_fail "Gate 4 --run EvalRunnerMain.lean produced empty stdout"
+  fi
 else
-  record_fail "Gate 4 --run EvalRunnerMain.lean stdout mismatch"
-  printf '    orig: %s\n' "$(cat "$WORK/run_orig.out")" >&2
-  printf '    bar:  %s\n' "$(cat "$WORK/run_bar.out")" >&2
+  _run_orig_rc=0
+  _run_bar_rc=0
+  "$LEAN_BIN/lean" --run "$ROOT/tests/valid/EvalRunnerMain.lean" > "$WORK/run_orig.out" 2> "$WORK/run_orig.err" || _run_orig_rc=$?
+  LEAN_SYSROOT="$LEAN_PREFIX" "$BARLINE" --run "$ROOT/tests/valid/EvalRunnerMain.lean" > "$WORK/run_bar.out" 2> "$WORK/run_bar.err" || _run_bar_rc=$?
+  if [ "$_run_orig_rc" -ne 0 ]; then
+    record_fail "Gate 4 --run EvalRunnerMain.lean: original lean exited $_run_orig_rc"
+    show_tail "$WORK/run_orig.err"
+  elif [ "$_run_bar_rc" -ne 0 ]; then
+    record_fail "Gate 4 --run EvalRunnerMain.lean: barline-lean exited $_run_bar_rc"
+    show_tail "$WORK/run_bar.err"
+  elif cmp -s "$WORK/run_orig.out" "$WORK/run_bar.out"; then
+    record_pass "Gate 4 --run EvalRunnerMain.lean byte-for-byte stdout match"
+  else
+    record_fail "Gate 4 --run EvalRunnerMain.lean stdout mismatch"
+    printf '    orig: %s\n' "$(cat "$WORK/run_orig.out")" >&2
+    printf '    bar:  %s\n' "$(cat "$WORK/run_bar.out")" >&2
+  fi
 fi
 
 # --json -Dprofiler=true -Dprofiler.threshold=0
@@ -554,13 +696,17 @@ for _f in "$ROOT/tests/invalid"/*.lean; do
 
   _orig_rc=0
   _bar_rc=0
-  "$LEAN_BIN/lean" "$_f" > "$WORK/i_${_stem}_orig.out" 2> "$WORK/i_${_stem}_orig.err" || _orig_rc=$?
+  if [ "$BARLINE_ONLY" -eq 0 ]; then
+    "$LEAN_BIN/lean" "$_f" > "$WORK/i_${_stem}_orig.out" 2> "$WORK/i_${_stem}_orig.err" || _orig_rc=$?
+  fi
   LEAN_SYSROOT="$LEAN_PREFIX" "$BARLINE" "$_f" > "$WORK/i_${_stem}_bar.out" 2> "$WORK/i_${_stem}_bar.err" || _bar_rc=$?
 
-  if [ "$_orig_rc" -eq 0 ]; then
+  if [ "$BARLINE_ONLY" -eq 0 ] && [ "$_orig_rc" -eq 0 ]; then
     record_fail "Gate 4 invalid $_name: original lean unexpectedly accepted (exit 0)"
   elif [ "$_bar_rc" -eq 0 ]; then
     record_fail "Gate 4 invalid $_name: barline-lean UNSOUNDLY accepted (exit 0)"
+  elif [ "$BARLINE_ONLY" -eq 1 ]; then
+    record_pass "Gate 4 invalid $_name (rejected: bar=$_bar_rc)"
   else
     record_pass "Gate 4 invalid $_name (rejected: orig=$_orig_rc, bar=$_bar_rc)"
   fi
@@ -569,33 +715,37 @@ done
 # ---------------------------------------------------------------------------
 # Gate 5: leanexport -> barline-lean --export differential check
 # ---------------------------------------------------------------------------
-printf '\n=== Gate 5: leanexport -> barline-lean --export differential check ===\n'
+if [ "$BARLINE_ONLY" -eq 1 ]; then
+  printf '\n=== Gate 5: fixed export kernel checks ===\n'
+else
+  printf '\n=== Gate 5: leanexport -> barline-lean --export differential check ===\n'
 
-if [ -x "$LEAN_BIN/leanexport" ]; then
-  if [ "$G3B_OK" -eq 1 ]; then
-    if PATH="$LEAN_BIN:$PATH" LEAN_PATH="$WORK/interop_b:$LEAN_PREFIX/lib/lean" "$LEAN_BIN/leanexport" OleanConsumer > "$WORK/consumer.ndjson" 2> "$WORK/g5_exp.err" && [ -s "$WORK/consumer.ndjson" ]; then
-      if "$BARLINE" --export "$WORK/consumer.ndjson" --permitted-axioms propext,Classical.choice,Quot.sound > "$WORK/g5_bar.out" 2> "$WORK/g5_bar.err"; then
-        record_pass "Gate 5: leanexport OleanConsumer -> barline-lean --export"
+  if [ -x "$LEAN_BIN/leanexport" ]; then
+    if [ "$G3B_OK" -eq 1 ]; then
+      if PATH="$LEAN_BIN:$PATH" LEAN_PATH="$WORK/interop_b:$LEAN_PREFIX/lib/lean" "$LEAN_BIN/leanexport" OleanConsumer > "$WORK/consumer.ndjson" 2> "$WORK/g5_exp.err" && [ -s "$WORK/consumer.ndjson" ]; then
+        if "$BARLINE" --export "$WORK/consumer.ndjson" --permitted-axioms propext,Classical.choice,Quot.sound > "$WORK/g5_bar.out" 2> "$WORK/g5_bar.err"; then
+          record_pass "Gate 5: leanexport OleanConsumer -> barline-lean --export"
+        else
+          record_fail "Gate 5: barline-lean --export rejected consumer.ndjson"
+          show_tail "$WORK/g5_bar.err"
+        fi
+      elif PATH="$LEAN_BIN:$PATH" LEAN_PATH="$WORK/interop_b:$LEAN_PREFIX/lib/lean" "$LEAN_BIN/leanexport" OleanConsumer -- > "$WORK/consumer.ndjson" 2>> "$WORK/g5_exp.err" && [ -s "$WORK/consumer.ndjson" ]; then
+        if "$BARLINE" --export "$WORK/consumer.ndjson" --permitted-axioms propext,Classical.choice,Quot.sound > "$WORK/g5_bar.out" 2> "$WORK/g5_bar.err"; then
+          record_pass "Gate 5: leanexport OleanConsumer -- -> barline-lean --export"
+        else
+          record_fail "Gate 5: barline-lean --export rejected consumer.ndjson"
+          show_tail "$WORK/g5_bar.err"
+        fi
       else
-        record_fail "Gate 5: barline-lean --export rejected consumer.ndjson"
-        show_tail "$WORK/g5_bar.err"
-      fi
-    elif PATH="$LEAN_BIN:$PATH" LEAN_PATH="$WORK/interop_b:$LEAN_PREFIX/lib/lean" "$LEAN_BIN/leanexport" OleanConsumer -- > "$WORK/consumer.ndjson" 2>> "$WORK/g5_exp.err" && [ -s "$WORK/consumer.ndjson" ]; then
-      if "$BARLINE" --export "$WORK/consumer.ndjson" --permitted-axioms propext,Classical.choice,Quot.sound > "$WORK/g5_bar.out" 2> "$WORK/g5_bar.err"; then
-        record_pass "Gate 5: leanexport OleanConsumer -- -> barline-lean --export"
-      else
-        record_fail "Gate 5: barline-lean --export rejected consumer.ndjson"
-        show_tail "$WORK/g5_bar.err"
+        record_fail "Gate 5: leanexport failed exporting OleanConsumer"
+        show_tail "$WORK/g5_exp.err"
       fi
     else
-      record_fail "Gate 5: leanexport failed exporting OleanConsumer"
-      show_tail "$WORK/g5_exp.err"
+      record_skip "Gate 5: leanexport differential check (skipped: Gate 3b failed)"
     fi
   else
-    record_skip "Gate 5: leanexport differential check (skipped: Gate 3b failed)"
+    record_skip "Gate 5: leanexport differential check (not checked: leanexport missing)"
   fi
-else
-  record_skip "Gate 5: leanexport differential check (not checked: leanexport missing)"
 fi
 
 # Fixed export streams: valid ones must verify, invalid ones must be rejected by the kernel

@@ -210,7 +210,7 @@ const X_CONGR: usize = 2usize;
 const X_DEFEQ: usize = 3usize;
 const X_PROC: usize = 4usize;
 const X_PUSH: usize = 5usize;
-const X_UP: usize = 6usize; // the lemmas marked `norm_cast` that move a cast up or remove it
+const X_UP: usize = 6usize;     // the lemmas marked `norm_cast` that move a cast up or remove it
 const X_SQUASH: usize = 7usize; // those that join casts
 const X_COUNT: usize = 8usize;
 
@@ -462,10 +462,10 @@ pub struct Simp {
     procs_on: vec.Vec<u32>,
     procs_off: vec.Vec<u32>,
     user_procs: vec.Vec<UserProc>,
-    stuck: u32, // where the last function that did not unfold waits for a pattern match
-    by_cond: bool, // a conditional equation was used since this was cleared
+    stuck: u32,              // where the last function that did not unfold waits for a pattern match
+    by_cond: bool,           // a conditional equation was used since this was cleared
     eq_loaded: vec.Vec<u32>, // the matchers whose conditional equations are rules by now
-    fix_pf: u32, // the proof that the last step needs, for a function by well-founded recursion
+    fix_pf: u32,             // the proof that the last step needs, for a function by well-founded recursion
     ops: IdMap,
     // Facts about constants
     ext_hash: [u64; 8],
@@ -2197,7 +2197,7 @@ fn with_known(s: &Simp, env: &mut arena_ast.Env, fr: Frame, e: u32) -> Option<u3
 }
 
 // The instances that had to wait
-rec fn later_fit(s: &mut Simp, env: &mut arena_ast.Env, fr: Frame, from_: usize) -> bool {
+fn later_fit(s: &mut Simp, env: &mut arena_ast.Env, fr: Frame, from_: usize) -> bool {
     let mut ok: bool = true;
     for i in from_..s.later.len() {
         let (p, t) = s.later[i];

@@ -413,7 +413,7 @@ struct OleanTables {
     reducibility: vec.Vec<(usize, usize)>,    // per file: start and length of the array
     protected_names: vec.Vec<(usize, usize)>, // the same
     match_patterns: vec.Vec<(usize, usize)>,  // definitions that may stand in a pattern, like `rfl`
-    reducible: vec.Vec<vec.Vec<(u32, u32)>>, // answers of `status_of`
+    reducible: vec.Vec<vec.Vec<(u32, u32)>>,  // answers of `status_of`
 }
 
 fn olean_tables_new() -> OleanTables {
@@ -6522,7 +6522,6 @@ fn exact_const(ctx: &mut ElabCtx, env: &mut arena_ast.Env, tac: &[u8], ty: u32) 
     return Option.None;
 }
 
-
 // `e` with the values of the optional arguments that follow, as `xs.zipIdx` for `xs.zipIdx 0`
 // Whether the first parameter of `ty` that is not hidden has a default value or is filled by tactics
 fn default_after_hidden(env: &mut arena_ast.Env, ty: u32, decl_nm: u32) -> bool {
@@ -7576,7 +7575,7 @@ struct EParser {
     muts: vec.Vec<u32>,         // its mutable variables
     binds: vec.Vec<(u32, u32)>, // for each `← e` in the statement that is read: the variable for its result, and `e`
     loops: vec.Vec<DoLoop>,
-    do_ends: vec.Vec<DoEnd>, // for alternatives of a `match` that are statements
+    do_ends: vec.Vec<DoEnd>,     // for alternatives of a `match` that are statements
     cuts: vec.Vec<(usize, u32)>, // the tokens that count as the end of the text now, with their own kinds
 }
 
@@ -8895,11 +8894,11 @@ const PK_LIST_CONS: u32 = 6u32;
 const PK_LIST_NIL: u32 = 7u32;
 const PK_STR: u32 = 8u32;
 const PK_CHAR: u32 = 9u32;
-const PK_NEG: u32 = 40u32; // `-n`
-const PK_AS: u32 = 10u32;    // `x@p`
-const PK_ARRAY: u32 = 11u32; // `#[p, q]`, with a list pattern below it
-const PK_NAMED: u32 = 12u32; // a variable that is not in the source: `nat_val` is its name
-const PK_FIELD: u32 = 13u32; // `x := p` among the arguments
+const PK_NEG: u32 = 40u32;      // `-n`
+const PK_AS: u32 = 10u32;       // `x@p`
+const PK_ARRAY: u32 = 11u32;    // `#[p, q]`, with a list pattern below it
+const PK_NAMED: u32 = 12u32;    // a variable that is not in the source: `nat_val` is its name
+const PK_FIELD: u32 = 13u32;    // `x := p` among the arguments
 const PK_RESOLVED: u32 = 14u32; // the constructor with the name `nat_val`, and patterns for all of its fields
 
 struct MPat {
@@ -9471,7 +9470,7 @@ struct MatchArm {
     tok_start: usize,
     tok_end: usize,
     do_end: usize, // for statements: what follows them, in `EParser.do_ends`; NO_TOKEN for a term
-    value: u32, // the right side if it has no tokens, as for `e matches p`, or NONE_ID
+    value: u32,    // the right side if it has no tokens, as for `e matches p`, or NONE_ID
     // Not NONE_ID: the right side is this function of the variables with these names
     leaf: u32,
     leaf_vars: vec.Vec<u32>,
@@ -12803,7 +12802,7 @@ fn scan_by_block_span(p: &mut EParser, src: &[u8]) -> (usize, usize) {
     let mut pipes: bool = false;   // `|` can belong to a tactic
     let mut in_pats: bool = false; // between `|` and `=>`
     let mut left_col = first.col;
-    let mut barred: bool = false;  // the alternatives of `| a => cases x with` stand left of `cases`
+    let mut barred: bool = false; // the alternatives of `| a => cases x with` stand left of `cases`
     while ep_peek(p).kind != TK_EOF {
         let t: ETok = ep_peek(p);
         let new_line: bool = t.nl_before && t.line != first.line;
