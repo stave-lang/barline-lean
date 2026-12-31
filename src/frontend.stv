@@ -1,6 +1,7 @@
 // Surface Lean 4.37.1 lexer, parser, elaborator, tactic bridge, and command frontend.
 // Validates UTF-8 source bytes via utf8_bits and type-checks every declaration via lkernel.stv.
 
+import std.mem;
 import std.time;
 import std.vec;
 import arena_ast;
@@ -10,6 +11,7 @@ import delab;
 import bytes_util;
 import eval_meta;
 import lkernel;
+import simp_engine;
 import olean_io;
 import tac_macro;
 import tactics;
@@ -1485,6 +1487,7 @@ struct FrontendState {
     last_err: vec.Vec<u8>,
     // First part of the name of this module
     main_root: vec.Vec<u8>,
+    vm: Option<values.Machine>,
 }
 
 fn current_ns_name(env: &mut arena_ast.Env, st: &FrontendState) -> u32 {
@@ -1505,6 +1508,40 @@ fn qualify_name(env: &mut arena_ast.Env, st: &FrontendState, rel_nm: u32) -> u32
     return unify_elab.ue_name_append_prefix(env, ns, rel_nm);
 }
 
+// The last error is about the command `src[lo..hi]`. If a tactic failed and its text is in there only once, that is the
+// place of the error. The scripts are run from copies, so nothing better than the text is left of the place.
+fn place_error(ctx: &mut unify_elab.ElabCtx, st: &mut FrontendState, src: &[u8], lo: usize, hi: usize) {
+    let n: usize = ctx.failed_tac.len();
+    if n == 0usize || st.diags.len() == 0usize { return; }
+    let mut at: usize = src.len();
+    let mut i: usize = lo;
+    while i + n <= hi {
+        if (i == lo || !is_ident_cont(src[i - 1usize] as u32)) && bytes_util.bytes_eq(&src[i..i + n], ctx.failed_tac.as_slice()) {
+            if at != src.len() { return; }
+            at = i;
+        }
+        i = i + 1usize;
+    }
+    ctx.failed_tac.clear();
+    if at == src.len() { return; }
+    let mut line: u32 = 1u32;
+    let mut col: u32 = 0u32;
+    for k in 0usize..at {
+        if src[k] == 10u8 {
+            line = line + 1u32;
+            col = 0u32;
+        } else if (src[k] & 192u8) != 128u8 {
+            col = col + 1u32;
+        }
+    }
+    let last: usize = st.diags.len() - 1usize;
+    if st.diags[last].severity != 2u32 { return; }
+    st.diags[last].line = line;
+    st.diags[last].col = col;
+    st.diags[last].end_line = line;
+    st.diags[last].end_col = col + 1u32;
+}
+
 fn emit_diag(st: &mut FrontendState, line: u32, col: u32, end_line: u32, end_col: u32, severity: u32, msg: &[u8]) {
     let d = mk_diag(st.file_name.as_slice(), line, col, end_line, end_col, severity, msg);
     st.diags.push(d);
@@ -1517,7 +1554,7 @@ fn emit_diag(st: &mut FrontendState, line: u32, col: u32, end_line: u32, end_col
 
 // `#guard e`: `e` has to be a well-typed `Bool`, or a proposition with a decision, that evaluates
 // to `true`. Anything else, also a term that gets stuck, fails.
-fn guard_holds(env: &mut arena_ast.Env, ctx: &mut unify_elab.ElabCtx, e0: u32, init_loaded: bool) -> bool {
+fn guard_holds(env: &mut arena_ast.Env, st: &mut FrontendState, ctx: &mut unify_elab.ElabCtx, e0: u32, init_loaded: bool) -> bool {
     let mut e: u32 = e0;
     let none: [u32; 0] = [];
     let n_bool: u32 = env.n_bool;
@@ -1534,6 +1571,15 @@ fn guard_holds(env: &mut arena_ast.Env, ctx: &mut unify_elab.ElabCtx, e0: u32, i
     if !lkernel.is_def_eq(env, ty, bool_ty, 0u32) {
         arena_ast.env_set_err(env, b"#guard expects a Bool or a decidable proposition");
         return false;
+    }
+    if init_loaded {
+        // Lean runs it as a program
+        let r = values.eval_text_cached(&mut st.vm, env, e);
+        let _ = take_env_err(env);
+        match r {
+            Result.Ok(s) => { return bytes_util.bytes_eq(s.as_slice(), b"true"); }
+            Result.Err(_) => {}
+        }
     }
     let w: u32 = lkernel.whnf(env, e, 0u32);
     return !env.has_err && arena_ast.node(env, w).kind == arena_ast.EK_CONST && arena_ast.node(env, w).a == env.n_bool_true;
@@ -1959,7 +2005,7 @@ fn eval_question(env: &mut arena_ast.Env, st: &mut FrontendState, ctx: &mut unif
         }
     }
     let mut out = vec.Vec::<u8>.new();
-    let r = if is_action then values.run_action(env, prog, &mut out) else values.eval_text(env, prog);
+    let r = if is_action then values.run_action(env, prog, &mut out) else values.eval_text_cached(&mut st.vm, env, prog);
     let _ = take_env_err(env);
     if out.len() > 0usize { answer(st, t, json_out, out.as_slice()); }
     match r {
@@ -2031,7 +2077,7 @@ fn elab_hash_command(env: &mut arena_ast.Env, st: &mut FrontendState, ctx: &mut 
     if bytes_util.bytes_eq(word, b"guard") {
         p.pos = end;
         let Option.Some(e) = elab_question(env, st, ctx, src, toks, p, first, end) else { return; };
-        if !guard_holds(env, ctx, e, true) {
+        if !guard_holds(env, st, ctx, e, true) {
             let mut m = vec.Vec::<u8>.new();
             if env.has_err {
                 m = take_env_err(env);
@@ -2692,79 +2738,10 @@ fn find_tactic_block_span(src: &[u8], toks: &[Tok], after_by_idx: usize, decl_co
 
 // ---- Level & FVar collection helpers ----
 
-rec fn collect_lparams_in_level(env: &arena_ast.Env, lv: u32, out: &mut vec.Vec<u32>) {
-    if !arena_ast.lv_has_param(env, lv) {
-        return;
-    }
-    let k: u32 = env.levels[lv as usize].kind;
-    let a: u32 = env.levels[lv as usize].a;
-    let b: u32 = env.levels[lv as usize].b;
-    if k == arena_ast.LK_PARAM {
-        let mut seen: bool = false;
-        for i in 0usize..out.len() {
-            if out[i] == a {
-                seen = true;
-                break;
-            }
-        }
-        if !seen { out.push(a); }
-        return;
-    }
-    if k == arena_ast.LK_SUCC {
-        collect_lparams_in_level(env, a, out);
-        return;
-    }
-    if k == arena_ast.LK_MAX || k == arena_ast.LK_IMAX {
-        collect_lparams_in_level(env, a, out);
-        collect_lparams_in_level(env, b, out);
-    }
-}
-
-rec fn collect_lparams_in_expr(env: &arena_ast.Env, e: u32, out: &mut vec.Vec<u32>) {
-    if e == arena_ast.NONE_ID || !arena_ast.ex_has_level_param(env, e) {
-        return;
-    }
-    let k: u32 = arena_ast.node(env, e).kind;
-    if k == arena_ast.EK_SORT {
-        collect_lparams_in_level(env, arena_ast.node(env, e).a, out);
-        return;
-    }
-    if k == arena_ast.EK_CONST {
-        let lvs = arena_ast.ex_get_levels(env, e);
-        for i in 0usize..lvs.len() {
-            collect_lparams_in_level(env, lvs[i], out);
-        }
-        return;
-    }
-    if k == arena_ast.EK_APP {
-        collect_lparams_in_expr(env, arena_ast.node(env, e).a, out);
-        collect_lparams_in_expr(env, arena_ast.node(env, e).b, out);
-        return;
-    }
-    if k == arena_ast.EK_LAM || k == arena_ast.EK_FORALL {
-        collect_lparams_in_expr(env, arena_ast.node(env, e).b, out);
-        collect_lparams_in_expr(env, arena_ast.node(env, e).c, out);
-        return;
-    }
-    if k == arena_ast.EK_LET {
-        collect_lparams_in_expr(env, arena_ast.node(env, e).b, out);
-        collect_lparams_in_expr(env, arena_ast.node(env, e).c, out);
-        collect_lparams_in_expr(env, arena_ast.node(env, e).d, out);
-        return;
-    }
-    if k == arena_ast.EK_MDATA {
-        collect_lparams_in_expr(env, arena_ast.node(env, e).a, out);
-        return;
-    }
-    if k == arena_ast.EK_PROJ {
-        collect_lparams_in_expr(env, arena_ast.node(env, e).c, out);
-    }
-}
-
 fn filter_used_lparams(env: &arena_ast.Env, candidates: &[u32], exprs: &[u32]) -> vec.Vec<u32> {
     let mut used = vec.Vec::<u32>.new();
     for i in 0usize..exprs.len() {
-        collect_lparams_in_expr(env, exprs[i], &mut used);
+        unify_elab.collect_lparams_in_expr(env, exprs[i], &mut used);
     }
     let mut out = vec.Vec::<u32>.new();
     for i in 0usize..candidates.len() {
@@ -2898,6 +2875,8 @@ fn elab_term_slice(
         }
     }
 
+    let read: u32 = unify_elab.zonk_expr(ctx, env, expr_id);
+    tactics.settle_open(ctx, env, read, tactics.SETTLE_DEPTH);
     let mut zonked: u32 = 0u32;
     match tactics.solve_inline_proofs(ctx, env, text.as_slice(), expr_id, mvar_base, false) {
         Result.Ok(v) => { zonked = v; }
@@ -4438,6 +4417,13 @@ fn define_injectivity(env: &mut arena_ast.Env, ind_nm: u32, ctor_nm: u32, n_lps:
         if ctors[ci] == ctor_nm {
             let mut ps = vec.Vec::<u32>.new();
             for i in 0usize..fs.len() {
+                let f_ty: u32 = fv_type(env, fs[i]);
+                if lkernel.is_proposition(env, f_ty, 0u32) {
+                    // Nothing asks for an equation of proofs, and to compare their types can take long
+                    ps.push(mk_const(env, b"True", &none));
+                    all_refl.push(mk_const(env, b"True.intro", &none));
+                    continue;
+                }
                 let (p, refl, _) = mk_eq_or_heq(env, fs[i], ys[i])?;
                 ps.push(p);
                 all_refl.push(refl);
@@ -5987,7 +5973,7 @@ fn pop_all_locals(ctx: &mut unify_elab.ElabCtx, p: &mut Parser) {
 }
 
 fn pop_locals_to(ctx: &mut unify_elab.ElabCtx, n: usize) {
-    while ctx.local_fvars.len() > n { unify_elab.elab_ctx_pop_local(ctx); }
+    unify_elab.cut_locals(ctx, n);
 }
 
 // Reads the constructors of one type
@@ -7168,6 +7154,7 @@ fn elab_inductives(
     for s in 0usize..decls.len() {
         let rel: u32 = intern_dotted_name(env, p_text(src, decls[s].tok));
         unify_elab.elab_ctx_push_local(ctx, rel, decls[s].fv);
+        ctx.aux_locals.push(decls[s].fv);
         if decls[s].nm != rel {
             unify_elab.elab_ctx_push_local(ctx, decls[s].nm, decls[s].fv);
         }
@@ -7433,7 +7420,10 @@ struct RecFn {
     temp: u32,
     xs: vec.Vec<u32>,
     ty: u32,
+    // The value for the recursion compiler: a `match` around a call is a `casesOn`
     val: u32,
+    // The value as it was written
+    text: u32,
 }
 
 // The calls of `temps` in `e`: the place in `temps` and the arguments
@@ -7512,6 +7502,7 @@ struct RecCtx {
     temp_tys: vec.Vec<u32>,
     why: vec.Vec<u8>,
     wf: WfInfo,
+    calls: vec.Vec<WfCall>,
 }
 
 fn new_rec_ctx() -> RecCtx {
@@ -7528,6 +7519,7 @@ fn new_rec_ctx() -> RecCtx {
         temp_tys: vec.Vec::<u32>.new(),
         why: vec.Vec::<u8>.new(),
         wf: no_wf(),
+        calls: vec.Vec::<WfCall>.new(),
     };
 }
 
@@ -7595,6 +7587,15 @@ fn tuple_part(env: &mut arena_ast.Env, v: u32, at: usize, len: usize) -> u32 {
 fn cases_shape(env: &mut arena_ast.Env, h: u32, args: &[u32]) -> Option<(usize, usize, usize, bool)> {
     if arena_ast.node(env, h).kind != arena_ast.EK_CONST { return Option.None; }
     let nm: u32 = arena_ast.node(env, h).a;
+    match unify_elab.sparse_shape(env, nm) {
+        Option.Some(s) => {
+            let ii: u32 = olean_io.env_ensure_decl(env, s.ind)?;
+            let first: usize = (env.decls[ii as usize].num_params as usize) + 1usize;
+            if args.len() < s.major + 2usize + s.n_alts { return Option.None; }
+            return Option.Some((first, s.major + 1usize - first, s.n_alts + 1usize, true));
+        }
+        Option.None => {}
+    }
     let last = arena_ast.name_last_str(env, nm);
     if !bytes_util.bytes_eq(last.as_slice(), b"casesOn") { return Option.None; }
     let ind_nm: u32 = env.names[nm as usize].parent;
@@ -7699,7 +7700,7 @@ rec fn use_call(env: &mut arena_ast.Env, ctx: &mut unify_elab.ElabCtx, rc: &mut 
     }
     let mut args = vec.Vec::<u32>.new();
     for i in 0usize..args0.len() { args.push(use_below(env, ctx, rc, args0[i], ind)?); }
-    if rc.wf.on { return use_smaller(env, ctx, rc, args.as_slice(), ind); }
+    if rc.wf.on { return use_smaller(env, ctx, rc, f, args.as_slice(), ind); }
     let target: u32 = args[rc.major[f]];
     let motive: u32 = rc.motives[rc.motive_at[f]];
     let Option.Some(v) = find_below(env, ind.hyp, ind.ty, motive, target, 0u32) else {
@@ -8139,6 +8140,7 @@ fn bind_plain_lam(env: &mut arena_ast.Env, fvs: &[u32], body: u32) -> u32 {
 fn plain_rec_value(env: &mut arena_ast.Env, f: &RecFn, rc: &RecCtx, rec_c: u32, params: &[u32], motive: u32, rest: &[u32]) -> Option<u32> {
     let (h, args) = arena_ast.ex_get_app_args(env, f.val);
     let (first, n_targets, n_minors, _) = cases_shape(env, h, args.as_slice())?;
+    if unify_elab.is_sparse_name(env, arena_ast.node(env, h).a) { return Option.None; }
     let x: u32 = f.xs[rc.major[0usize]];
     let mut from_vars = vec.Vec::<u32>.new();
     for j in 0usize..rc.indices[0usize].len() { from_vars.push(f.xs[rc.indices[0usize][j]]); }
@@ -8281,19 +8283,107 @@ rec fn use_hyps(env: &mut arena_ast.Env, rc: &RecCtx, e: u32, fields: &[u32], ih
 // What a recursive call has to prove
 struct WfInfo {
     on: bool,
-    // Type of the packed arguments, and how many there are
+    // Type of the packed arguments of all functions, then of those of each function, and how many each has
     packed: u32,
-    n: usize,
-    // The measures, functions of the arguments into `Nat`: the first that changes gets smaller
-    measures: vec.Vec<u32>,
+    parts: vec.Vec<u32>,
+    ns: vec.Vec<usize>,
+    // Per function its measures, functions of the arguments into `Nat`: the first that changes gets smaller
+    measures: vec.Vec<vec.Vec<u32>>,
     // Text of `decreasing_by`, or nothing
     script: vec.Vec<u8>,
-    // The variables of the function are `ctx.local_fvars` from here on
+    // The variables of the function are `ctx.local_fvars` from here on, those of the declaration from `base` on
     first: usize,
+    base: usize,
+    // Only the calls are wanted, no proofs
+    collect: bool,
+    // Only the proofs that cost little are tried
+    quick: bool,
 }
 
 fn no_wf() -> WfInfo {
-    return WfInfo.{ on: false, packed: 0u32, n: 0usize, measures: vec.Vec::<u32>.new(), script: vec.Vec::<u8>.new(), first: 0usize };
+    return WfInfo.{
+        on: false,
+        packed: 0u32,
+        parts: vec.Vec::<u32>.new(),
+        ns: vec.Vec::<usize>.new(),
+        measures: vec.Vec::<vec.Vec<u32>>.new(),
+        script: vec.Vec::<u8>.new(),
+        first: 0usize,
+        base: 0usize,
+        collect: false,
+        quick: false,
+    };
+}
+
+// A recursive call: the functions, the arguments of both, and the variables around it
+struct WfCall {
+    caller: usize,
+    p: vec.Vec<u32>,
+    to: usize,
+    q: vec.Vec<u32>,
+    names: vec.Vec<u32>,
+    fvars: vec.Vec<u32>,
+}
+
+// The packed arguments of several functions are `PSum A (PSum B C)`
+rec fn sum_type(env: &mut arena_ast.Env, parts: &[u32]) -> Option<u32> {
+    if parts.len() == 1usize { return Option.Some(parts[0usize]); }
+    let rest: u32 = sum_type(env, &parts[1usize..parts.len()])?;
+    let l1: u32 = level_of_type(env, parts[0usize])?;
+    let l2: u32 = level_of_type(env, rest)?;
+    let lvs: [u32; 2] = [l1, l2];
+    let c: u32 = mk_const(env, b"PSum", &lvs);
+    let args: [u32; 2] = [parts[0usize], rest];
+    return Option.Some(arena_ast.ex_mk_apps(env, c, &args));
+}
+
+// `v`, the packed arguments of function `k` of `n`, as a value of the sum `ty`
+rec fn inject(env: &mut arena_ast.Env, ty: u32, k: usize, n: usize, v: u32) -> u32 {
+    if n == 1usize { return v; }
+    let (h, args) = arena_ast.ex_get_app_args(env, ty);
+    let lvs = arena_ast.ex_get_levels(env, h);
+    let inner: u32 = if k == 0usize then v else inject(env, args[1usize], k - 1usize, n - 1usize, v);
+    let c: u32 = mk_const(env, if k == 0usize then b"PSum.inl" else b"PSum.inr", lvs.as_slice());
+    let all: [u32; 3] = [args[0usize], args[1usize], inner];
+    return arena_ast.ex_mk_apps(env, c, &all);
+}
+
+// The function that `v` belongs to, and its packed arguments
+fn which_part(env: &mut arena_ast.Env, v: u32, n: usize) -> (usize, u32) {
+    let n_inl: u32 = intern_dotted_name(env, b"PSum.inl");
+    let mut cur: u32 = v;
+    for k in 0usize..n {
+        if k + 1usize == n { return (k, cur); }
+        let (h, args) = arena_ast.ex_get_app_args(env, cur);
+        if args.len() != 3usize || arena_ast.node(env, h).kind != arena_ast.EK_CONST { return (0usize, cur); }
+        cur = args[2usize];
+        if arena_ast.node(env, h).a == n_inl { return (k, cur); }
+    }
+    return (0usize, cur);
+}
+
+// `t : ty` taken apart: `minors[k]` is a function of the packed arguments of function `k`, `motive` one of `ty`
+rec fn sum_cases(env: &mut arena_ast.Env, ty: u32, lv: u32, motive: u32, t: u32, minors: &[u32]) -> u32 {
+    if minors.len() == 1usize {
+        let one: [u32; 1] = [t];
+        return beta(env, minors[0usize], &one);
+    }
+    let (h, args) = arena_ast.ex_get_app_args(env, ty);
+    let own = arena_ast.ex_get_levels(env, h);
+    let b: u32 = mk_fv(env, b"p", arena_ast.BI_DEFAULT, args[1usize]);
+    let one_b: [u32; 1] = [b];
+    let inr: u32 = mk_const(env, b"PSum.inr", own.as_slice());
+    let r_args: [u32; 3] = [args[0usize], args[1usize], b];
+    let at: [u32; 1] = [arena_ast.ex_mk_apps(env, inr, &r_args)];
+    let m_at: u32 = beta(env, motive, &at);
+    let m_rest: u32 = bind_plain_lam(env, &one_b, m_at);
+    let body: u32 = sum_cases(env, args[1usize], lv, m_rest, b, &minors[1usize..minors.len()]);
+    let right: u32 = bind_plain_lam(env, &one_b, body);
+    let mut lvs = one_u32(lv);
+    lvs.extend_from_slice(own.as_slice());
+    let c: u32 = mk_const(env, b"PSum.casesOn", lvs.as_slice());
+    let all: [u32; 6] = [args[0usize], args[1usize], motive, t, minors[0usize], right];
+    return arena_ast.ex_mk_apps(env, c, &all);
 }
 
 // `PSigma fun y0 => PSigma fun y1 => ..`, or the type of the only variable
@@ -8609,7 +8699,7 @@ fn prove_decreasing(env: &mut arena_ast.Env, ctx: &mut unify_elab.ElabCtx, wf: &
     if wf.script.len() > 0usize { return Result.Ok(decreasing_hole(env, ctx, wf, goal)); }
     let tries: [&[u8]; 6] = [b"omega", b"assumption", b"simp only [List.length_cons] <;> omega", b"simp <;> omega", b"simp_all <;> omega", b"simp_all"];
     let mark = unify_elab.ctx_snapshot(ctx, env);
-    for i in 0usize..tries.len() {
+    for i in 0usize..(if wf.quick then 3usize else tries.len()) {
         match tactics.prove_by_tactic_src(ctx, env, tries[i], goal) {
             Result.Ok(prf) => {
                 let r: u32 = unify_elab.zonk_expr(ctx, env, prf);
@@ -8626,25 +8716,25 @@ fn prove_decreasing(env: &mut arena_ast.Env, ctx: &mut unify_elab.ElabCtx, wf: &
     return Result.Err(m);
 }
 
-// `r q p` for the relation of the measures, from number `at` on
-rec fn prove_smaller(env: &mut arena_ast.Env, ctx: &mut unify_elab.ElabCtx, wf: &WfInfo, q: &[u32], p: &[u32], at: usize) -> Result<u32, vec.Vec<u8>> {
-    let m_q0: u32 = beta(env, wf.measures[at], q);
-    let m_p0: u32 = beta(env, wf.measures[at], p);
+// `r q p` for the relation of the measures, from number `at` on. `q` are arguments of function `to`, `p` of `from_fn`.
+rec fn prove_smaller(env: &mut arena_ast.Env, ctx: &mut unify_elab.ElabCtx, wf: &WfInfo, to: usize, q: &[u32], from_fn: usize, p: &[u32], at: usize) -> Result<u32, vec.Vec<u8>> {
+    let m_q0: u32 = beta(env, wf.measures[to][at], q);
+    let m_p0: u32 = beta(env, wf.measures[from_fn][at], p);
     let m_q: u32 = spread_size(env, m_q0, 0u32);
     let m_p: u32 = spread_size(env, m_p0, 0u32);
     let lt: u32 = nat_rel(env, b"LT.lt", b"instLTNat", m_q, m_p);
-    if at + 1usize == wf.measures.len() { return prove_decreasing(env, ctx, wf, lt); }
+    if at + 1usize == wf.measures[to].len() { return prove_decreasing(env, ctx, wf, lt); }
     // `Prod.Lex Nat.lt rest (a1, b1) (a2, b2)`
     if wf.script.len() > 0usize {
         let (_, whole_rel) = lex_rest(env, wf, at);
-        let sides: [u32; 2] = [lex_value(env, wf, q, at), lex_value(env, wf, p, at)];
+        let sides: [u32; 2] = [lex_value(env, wf, to, q, at), lex_value(env, wf, from_fn, p, at)];
         let whole: u32 = arena_ast.ex_mk_apps(env, whole_rel, &sides);
         return prove_decreasing(env, ctx, wf, whole);
     }
     let nat: u32 = nat_type(env);
     let (beta_ty, rest_rel) = lex_rest(env, wf, at + 1usize);
-    let b_q: u32 = lex_value(env, wf, q, at + 1usize);
-    let b_p: u32 = lex_value(env, wf, p, at + 1usize);
+    let b_q: u32 = lex_value(env, wf, to, q, at + 1usize);
+    let b_p: u32 = lex_value(env, wf, from_fn, p, at + 1usize);
     let zeros: [u32; 2] = [0u32, 0u32];
     let one: [u32; 1] = [0u32];
     let none: [u32; 0] = [];
@@ -8663,7 +8753,7 @@ rec fn prove_smaller(env: &mut arena_ast.Env, ctx: &mut unify_elab.ElabCtx, wf: 
     env.has_err = false;
     let le: u32 = nat_rel(env, b"LE.le", b"instLENat", m_q, m_p);
     let h1: u32 = prove_decreasing(env, ctx, wf, le)?;
-    let h2: u32 = prove_smaller(env, ctx, wf, q, p, at + 1usize)?;
+    let h2: u32 = prove_smaller(env, ctx, wf, to, q, from_fn, p, at + 1usize)?;
     let c: u32 = mk_const(env, b"Prod.Lex.right'", &one);
     let args: [u32; 8] = [beta_ty, rest_rel, m_p, b_p, m_q, b_q, h1, h2];
     return Result.Ok(arena_ast.ex_mk_apps(env, c, &args));
@@ -8674,7 +8764,7 @@ rec fn lex_rest(env: &mut arena_ast.Env, wf: &WfInfo, at: usize) -> (u32, u32) {
     let none: [u32; 0] = [];
     let nat: u32 = nat_type(env);
     let nat_lt: u32 = mk_const(env, b"Nat.lt", &none);
-    if at + 1usize == wf.measures.len() { return (nat, nat_lt); }
+    if at + 1usize == wf.measures[0usize].len() { return (nat, nat_lt); }
     let (t, r) = lex_rest(env, wf, at + 1usize);
     let zeros: [u32; 2] = [0u32, 0u32];
     let prod: u32 = mk_const(env, b"Prod", &zeros);
@@ -8685,10 +8775,10 @@ rec fn lex_rest(env: &mut arena_ast.Env, wf: &WfInfo, at: usize) -> (u32, u32) {
     return (ty, arena_ast.ex_mk_apps(env, lex, &four));
 }
 
-rec fn lex_value(env: &mut arena_ast.Env, wf: &WfInfo, vals: &[u32], at: usize) -> u32 {
-    let m: u32 = beta(env, wf.measures[at], vals);
-    if at + 1usize == wf.measures.len() { return m; }
-    let rest: u32 = lex_value(env, wf, vals, at + 1usize);
+rec fn lex_value(env: &mut arena_ast.Env, wf: &WfInfo, k: usize, vals: &[u32], at: usize) -> u32 {
+    let m: u32 = beta(env, wf.measures[k][at], vals);
+    if at + 1usize == wf.measures[0usize].len() { return m; }
+    let rest: u32 = lex_value(env, wf, k, vals, at + 1usize);
     let (t, _) = lex_rest(env, wf, at + 1usize);
     let zeros: [u32; 2] = [0u32, 0u32];
     let c: u32 = mk_const(env, b"Prod.mk", &zeros);
@@ -8701,7 +8791,7 @@ rec fn lex_value(env: &mut arena_ast.Env, wf: &WfInfo, vals: &[u32], at: usize) 
 rec fn lex_instance(env: &mut arena_ast.Env, wf: &WfInfo, at: usize) -> u32 {
     let none: [u32; 0] = [];
     let base: u32 = mk_const(env, b"Nat.lt_wfRel", &none);
-    if at + 1usize == wf.measures.len() { return base; }
+    if at + 1usize == wf.measures[0usize].len() { return base; }
     let rest: u32 = lex_instance(env, wf, at + 1usize);
     let (t, _) = lex_rest(env, wf, at + 1usize);
     let zeros: [u32; 2] = [0u32, 0u32];
@@ -8847,7 +8937,7 @@ rec fn own_size_instance(env: &mut arena_ast.Env, ctx: &mut unify_elab.ElabCtx, 
     return Option.Some(r);
 }
 
-// Defines `ds` by recursion over `termination_by`, or over the first measure that works
+// Defines `ds` by recursion over `termination_by`, or over the first measures that work
 fn by_wellfounded(
     env: &mut arena_ast.Env,
     st: &mut FrontendState,
@@ -8859,43 +8949,79 @@ fn by_wellfounded(
     lps: &[u32],
     outer: &[u32],
 ) -> Result<(), (usize, vec.Vec<u8>)> {
-    if fns.len() != 1usize {
-        return Result.Err((0usize, bytes_util.clone_bytes(b"barline does not support this for several functions in one 'mutual' block")));
+    let n_fns: usize = fns.len();
+    let mut temps = vec.Vec::<u32>.new();
+    let mut scripts = vec.Vec::<vec.Vec<u8>>.new();
+    let mut given: bool = false;
+    for k in 0usize..n_fns {
+        temps.push(fns[k].temp);
+        let (d_lo, d_hi) = ds[k].decreasing;
+        scripts.push(if d_hi > d_lo then at_its_column(src, toks[d_lo].start, toks[d_hi - 1usize].end) else vec.Vec::<u8>.new());
+        given = given || ds[k].measure.1 > ds[k].measure.0;
+        if fns[k].xs.len() == 0usize { return Result.Err((k, bytes_util.clone_bytes(b"the function has no argument"))); }
     }
-    let f: &RecFn = &fns[0usize];
-    let temps: [u32; 1] = [f.temp];
-    let fixed: usize = fixed_prefix(env, fns, &temps);
-    if fixed == f.xs.len() {
+    let fixed0: usize = fixed_prefix(env, fns, temps.as_slice());
+    if n_fns == 1usize && fixed0 == fns[0usize].xs.len() {
         return Result.Err((0usize, bytes_util.clone_bytes(b"a recursive call has the same arguments")));
     }
-    let ys: &[u32] = &f.xs.as_slice()[fixed..f.xs.len()];
+    let (own, fixed) = with_shared(env, fns, fixed0);
     let n_locals: usize = ctx.local_fvars.len();
     push_locals(env, ctx, outer);
-    push_locals(env, ctx, f.xs.as_slice());
-    let mut script = vec.Vec::<u8>.new();
-    let (d_lo, d_hi) = ds[0usize].decreasing;
-    if d_hi > d_lo { script = at_its_column(src, toks[d_lo].start, toks[d_hi - 1usize].end); }
-    let mut tries = vec.Vec::<vec.Vec<u32>>.new();
-    let (m_lo, m_hi) = ds[0usize].measure;
-    if m_hi > m_lo {
-        let r = given_measure(env, ctx, src, toks, &ds[0usize], f, m_lo, m_hi);
-        match r {
-            Result.Ok(ms) => { tries.push(ms); }
-            Result.Err(e) => {
-                pop_locals_to(ctx, n_locals);
-                return Result.Err((0usize, e));
+    let base: usize = ctx.local_fvars.len();
+    let mut tries = vec.Vec::<vec.Vec<vec.Vec<u32>>>.new();
+    if given {
+        let mut all = vec.Vec::<vec.Vec<u32>>.new();
+        for k in 0usize..n_fns {
+            let (m_lo, m_hi) = ds[k].measure;
+            let mut r: Result<vec.Vec<u32>, vec.Vec<u8>> = Result.Err(bytes_util.clone_bytes(b"incomplete set of termination hints: this function has no `termination_by`"));
+            if m_hi > m_lo {
+                push_locals(env, ctx, fns[k].xs.as_slice());
+                r = given_measure(env, ctx, src, toks, &ds[k], &fns[k], m_lo, m_hi);
+                pop_locals_to(ctx, base);
+            }
+            match r {
+                Result.Ok(ms) => {
+                    let mut now = vec.Vec::<u32>.new();
+                    for i in 0usize..ms.len() { now.push(subst_fvs(env, ms[i], fns[k].xs.as_slice(), own[k].xs.as_slice())); }
+                    if k > 0usize && now.len() != all[0usize].len() {
+                        pop_locals_to(ctx, n_locals);
+                        return Result.Err((k, bytes_util.clone_bytes(b"the measures of the functions have different types")));
+                    }
+                    all.push(now);
+                }
+                Result.Err(e) => {
+                    pop_locals_to(ctx, n_locals);
+                    return Result.Err((k, e));
+                }
             }
         }
-    } else {
-        guess_measures(env, ctx, ys, &mut tries);
+        tries.push(all);
+    } else if n_fns == 1usize {
+        let mut single = vec.Vec::<vec.Vec<u32>>.new();
+        push_locals(env, ctx, own[0usize].xs.as_slice());
+        guess_measures(env, ctx, &own[0usize].xs.as_slice()[fixed..own[0usize].xs.len()], &mut single);
+        pop_locals_to(ctx, base);
+        for i in 0usize..single.len() {
+            let mut all = vec.Vec::<vec.Vec<u32>>.new();
+            all.push(lkernel.clone_u32_vec(single[i].as_slice()));
+            tries.push(all);
+        }
     }
     let mut last = bytes_util.clone_bytes(b"no argument has a size");
-    let mut value: Option<u32> = Option.None;
-    for t in 0usize..tries.len() {
+    let mut value: Option<vec.Vec<u32>> = Option.None;
+    let n_tries: usize = tries.len();
+    let mut calls = vec.Vec::<WfCall>.new();
+    for t in 0usize..n_tries + 1usize {
         if value.is_some() { continue; }
+        if t == n_tries {
+            if given { continue; }
+            match find_measures(env, ctx, &own, fixed, base) {
+                Option.Some(m) => { tries.push(m); }
+                Option.None => { continue; }
+            }
+        }
         let mark = unify_elab.ctx_snapshot(ctx, env);
-        let base: usize = ctx.local_fvars.len();
-        match fix_value(env, ctx, f, fixed, tries[t].as_slice(), script.as_slice()) {
+        match fix_values(env, ctx, &own, fixed, &tries[t], &scripts, false, base, &mut calls) {
             Result.Ok(v) => { value = Option.Some(v); }
             Result.Err(e) => {
                 env.has_err = false;
@@ -8906,20 +9032,24 @@ fn by_wellfounded(
         pop_locals_to(ctx, base);
     }
     pop_locals_to(ctx, n_locals);
-    let Option.Some(v) = value else {
-        if tries.len() > 1usize {
+    let Option.Some(vs) = value else {
+        if !given && (n_tries > 1usize || n_fns > 1usize) {
             return Result.Err((0usize, concat2(b"Could not find a decreasing measure, please use `termination_by` to specify one.\n  ", last.as_slice())));
         }
         return Result.Err((0usize, last));
     };
-    let vals: [u32; 1] = [v];
-    declare_values(env, st, ctx, toks, ds, fns, lps, outer, &vals)?;
-    declare_fix_equation(env, ctx, ds, fns, lps, outer, v);
+    let mut vals = vec.Vec::<u32>.new();
+    for k in 0usize..n_fns { vals.push(subst_fvs(env, vs[k], own[k].xs.as_slice(), fns[k].xs.as_slice())); }
+    declare_values(env, st, ctx, toks, ds, fns, lps, outer, vals.as_slice())?;
+    for k in 0usize..n_fns { declare_fix_equation(env, ctx, ds, fns, k, lps, outer, vals[k]); }
+    for k in 0usize..n_fns {
+        if ds[k].kind != DEF_THEOREM && ds[k].kind != DEF_EXAMPLE { unify_elab.mark_irreducible(ctx, env, fns[k].nm); }
+    }
     // A program cannot run a fixpoint over a proof. Without this one `#eval` says so.
     if ds[0usize].kind == DEF_THEOREM || ds[0usize].kind == DEF_EXAMPLE || ds[0usize].mods.is_noncomputable { return Result.Ok(()); }
     let mut lvs = vec.Vec::<u32>.new();
     for i in 0usize..lps.len() { lvs.push(arena_ast.lv_param(env, lps[i])); }
-    match declare_unsafe(env, toks, ds, &temps, lps, lvs.as_slice(), outer, false) {
+    match declare_unsafe(env, toks, ds, temps.as_slice(), lps, lvs.as_slice(), outer, false) {
         Result.Ok(()) => {}
         Result.Err(_) => { env.has_err = false; }
     }
@@ -8928,6 +9058,11 @@ fn by_wellfounded(
 
 // The body of number `k` of `fns` as it was written, with the declared constants in the calls
 fn text_of(env: &mut arena_ast.Env, fns: &vec.Vec<RecFn>, k: usize, lps: &[u32], outer: &[u32]) -> u32 {
+    return with_constants(env, fns, fns[k].text, lps, outer);
+}
+
+// `e` with the declared constants in the place of the variables for the functions
+fn with_constants(env: &mut arena_ast.Env, fns: &vec.Vec<RecFn>, e: u32, lps: &[u32], outer: &[u32]) -> u32 {
     let mut lvs = vec.Vec::<u32>.new();
     for i in 0usize..lps.len() { lvs.push(arena_ast.lv_param(env, lps[i])); }
     let mut temps = vec.Vec::<u32>.new();
@@ -8937,15 +9072,146 @@ fn text_of(env: &mut arena_ast.Env, fns: &vec.Vec<RecFn>, k: usize, lps: &[u32],
         let c: u32 = arena_ast.ex_const(env, fns[i].nm, lvs.as_slice());
         apps.push(arena_ast.ex_mk_apps(env, c, outer));
     }
-    return subst_fvs(env, fns[k].val, temps.as_slice(), apps.as_slice());
+    return subst_fvs(env, e, temps.as_slice(), apps.as_slice());
+}
+
+// Whether `e` calls one of `fns` with a recursive argument that a binder inside of `e` gives. `at` has the
+// place of that argument for each function, `lead` the number of arguments in front of its own.
+fn calls_on_parts(env: &mut arena_ast.Env, e: u32, fns: &vec.Vec<RecFn>, at: &[usize], lead: usize) -> bool {
+    lkernel.walk_start(env);
+    let mut todo = vec.Vec::<u32>.new();
+    todo.push(e);
+    loop {
+        let Option.Some(cur) = todo.pop() else { return false; };
+        if arena_ast.ex_loose_bvar_range(env, cur) == 0u32 && cur != e && arena_ast.node(env, cur).kind == arena_ast.EK_FVAR { continue; }
+        if !lkernel.walk_first(env, cur) { continue; }
+        if arena_ast.node(env, cur).kind == arena_ast.EK_APP {
+            let (h, args) = arena_ast.ex_get_app_args(env, cur);
+            if arena_ast.node(env, h).kind == arena_ast.EK_CONST {
+                for k in 0usize..fns.len() {
+                    let pos: usize = lead + at[k];
+                    if fns[k].nm == arena_ast.node(env, h).a && args.len() > pos && arena_ast.ex_loose_bvar_range(env, args[pos]) > 0u32 {
+                        return true;
+                    }
+                }
+            }
+        }
+        unify_elab.push_parts(env, cur, &mut todo);
+    }
+}
+
+// `e` with the marks that tell the unifier which matches have to reduce when `f` is opened: a match around a
+// call with a part of what it takes apart, and the alternatives of the innermost of them. The second result
+// tells whether there is a mark. As `addSmartUnfoldingDef` in Lean.
+rec fn with_marks(env: &mut arena_ast.Env, e: u32, fns: &vec.Vec<RecFn>, at: &[usize], lead: usize) -> (u32, bool) {
+    let n = arena_ast.node(env, e);
+    let (k, a, b, c, d, bi) = (n.kind, n.a, n.b, n.c, n.d, n.binder_info);
+    if k == arena_ast.EK_LAM || k == arena_ast.EK_FORALL {
+        let x: u32 = arena_ast.env_mk_fvar(env, a, bi, b, arena_ast.NONE_ID);
+        let body0: u32 = lkernel.inst1(env, c, x);
+        let (body1, any) = with_marks(env, body0, fns, at, lead);
+        if !any { return (e, false); }
+        let arr: [u32; 1] = [x];
+        let body: u32 = lkernel.abstract_fvars_at(env, body1, &arr, 0u32);
+        return (if k == arena_ast.EK_LAM then arena_ast.ex_lam(env, a, bi, b, body) else arena_ast.ex_forall(env, a, bi, b, body), true);
+    }
+    if k == arena_ast.EK_LET {
+        let nd: bool = arena_ast.ex_nondep(env, e);
+        let x: u32 = arena_ast.env_mk_fvar(env, a, arena_ast.BI_DEFAULT, b, c);
+        let body0: u32 = lkernel.inst1(env, d, x);
+        let (v, any1) = with_marks(env, c, fns, at, lead);
+        let (body1, any2) = with_marks(env, body0, fns, at, lead);
+        if !any1 && !any2 { return (e, false); }
+        let arr: [u32; 1] = [x];
+        let body: u32 = lkernel.abstract_fvars_at(env, body1, &arr, 0u32);
+        return (arena_ast.ex_let(env, a, b, v, body, nd), true);
+    }
+    if k == arena_ast.EK_MDATA {
+        return with_marks(env, a, fns, at, lead);
+    }
+    if k == arena_ast.EK_PROJ {
+        let (s, any) = with_marks(env, c, fns, at, lead);
+        return (if any then arena_ast.ex_proj(env, a, b, s) else e, any);
+    }
+    if k != arena_ast.EK_APP {
+        return (e, false);
+    }
+    let (h, args) = arena_ast.ex_get_app_args(env, e);
+    let mut any: bool = false;
+    let mut out = vec.Vec::<u32>.new();
+    if arena_ast.node(env, h).kind == arena_ast.EK_CONST {
+        let h_nm: u32 = arena_ast.node(env, h).a;
+        let info = if simp_engine.is_matcher_name(env, h_nm) then simp_engine.find_matcher(env, h_nm) else Option.None;
+        match info {
+            Option.Some(m) => {
+                let first: usize = (m.nparams + 1u32 + m.ndiscr) as usize;
+                let end: usize = first + (m.nalts as usize);
+                if args.len() >= end && calls_on_parts(env, e, fns, at, lead) {
+                    for i in 0usize..end {
+                        if i < first {
+                            out.push(args[i]);
+                        } else {
+                            let left: usize = alt_binders(env, h_nm, i);
+                            out.push(marked_alt(env, args[i], left, fns, at, lead));
+                        }
+                    }
+                    let app: u32 = arena_ast.ex_mk_apps(env, h, out.as_slice());
+                    let whole: u32 = arena_ast.ex_mdata(env, app);
+                    return (arena_ast.ex_mk_apps(env, whole, &args.as_slice()[end..args.len()]), true);
+                }
+            }
+            Option.None => {}
+        }
+    }
+    for i in 0usize..args.len() {
+        let (r, m) = with_marks(env, args[i], fns, at, lead);
+        any = any || m;
+        out.push(r);
+    }
+    let (h2, m2) = if arena_ast.node(env, h).kind == arena_ast.EK_CONST then (h, false) else with_marks(env, h, fns, at, lead);
+    return if any || m2 then (arena_ast.ex_mk_apps(env, h2, out.as_slice()), true) else (e, false);
+}
+
+// The number of variables of the alternative that a matcher takes as its argument `i`
+fn alt_binders(env: &mut arena_ast.Env, nm: u32, i: usize) -> usize {
+    let Option.Some(di) = olean_io.env_ensure_decl(env, nm) else { return 0usize; };
+    let mut ty: u32 = env.decls[di as usize].ty;
+    for _ in 0usize..i {
+        if arena_ast.node(env, ty).kind != arena_ast.EK_FORALL { return 0usize; }
+        ty = arena_ast.node(env, ty).c;
+    }
+    if arena_ast.node(env, ty).kind != arena_ast.EK_FORALL { return 0usize; }
+    let mut dom: u32 = arena_ast.node(env, ty).b;
+    let mut n: usize = 0usize;
+    while arena_ast.node(env, dom).kind == arena_ast.EK_FORALL {
+        dom = arena_ast.node(env, dom).c;
+        n = n + 1usize;
+    }
+    return n;
+}
+
+rec fn marked_alt(env: &mut arena_ast.Env, e: u32, left: usize, fns: &vec.Vec<RecFn>, at: &[usize], lead: usize) -> u32 {
+    let n = arena_ast.node(env, e);
+    let (k, a, b, c, bi) = (n.kind, n.a, n.b, n.c, n.binder_info);
+    if left > 0usize && k == arena_ast.EK_LAM {
+        let x: u32 = arena_ast.env_mk_fvar(env, a, bi, b, arena_ast.NONE_ID);
+        let body0: u32 = lkernel.inst1(env, c, x);
+        let body1: u32 = marked_alt(env, body0, left - 1usize, fns, at, lead);
+        let arr: [u32; 1] = [x];
+        let body: u32 = lkernel.abstract_fvars_at(env, body1, &arr, 0u32);
+        return arena_ast.ex_lam(env, a, bi, b, body);
+    }
+    let (r, any) = with_marks(env, e, fns, at, lead);
+    return if any then r else arena_ast.ex_mdata(env, r);
 }
 
 // `f._sunfold`, the text of a function by structural recursion: what `simp [f]`, `rw [f]` and `unfold f` show
-fn declare_text(env: &mut arena_ast.Env, ds: &vec.Vec<DefDecl>, fns: &vec.Vec<RecFn>, k: usize, lps: &[u32], outer: &[u32]) {
+fn declare_text(env: &mut arena_ast.Env, ds: &vec.Vec<DefDecl>, fns: &vec.Vec<RecFn>, k: usize, lps: &[u32], outer: &[u32], at: &[usize]) {
     if ds[k].kind == DEF_THEOREM || ds[k].kind == DEF_EXAMPLE { return; }
     let mut binders = lkernel.clone_u32_vec(outer);
     binders.extend_from_slice(fns[k].xs.as_slice());
-    let text: u32 = text_of(env, fns, k, lps, outer);
+    let bare: u32 = text_of(env, fns, k, lps, outer);
+    let (text, _) = with_marks(env, bare, fns, at, outer.len());
     let ty: u32 = bind_fvs(env, binders.as_slice(), fns[k].ty, false);
     let val: u32 = bind_fvs(env, binders.as_slice(), text, true);
     let nm: u32 = arena_ast.name_str(env, fns[k].nm, b"_sunfold");
@@ -8963,12 +9229,13 @@ fn declare_fix_equation(
     ctx: &mut unify_elab.ElabCtx,
     ds: &vec.Vec<DefDecl>,
     fns: &vec.Vec<RecFn>,
+    k: usize,
     lps: &[u32],
     outer: &[u32],
     fix: u32,
 ) {
-    if ds[0usize].kind == DEF_THEOREM || ds[0usize].kind == DEF_EXAMPLE { return; }
-    let f: &RecFn = &fns[0usize];
+    if ds[k].kind == DEF_THEOREM || ds[k].kind == DEF_EXAMPLE { return; }
+    let f: &RecFn = &fns[k];
     let Option.Some(lv) = level_of_type(env, f.ty) else {
         env.has_err = false;
         return;
@@ -8979,7 +9246,7 @@ fn declare_fix_equation(
     binders.extend_from_slice(f.xs.as_slice());
     let c: u32 = arena_ast.ex_const(env, f.nm, lvs.as_slice());
     let lhs: u32 = arena_ast.ex_mk_apps(env, c, binders.as_slice());
-    let text: u32 = text_of(env, fns, 0usize, lps, outer);
+    let text: u32 = text_of(env, fns, k, lps, outer);
     let one_lv: [u32; 1] = [lv];
     let eq_c: u32 = mk_const(env, b"Eq", &one_lv);
     let eq_args: [u32; 3] = [f.ty, lhs, text];
@@ -8999,8 +9266,12 @@ fn declare_fix_equation(
     env.has_err = false;
     let (_, sides) = arena_ast.ex_get_app_args(env, step_ty);
     if sides.len() != 3usize { return; }
-    let mid: u32 = tactics.beta_all(env, sides[2usize]);
-    let mid_args: [u32; 3] = [f.ty, mid, text];
+    // The tuple is known: what takes it apart goes away
+    let mid0: u32 = if fns.len() > 1usize then known_tuple(env, sides[2usize]) else sides[2usize];
+    let mid: u32 = tactics.beta_all(env, mid0);
+    // The cases are those of `casesOn`, on both sides
+    let opened: u32 = with_constants(env, fns, f.val, lps, outer);
+    let mid_args: [u32; 3] = [f.ty, mid, opened];
     let mid_ty: u32 = arena_ast.ex_mk_apps(env, eq_c, &mid_args);
     let n_locals: usize = ctx.local_fvars.len();
     push_locals(env, ctx, binders.as_slice());
@@ -9024,6 +9295,27 @@ fn declare_fix_equation(
         unify_elab.ctx_restore(ctx, env, &mark);
     }
     pop_locals_to(ctx, n_locals);
+}
+
+// `e`, a function of the packed arguments applied to a tuple, without the steps that take the tuple apart
+fn known_tuple(env: &mut arena_ast.Env, e: u32) -> u32 {
+    let n_sum: u32 = intern_dotted_name(env, b"PSum.casesOn");
+    let n_sigma: u32 = intern_dotted_name(env, b"PSigma.casesOn");
+    let n_inl: u32 = intern_dotted_name(env, b"PSum.inl");
+    let mut cur: u32 = beta_head(env, e);
+    loop {
+        let (h, args) = arena_ast.ex_get_app_args(env, cur);
+        if arena_ast.node(env, h).kind != arena_ast.EK_CONST { return cur; }
+        let nm: u32 = arena_ast.node(env, h).a;
+        let n_args: usize = if nm == n_sum then 6usize else 5usize;
+        if (nm != n_sum && nm != n_sigma) || args.len() < n_args { return cur; }
+        let (c, parts) = arena_ast.ex_get_app_args(env, args[3usize]);
+        if arena_ast.node(env, c).kind != arena_ast.EK_CONST || parts.len() != n_args - (if nm == n_sum then 3usize else 1usize) { return cur; }
+        let right: bool = nm == n_sum && arena_ast.node(env, c).a != n_inl;
+        let mut all = lkernel.clone_u32_vec(&parts.as_slice()[2usize..parts.len()]);
+        all.extend_from_slice(&args.as_slice()[n_args..args.len()]);
+        cur = beta(env, args[if right then 5usize else 4usize], all.as_slice());
+    }
 }
 
 fn add_equation(env: &mut arena_ast.Env, nm: u32, lps: &[u32], ty: u32, binders: &[u32], proof: u32) -> bool {
@@ -9116,28 +9408,72 @@ fn guess_measures(env: &mut arena_ast.Env, ctx: &mut unify_elab.ElabCtx, ys: &[u
     }
 }
 
-// `WellFounded.fix wf F (pack ys)`, a value over `f.xs`
-fn fix_value(env: &mut arena_ast.Env, ctx: &mut unify_elab.ElabCtx, f: &RecFn, fixed: usize, measures: &[u32], script: &[u8]) -> Result<u32, vec.Vec<u8>> {
-    let ys: &[u32] = &f.xs.as_slice()[fixed..f.xs.len()];
-    let Option.Some(packed) = pack_type(env, ys) else { return Result.Err(take_env_err(env)); };
+// Per function `WellFounded.fix wf F (pack ys)`, a value over its `xs`. The first `fixed` variables are the same
+// for all functions. With `collect` the values are none, and `calls` gets the recursive calls.
+fn fix_values(
+    env: &mut arena_ast.Env,
+    ctx: &mut unify_elab.ElabCtx,
+    fns: &vec.Vec<RecFn>,
+    fixed: usize,
+    measures: &vec.Vec<vec.Vec<u32>>,
+    scripts: &vec.Vec<vec.Vec<u8>>,
+    collect: bool,
+    base: usize,
+    calls: &mut vec.Vec<WfCall>,
+) -> Result<vec.Vec<u32>, vec.Vec<u8>> {
+    let n_fns: usize = fns.len();
+    let mut wf = no_wf();
+    wf.on = true;
+    wf.collect = collect;
+    wf.base = base;
+    for k in 0usize..n_fns {
+        let ys: &[u32] = &fns[k].xs.as_slice()[fixed..fns[k].xs.len()];
+        let Option.Some(part) = pack_type(env, ys) else { return Result.Err(take_env_err(env)); };
+        wf.parts.push(part);
+        wf.ns.push(ys.len());
+        let mut own = vec.Vec::<u32>.new();
+        for i in 0usize..measures[k].len() { own.push(bind_plain_lam(env, ys, measures[k][i])); }
+        wf.measures.push(own);
+    }
+    let Option.Some(packed) = sum_type(env, wf.parts.as_slice()) else { return Result.Err(take_env_err(env)); };
+    wf.packed = packed;
     let Option.Some(a_lv) = level_of_type(env, packed) else { return Result.Err(take_env_err(env)); };
-    let Option.Some(r_lv) = level_of_type(env, f.ty) else { return Result.Err(take_env_err(env)); };
-    let mut wf = WfInfo.{ on: true, packed: packed, n: ys.len(), measures: vec.Vec::<u32>.new(), script: bytes_util.clone_bytes(script), first: ctx.local_fvars.len() - ys.len() };
-    for i in 0usize..measures.len() { wf.measures.push(bind_plain_lam(env, ys, measures[i])); }
+    let Option.Some(r_lv) = level_of_type(env, fns[0usize].ty) else { return Result.Err(take_env_err(env)); };
     let p: u32 = mk_fv(env, b"p", arena_ast.BI_DEFAULT, packed);
     let one_p: [u32; 1] = [p];
-    let parts = unpack(env, p, ys.len());
-    let p_ty: u32 = subst_fvs(env, f.ty, ys, parts.as_slice());
-    let motive: u32 = bind_plain_lam(env, &one_p, p_ty);
+    // Per function its type and its measure, functions of the packed arguments
+    let mut tys = vec.Vec::<u32>.new();
+    let mut vals = vec.Vec::<u32>.new();
+    for k in 0usize..n_fns {
+        let Option.Some(lv) = level_of_type(env, fns[k].ty) else { return Result.Err(take_env_err(env)); };
+        if lv != r_lv && !arena_ast.lv_is_equiv(env, lv, r_lv) {
+            return Result.Err(bytes_util.clone_bytes(b"the types of the functions are in different universes"));
+        }
+        let ys: &[u32] = &fns[k].xs.as_slice()[fixed..fns[k].xs.len()];
+        let t: u32 = if n_fns == 1usize then p else mk_fv(env, b"p", arena_ast.BI_DEFAULT, wf.parts[k]);
+        let one_t: [u32; 1] = [t];
+        let us = unpack(env, t, ys.len());
+        let t_ty: u32 = subst_fvs(env, fns[k].ty, ys, us.as_slice());
+        tys.push(bind_plain_lam(env, &one_t, t_ty));
+        let v: u32 = lex_value(env, &wf, k, us.as_slice(), 0usize);
+        vals.push(bind_plain_lam(env, &one_t, v));
+    }
+    let r_sort: u32 = arena_ast.ex_sort(env, r_lv);
+    let r_up: u32 = arena_ast.lv_succ(env, r_lv);
+    let to_sort: u32 = bind_plain_lam(env, &one_p, r_sort);
+    let m_body: u32 = sum_cases(env, packed, r_up, to_sort, p, tys.as_slice());
+    let motive: u32 = bind_plain_lam(env, &one_p, m_body);
     // The relation
     let (val_ty, _) = lex_rest(env, &wf, 0usize);
-    let val: u32 = lex_value(env, &wf, parts.as_slice(), 0usize);
+    let to_val: u32 = bind_plain_lam(env, &one_p, val_ty);
+    let type_lv: u32 = env.l_one;
+    let val: u32 = sum_cases(env, packed, type_lv, to_val, p, vals.as_slice());
     let val_fn: u32 = bind_plain_lam(env, &one_p, val);
     let lv1: [u32; 1] = [a_lv];
     let inv_lvs: [u32; 2] = [a_lv, env.l_one];
     let inv: u32 = mk_const(env, b"invImage", &inv_lvs);
-    let base: u32 = lex_instance(env, &wf, 0usize);
-    let inv_args: [u32; 4] = [packed, val_ty, val_fn, base];
+    let base_rel: u32 = lex_instance(env, &wf, 0usize);
+    let inv_args: [u32; 4] = [packed, val_ty, val_fn, base_rel];
     let inst: u32 = arena_ast.ex_mk_apps(env, inv, &inv_args);
     let two: [u32; 2] = [packed, inst];
     let rel_c: u32 = mk_const(env, b"WellFoundedRelation.rel", &lv1);
@@ -9145,31 +9481,94 @@ fn fix_value(env: &mut arena_ast.Env, ctx: &mut unify_elab.ElabCtx, f: &RecFn, f
     let wf_c: u32 = mk_const(env, b"WellFoundedRelation.wf", &lv1);
     let hwf: u32 = arena_ast.ex_mk_apps(env, wf_c, &two);
 
-    // `∀ q, rel q (pack ys) → motive q`
-    let whole: u32 = pack_vals(env, packed, ys);
-    let hyp_ty: u32 = wf_hyp_type(env, packed, rel, motive, whole);
-    let hyp: u32 = mk_fv(env, b"ih", arena_ast.BI_DEFAULT, hyp_ty);
-    let Option.Some(h_lv) = level_of_type(env, hyp_ty) else { return Result.Err(take_env_err(env)); };
-    let temps: [u32; 1] = [f.temp];
-    let body0: u32 = ite_to_dite(env, f.val, &temps);
-    let mut rc = plain_rec_ctx(env, f, fixed);
-    rc.wf = wf;
-    let ind = Induct.{ hyp: hyp, ty: hyp_ty, level: h_lv };
-    let Option.Some(body) = use_below(env, ctx, &mut rc, body0, ind) else {
-        if rc.why.len() == 0usize { return Result.Err(take_env_err(env)); }
-        return Result.Err(bytes_util.clone_bytes(rc.why.as_slice()));
-    };
-    // `fun p ih => ..`, with `p` taken apart
-    let mut inner: u32 = body;
-    {
-        let hs: [u32; 1] = [hyp];
-        inner = bind_plain_lam(env, &hs, inner);
+    let mut rc = new_rec_ctx();
+    rc.fixed = fixed;
+    for k in 0usize..n_fns {
+        rc.temps.push(fns[k].temp);
+        rc.arity.push(fns[k].xs.len());
+        rc.major.push(0usize);
+        rc.indices.push(vec.Vec::<usize>.new());
+        rc.temp_tys.push(fv_type(env, fns[k].temp));
     }
+    rc.wf = wf;
+    let mut steps = vec.Vec::<u32>.new();
+    let mut wholes = vec.Vec::<u32>.new();
+    let mut lv_goal: u32 = r_lv;
+    for k in 0usize..n_fns {
+        let n_locals: usize = ctx.local_fvars.len();
+        push_locals(env, ctx, fns[k].xs.as_slice());
+        let ys: &[u32] = &fns[k].xs.as_slice()[fixed..fns[k].xs.len()];
+        rc.wf.first = ctx.local_fvars.len() - ys.len();
+        rc.wf.script = bytes_util.clone_bytes(scripts[k].as_slice());
+        // `∀ q, rel q (pack ys) → motive q`
+        let part: u32 = rc.wf.parts[k];
+        let own_whole: u32 = pack_vals(env, part, ys);
+        let whole: u32 = inject(env, packed, k, n_fns, own_whole);
+        wholes.push(whole);
+        let hyp_ty: u32 = wf_hyp_type(env, packed, rel, motive, whole);
+        let hyp: u32 = mk_fv(env, b"ih", arena_ast.BI_DEFAULT, hyp_ty);
+        let Option.Some(h_lv) = level_of_type(env, hyp_ty) else { return Result.Err(take_env_err(env)); };
+        lv_goal = arena_ast.lv_imax(env, h_lv, r_lv);
+        let body0: u32 = ite_to_dite(env, fns[k].val, rc.temps.as_slice());
+        let ind = Induct.{ hyp: hyp, ty: hyp_ty, level: h_lv };
+        let Option.Some(body1) = use_below(env, ctx, &mut rc, body0, ind) else {
+            if rc.why.len() == 0usize { return Result.Err(take_env_err(env)); }
+            return Result.Err(bytes_util.clone_bytes(rc.why.as_slice()));
+        };
+        let mut body: u32 = body1;
+        if scripts[k].len() > 0usize && !collect { body = fill_decreasing(env, ctx, scripts[k].as_slice(), body1)?; }
+        pop_locals_to(ctx, n_locals);
+        // `fun p ih => ..`, with `p` taken apart
+        let hs: [u32; 1] = [hyp];
+        let inner: u32 = bind_plain_lam(env, &hs, body);
+        steps.push(unpacked_step(env, ys, part, inner, k, n_fns, packed, rel, motive, tys[k], lv_goal));
+    }
+    if collect {
+        while rc.calls.len() > 0usize {
+            let Option.Some(c) = rc.calls.pop() else { break; };
+            calls.push(c);
+        }
+        return Result.Ok(vec.Vec::<u32>.new());
+    }
+    let mut step: u32 = steps[0usize];
+    if n_fns > 1usize {
+        let hyp_at: u32 = wf_hyp_type(env, packed, rel, motive, p);
+        let goal: u32 = beta(env, motive, &one_p);
+        let s_ty: u32 = arena_ast.ex_forall(env, 0u32, arena_ast.BI_DEFAULT, hyp_at, goal);
+        let s_motive: u32 = bind_plain_lam(env, &one_p, s_ty);
+        let s_body: u32 = sum_cases(env, packed, lv_goal, s_motive, p, steps.as_slice());
+        step = bind_plain_lam(env, &one_p, s_body);
+    }
+    let fix_lvs: [u32; 2] = [a_lv, r_lv];
+    let fix: u32 = mk_const(env, b"WellFounded.fix", &fix_lvs);
+    let mut out = vec.Vec::<u32>.new();
+    for k in 0usize..n_fns {
+        let args: [u32; 6] = [packed, motive, rel, hwf, step, wholes[k]];
+        out.push(arena_ast.ex_mk_apps(env, fix, &args));
+    }
+    return Result.Ok(out);
+}
+
+// `inner`, a function of the hypothesis over the variables `ys`, as a function of the tuple of them in front.
+// It is about function `k` of `n_fns`, and `own_ty` is its type as a function of that tuple.
+fn unpacked_step(
+    env: &mut arena_ast.Env,
+    ys: &[u32],
+    part: u32,
+    inner0: u32,
+    k: usize,
+    n_fns: usize,
+    packed: u32,
+    rel: u32,
+    motive: u32,
+    own_ty: u32,
+    lv_goal: u32,
+) -> u32 {
+    let mut inner: u32 = inner0;
     let mut packs = vec.Vec::<(u32, u32)>.new();
     // Variables for the rest of the tuple at each step
-    let mut rest_ty: u32 = packed;
+    let mut rest_ty: u32 = part;
     let mut before = vec.Vec::<u32>.new();
-    let lv_goal: u32 = arena_ast.lv_imax(env, h_lv, r_lv);
     while before.len() + 1usize < ys.len() {
         let t: u32 = mk_fv(env, b"p", arena_ast.BI_DEFAULT, rest_ty);
         packs.push((t, rest_ty));
@@ -9178,42 +9577,237 @@ fn fix_value(env: &mut arena_ast.Env, ctx: &mut unify_elab.ElabCtx, f: &RecFn, f
         rest_ty = beta(env, pa[1usize], &y);
         before.push(ys[before.len()]);
     }
-    let mut k: usize = packs.len();
-    while k > 0usize {
-        k = k - 1usize;
-        let (t, t_ty) = packs[k];
-        // The packed value when only the first `k` parts are known
+    let mut i: usize = packs.len();
+    while i > 0usize {
+        i = i - 1usize;
+        let (t, t_ty) = packs[i];
+        // The packed value when only the first `i` parts are known
         let mut vals = vec.Vec::<u32>.new();
-        for j in 0usize..k { vals.push(ys[j]); }
+        for j in 0usize..i { vals.push(ys[j]); }
         vals.push(t);
-        let at: u32 = pack_vals(env, packed, vals.as_slice());
+        let own_at: u32 = pack_vals(env, part, vals.as_slice());
+        let at: u32 = inject(env, packed, k, n_fns, own_at);
         let hyp_at: u32 = wf_hyp_type(env, packed, rel, motive, at);
-        let one_at: [u32; 1] = [at];
-        let goal: u32 = beta(env, motive, &one_at);
+        let one_at: [u32; 1] = [own_at];
+        let goal: u32 = beta(env, own_ty, &one_at);
         let m_body: u32 = arena_ast.ex_forall(env, 0u32, arena_ast.BI_DEFAULT, hyp_at, goal);
         let one_t: [u32; 1] = [t];
         let m: u32 = bind_plain_lam(env, &one_t, m_body);
         let (h, pa) = arena_ast.ex_get_app_args(env, t_ty);
-        let mut lvs = vec.Vec::<u32>.new();
-        lvs.push(lv_goal);
+        let mut lvs = one_u32(lv_goal);
         let own = arena_ast.ex_get_levels(env, h);
         lvs.extend_from_slice(own.as_slice());
         let c: u32 = mk_const(env, b"PSigma.casesOn", lvs.as_slice());
         // The minor premise binds this part and the variable of the next step
-        let next: u32 = if k + 1usize < packs.len() then packs[k + 1usize].0 else ys[ys.len() - 1usize];
-        let bs: [u32; 2] = [ys[k], next];
+        let next: u32 = if i + 1usize < packs.len() then packs[i + 1usize].0 else ys[ys.len() - 1usize];
+        let bs: [u32; 2] = [ys[i], next];
         let minor: u32 = bind_plain_lam(env, &bs, inner);
         let args: [u32; 5] = [pa[0usize], pa[1usize], m, t, minor];
         inner = arena_ast.ex_mk_apps(env, c, &args);
     }
-    let first: u32 = if packs.len() > 0usize then packs[0usize].0 else ys[0usize];
-    let f_bs: [u32; 1] = [first];
-    let step: u32 = bind_plain_lam(env, &f_bs, inner);
-    let fix_lvs: [u32; 2] = [a_lv, r_lv];
-    let fix: u32 = mk_const(env, b"WellFounded.fix", &fix_lvs);
-    let args: [u32; 6] = [packed, motive, rel, hwf, step, whole];
-    let value: u32 = arena_ast.ex_mk_apps(env, fix, &args);
-    return if script.len() == 0usize then Result.Ok(value) else fill_decreasing(env, ctx, script, value);
+    let first: [u32; 1] = [if packs.len() > 0usize then packs[0usize].0 else ys[0usize]];
+    return bind_plain_lam(env, &first, inner);
+}
+
+// `fns` with the same variables for the first arguments, which no call changes. The second result says how many
+// they are: at most `fixed`, and each function has more arguments than that.
+fn with_shared(env: &mut arena_ast.Env, fns: &vec.Vec<RecFn>, fixed0: usize) -> (vec.Vec<RecFn>, usize) {
+    let mut fixed: usize = fixed0;
+    let lead: &[u32] = fns[0usize].xs.as_slice();
+    for k in 0usize..fns.len() {
+        if fns[k].xs.len() > 0usize { fixed = fixed.min(fns[k].xs.len() - 1usize); }
+        let mut j: usize = 0usize;
+        while j < fixed {
+            let t0: u32 = fv_type(env, fns[k].xs[j]);
+            let t: u32 = subst_fvs(env, t0, &fns[k].xs.as_slice()[0usize..j], &lead[0usize..j]);
+            let own: u32 = fv_type(env, lead[j]);
+            if t != own && !lkernel.is_def_eq(env, t, own, 0u32) { fixed = j; }
+            env.has_err = false;
+            j = j + 1usize;
+        }
+    }
+    let mut out = vec.Vec::<RecFn>.new();
+    for k in 0usize..fns.len() {
+        let old: &[u32] = fns[k].xs.as_slice();
+        if k == 0usize {
+            out.push(RecFn.{ nm: fns[k].nm, temp: fns[k].temp, xs: lkernel.clone_u32_vec(old), ty: fns[k].ty, val: fns[k].val, text: fns[k].text });
+            continue;
+        }
+        let mut xs = lkernel.clone_u32_vec(&lead[0usize..fixed]);
+        for i in fixed..old.len() {
+            let nm: u32 = fv_name(env, old[i]);
+            let bi: u32 = env.fvar_bis[arena_ast.node(env, old[i]).a as usize];
+            let t0: u32 = fv_type(env, old[i]);
+            let t: u32 = subst_fvs(env, t0, &old[0usize..i], xs.as_slice());
+            xs.push(arena_ast.env_mk_fvar(env, nm, bi, t, arena_ast.NONE_ID));
+        }
+        let ty: u32 = subst_fvs(env, fns[k].ty, old, xs.as_slice());
+        let val: u32 = subst_fvs(env, fns[k].val, old, xs.as_slice());
+        let text: u32 = subst_fvs(env, fns[k].text, old, xs.as_slice());
+        out.push(RecFn.{ nm: fns[k].nm, temp: fns[k].temp, xs: xs, ty: ty, val: val, text: text });
+    }
+    return (out, fixed);
+}
+
+const REL_LESS: u32 = 1u32;
+const REL_SAME: u32 = 2u32;
+const REL_NONE: u32 = 3u32;
+
+// How the measure `cand`, one function per function, changes at the call `c`
+fn measure_at_call(env: &mut arena_ast.Env, ctx: &mut unify_elab.ElabCtx, wf: &WfInfo, c: &WfCall, cand: &[u32]) -> u32 {
+    let q0: u32 = beta(env, cand[c.to], c.q.as_slice());
+    let p0: u32 = beta(env, cand[c.caller], c.p.as_slice());
+    let q: u32 = spread_size(env, q0, 0u32);
+    let p: u32 = spread_size(env, p0, 0u32);
+    let same: bool = q == p || lkernel.is_def_eq(env, q, p, 0u32);
+    env.has_err = false;
+    if same { return REL_SAME; }
+    pop_locals_to(ctx, wf.base);
+    for i in 0usize..c.fvars.len() { unify_elab.elab_ctx_push_local(ctx, c.names[i], c.fvars[i]); }
+    let lt: u32 = nat_rel(env, b"LT.lt", b"instLTNat", q, p);
+    let le: u32 = nat_rel(env, b"LE.le", b"instLENat", q, p);
+    let mark = unify_elab.ctx_snapshot(ctx, env);
+    let mut r: u32 = REL_NONE;
+    if prove_decreasing(env, ctx, wf, lt).is_ok() { r = REL_LESS; }
+    env.has_err = false;
+    unify_elab.ctx_restore(ctx, env, &mark);
+    if r == REL_NONE {
+        if prove_decreasing(env, ctx, wf, le).is_ok() { r = REL_SAME; }
+        env.has_err = false;
+        unify_elab.ctx_restore(ctx, env, &mark);
+    }
+    pop_locals_to(ctx, wf.base);
+    return r;
+}
+
+// Measures for `termination_by` as Lean guesses them: one argument of each function, in all ways to choose, or the
+// number of the function. Again and again the first that never grows and gets smaller at some calls; the calls
+// where it only stays are left for the next.
+fn find_measures(env: &mut arena_ast.Env, ctx: &mut unify_elab.ElabCtx, fns: &vec.Vec<RecFn>, fixed: usize, base: usize) -> Option<vec.Vec<vec.Vec<u32>>> {
+    let n_fns: usize = fns.len();
+    let zero: u32 = nat_literal(env, 0u64);
+    let one: u32 = nat_literal(env, 1u64);
+    let mut sizes = vec.Vec::<vec.Vec<u32>>.new();
+    let mut most: usize = 0usize;
+    for k in 0usize..n_fns {
+        let mut own = vec.Vec::<u32>.new();
+        push_locals(env, ctx, fns[k].xs.as_slice());
+        for i in fixed..fns[k].xs.len() {
+            let x: u32 = fns[k].xs[i];
+            let ty: u32 = fv_type(env, x);
+            if !lkernel.is_prop(env, ty, 0u32) {
+                env.has_err = false;
+                if ty == nat_type(env) {
+                    own.push(x);
+                } else {
+                    match size_of(env, ctx, ty, x) {
+                        Option.Some(s) => { own.push(s); }
+                        Option.None => {}
+                    }
+                }
+            }
+            env.has_err = false;
+        }
+        pop_locals_to(ctx, base);
+        if own.len() == 0usize { own.push(zero); }
+        most = most.max(own.len());
+        sizes.push(own);
+    }
+    // First the same place in each function, then the other choices
+    let mut cands = vec.Vec::<vec.Vec<u32>>.new();
+    for i in 0usize..most {
+        let mut c = vec.Vec::<u32>.new();
+        for k in 0usize..n_fns {
+            if i < sizes[k].len() { c.push(sizes[k][i]); }
+        }
+        if c.len() == n_fns { cands.push(c); }
+    }
+    let mut at = vec.Vec::<usize>.new();
+    at.resize(n_fns, 0usize);
+    while n_fns > 1usize && cands.len() < 64usize {
+        let mut uniform: bool = true;
+        for k in 0usize..n_fns { uniform = uniform && at[k] == at[0usize]; }
+        if !uniform {
+            let mut c = vec.Vec::<u32>.new();
+            for k in 0usize..n_fns { c.push(sizes[k][at[k]]); }
+            cands.push(c);
+        }
+        let mut k: usize = n_fns;
+        while k > 0usize {
+            at[k - 1usize] = at[k - 1usize] + 1usize;
+            if at[k - 1usize] < sizes[k - 1usize].len() { break; }
+            at[k - 1usize] = 0usize;
+            k = k - 1usize;
+        }
+        if k == 0usize { break; }
+    }
+    for i in 0usize..n_fns {
+        if n_fns == 1usize { break; }
+        let mut c = vec.Vec::<u32>.new();
+        for k in 0usize..n_fns { c.push(if k == i then one else zero); }
+        cands.push(c);
+    }
+    let mut some = vec.Vec::<vec.Vec<u32>>.new();
+    let mut no_scripts = vec.Vec::<vec.Vec<u8>>.new();
+    for k in 0usize..n_fns {
+        some.push(one_u32(zero));
+        no_scripts.push(vec.Vec::<u8>.new());
+    }
+    let mut calls = vec.Vec::<WfCall>.new();
+    let r = fix_values(env, ctx, fns, fixed, &some, &no_scripts, true, base, &mut calls);
+    pop_locals_to(ctx, base);
+    env.has_err = false;
+    if r.is_err() || calls.len() == 0usize { return Option.None; }
+    let mut closed = vec.Vec::<vec.Vec<u32>>.new();
+    for i in 0usize..cands.len() {
+        let mut c = vec.Vec::<u32>.new();
+        for k in 0usize..n_fns { c.push(bind_plain_lam(env, &fns[k].xs.as_slice()[fixed..fns[k].xs.len()], cands[i][k])); }
+        closed.push(c);
+    }
+    let mut wf = no_wf();
+    wf.base = base;
+    for round in 0usize..2usize {
+        wf.quick = round == 0usize;
+        let mut open = vec.Vec::<bool>.new();
+        open.resize(calls.len(), true);
+        let mut left: usize = calls.len();
+        let mut used = vec.Vec::<bool>.new();
+        used.resize(cands.len(), false);
+        let mut known = vec.Vec::<u32>.new();
+        known.resize(cands.len() * calls.len(), 0u32);
+        let mut out = vec.Vec::<vec.Vec<u32>>.new();
+        for k in 0usize..n_fns {
+            let _ = k;
+            out.push(vec.Vec::<u32>.new());
+        }
+        while left > 0usize {
+            let mut found: usize = cands.len();
+            for i in 0usize..cands.len() {
+                if used[i] || found < cands.len() { continue; }
+                let mut less: bool = false;
+                let mut fits: bool = true;
+                for c in 0usize..calls.len() {
+                    if !open[c] || !fits { continue; }
+                    let slot: usize = i * calls.len() + c;
+                    if known[slot] == 0u32 { known[slot] = measure_at_call(env, ctx, &wf, &calls[c], closed[i].as_slice()); }
+                    if known[slot] == REL_LESS { less = true; }
+                    if known[slot] == REL_NONE { fits = false; }
+                }
+                if fits && less { found = i; }
+            }
+            if found == cands.len() { break; }
+            used[found] = true;
+            for k in 0usize..n_fns { out[k].push(cands[found][k]); }
+            for c in 0usize..calls.len() {
+                if open[c] && known[found * calls.len() + c] == REL_LESS {
+                    open[c] = false;
+                    left = left - 1usize;
+                }
+            }
+        }
+        if left == 0usize { return Option.Some(out); }
+    }
+    return Option.None;
 }
 
 fn wf_hyp_type(env: &mut arena_ast.Env, packed: u32, rel: u32, motive: u32, at: u32) -> u32 {
@@ -9226,32 +9820,37 @@ fn wf_hyp_type(env: &mut arena_ast.Env, packed: u32, rel: u32, motive: u32, at: 
     return bind_plain_pi(env, &one, arrow);
 }
 
-fn plain_rec_ctx(env: &mut arena_ast.Env, f: &RecFn, fixed: usize) -> RecCtx {
-    let mut rc = new_rec_ctx();
-    rc.temps.push(f.temp);
-    rc.fixed = fixed;
-    rc.arity.push(f.xs.len());
-    rc.major.push(0usize);
-    rc.indices.push(vec.Vec::<usize>.new());
-    rc.temp_tys.push(fv_type(env, f.temp));
-    return rc;
-}
-
 // `ih q proof` for a call with the arguments `args`
-fn use_smaller(env: &mut arena_ast.Env, ctx: &mut unify_elab.ElabCtx, rc: &mut RecCtx, args: &[u32], ind: Induct) -> Option<u32> {
-    let last: usize = rc.fixed + rc.wf.n;
+fn use_smaller(env: &mut arena_ast.Env, ctx: &mut unify_elab.ElabCtx, rc: &mut RecCtx, f: usize, args: &[u32], ind: Induct) -> Option<u32> {
+    let n_fns: usize = rc.wf.ns.len();
+    let last: usize = rc.fixed + rc.wf.ns[f];
     let q: &[u32] = &args[rc.fixed..last];
-    let qv: u32 = pack_vals(env, rc.wf.packed, q);
+    let own: u32 = pack_vals(env, rc.wf.parts[f], q);
+    let qv: u32 = inject(env, rc.wf.packed, f, n_fns, own);
     // The hypothesis is `∀ y, rel y P → ..`; `P` is what the arguments are here
     let body: u32 = arena_ast.node(env, ind.ty).c;
     let dom: u32 = arena_ast.node(env, body).b;
     let p: u32 = arena_ast.node(env, dom).b;
-    let parts = unpack(env, p, rc.wf.n);
-    match prove_smaller(env, ctx, &rc.wf, q, parts.as_slice(), 0usize) {
+    let (caller, p_own) = which_part(env, p, n_fns);
+    let parts = unpack(env, p_own, rc.wf.ns[caller]);
+    let mut r: Result<u32, vec.Vec<u8>> = Result.Ok(0u32);
+    if rc.wf.collect {
+        let mut c = WfCall.{ caller: caller, p: parts, to: f, q: lkernel.clone_u32_vec(q), names: vec.Vec::<u32>.new(), fvars: vec.Vec::<u32>.new() };
+        for i in rc.wf.base..ctx.local_fvars.len() {
+            c.names.push(ctx.local_names[i]);
+            c.fvars.push(ctx.local_fvars[i]);
+        }
+        rc.calls.push(c);
+        let rel: u32 = lkernel.inst1(env, dom, qv);
+        r = Result.Ok(mk_fv(env, b"smaller", arena_ast.BI_DEFAULT, rel));
+    } else {
+        r = prove_smaller(env, ctx, &rc.wf, f, q, caller, parts.as_slice(), 0usize);
+    }
+    match r {
         Result.Ok(h) => {
             let two: [u32; 2] = [qv, h];
-            let r: u32 = arena_ast.ex_mk_apps(env, ind.hyp, &two);
-            return Option.Some(arena_ast.ex_mk_apps(env, r, &args[last..args.len()]));
+            let app: u32 = arena_ast.ex_mk_apps(env, ind.hyp, &two);
+            return Option.Some(arena_ast.ex_mk_apps(env, app, &args[last..args.len()]));
         }
         Result.Err(e) => {
             env.has_err = false;
@@ -9482,6 +10081,7 @@ fn elab_signature(
     end: usize,
 ) -> Option<DefDecl> {
     ctx.cur_ns = own_ns;
+    ctx.decl_nm = nm;
     ctx.auto_implicit = st.auto_implicit;
     ctx.auto_locals.clear();
     let mut xs = vec.Vec::<u32>.new();
@@ -9630,6 +10230,7 @@ fn elab_equations(env: &mut arena_ast.Env, ctx: &mut unify_elab.ElabCtx, src: &[
     if goal == arena_ast.NONE_ID {
         return Result.Err(bytes_util.clone_bytes(b"a definition by equations needs a type"));
     }
+    let mut named = vec.Vec::<(u32, u32)>.new();
     for k in 0usize..n {
         goal = arena_ast.ex_consume_mdata(env, goal);
         if arena_ast.node(env, goal).kind != arena_ast.EK_FORALL { goal = lkernel.whnf(env, goal, 0u32); }
@@ -9643,6 +10244,7 @@ fn elab_equations(env: &mut arena_ast.Env, ctx: &mut unify_elab.ElabCtx, src: &[
         let dom: u32 = arena_ast.node(env, goal).b;
         let rest: u32 = arena_ast.node(env, goal).c;
         let x: u32 = mk_fv(env, raw.as_slice(), bi, dom);
+        named.push((x, arena_ast.node(env, goal).a));
         if k > 0usize { text.extend_from_slice(b", "); }
         text.extend_from_slice(raw.as_slice());
         let nm: u32 = fv_name(env, x);
@@ -9654,7 +10256,13 @@ fn elab_equations(env: &mut arena_ast.Env, ctx: &mut unify_elab.ElabCtx, src: &[
     text.extend_from_slice(b" with\n");
     let arms = at_its_column(src, toks[d.body].start, toks[d.body_end - 1usize].end);
     text.extend_from_slice(arms.as_slice());
-    return elab_term_slice(env, ctx, text.as_slice(), 0usize, text.len(), goal);
+    let r = elab_term_slice(env, ctx, text.as_slice(), 0usize, text.len(), goal);
+    // `f (k := 1)` asks for the names that the type gives
+    for i in 0usize..named.len() {
+        let at: usize = arena_ast.node(env, named[i].0).a as usize;
+        env.fvar_names[at] = named[i].1;
+    }
+    return r;
 }
 
 // The value of `d`; its binders are in `ctx`
@@ -10028,6 +10636,12 @@ fn elab_def_values(
                 return false;
             }
         }
+        for k in 0usize..helpers.len() {
+            if helpers[k].val == arena_ast.NONE_ID && !elab_helper(env, st, ctx, src, toks, &mut helpers, k, true) {
+                add_failed_defs(env, st, ctx, ds, own_lps);
+                return false;
+            }
+        }
         pop_locals_to(ctx, n_section);
     }
     unify_elab.resolve_mvar_instances(ctx, env);
@@ -10212,24 +10826,49 @@ fn elab_where_functions(
         let f_ty: u32 = bind_fvs(env, d.xs.as_slice(), d.ty, false);
         d.temp = arena_ast.env_mk_fvar(env, rel, arena_ast.BI_DEFAULT, f_ty, arena_ast.NONE_ID);
         unify_elab.elab_ctx_push_local(ctx, rel, d.temp);
+        ctx.aux_locals.push(d.temp);
         helpers.push(d);
     }
     for k in first..helpers.len() {
-        let n_locals: usize = ctx.local_fvars.len();
-        push_locals(env, ctx, helpers[k].xs.as_slice());
-        let mut d = helpers.swap_remove(k);
-        let r = elab_def_body(env, st, ctx, src, toks, &mut d);
-        let tok: Tok = d.tok;
-        helpers.push(d);
-        let last: usize = helpers.len() - 1usize;
-        helpers.swap(k, last);
-        pop_locals_to(ctx, n_locals);
-        match r {
-            Result.Ok(v) => { helpers[k].val = v; }
-            Result.Err(e) => {
-                def_err(env, st, tok, e.as_slice());
-                return false;
+        if !elab_helper(env, st, ctx, src, toks, helpers, k, false) { return false; }
+    }
+    return true;
+}
+
+// The value of `helpers[k]`. One without a written type may need the body around it, which says what the type
+// is: that comes `late`.
+fn elab_helper(
+    env: &mut arena_ast.Env,
+    st: &mut FrontendState,
+    ctx: &mut unify_elab.ElabCtx,
+    src: &[u8],
+    toks: &[Tok],
+    helpers: &mut vec.Vec<DefDecl>,
+    k: usize,
+    late: bool,
+) -> bool {
+    let n_locals: usize = ctx.local_fvars.len();
+    let may_wait: bool = !late && unify_elab.expr_has_unassigned_mvar(ctx, env, helpers[k].ty);
+    let snap = unify_elab.ctx_snapshot(ctx, env);
+    push_locals(env, ctx, helpers[k].xs.as_slice());
+    let mut d = helpers.swap_remove(k);
+    let r = elab_def_body(env, st, ctx, src, toks, &mut d);
+    let tok: Tok = d.tok;
+    helpers.push(d);
+    let last: usize = helpers.len() - 1usize;
+    helpers.swap(k, last);
+    pop_locals_to(ctx, n_locals);
+    match r {
+        Result.Ok(v) => { helpers[k].val = v; }
+        Result.Err(e) => {
+            if may_wait {
+                env.has_err = false;
+                unify_elab.ctx_restore(ctx, env, &snap);
+                helpers[k].val = arena_ast.NONE_ID;
+                return true;
             }
+            def_err(env, st, tok, e.as_slice());
+            return false;
         }
     }
     return true;
@@ -10459,11 +11098,16 @@ fn declare_group(
             val = lkernel.inst1(env, v_body, x);
         }
         let temp: u32 = if ds[s].temp != arena_ast.NONE_ID then ds[s].temp else mk_fv(env, b"unused", arena_ast.BI_DEFAULT, prop);
-        fns.push(RecFn.{ nm: ds[s].nm, temp: temp, xs: xs, ty: ty, val: val });
+        fns.push(RecFn.{ nm: ds[s].nm, temp: temp, xs: xs, ty: ty, val: unify_elab.open_matchers(ctx, env, val, temps.as_slice()), text: val });
     }
     let mut why = vec.Vec::<u8>.new();
-    let by_measure: bool = ds[0usize].measure.1 > ds[0usize].measure.0 && !tok_is_kw(src, toks, ds[0usize].measure.0, b"structural");
-    let has_proof: bool = ds[0usize].decreasing.1 > ds[0usize].decreasing.0;
+    let mut by_measure: bool = false;
+    let mut has_proof: bool = false;
+    for s in 0usize..ds.len() {
+        let (m_lo, m_hi) = ds[s].measure;
+        if m_hi > m_lo && !tok_is_kw(src, toks, m_lo, b"structural") { by_measure = true; }
+        if ds[s].decreasing.1 > ds[s].decreasing.0 { has_proof = true; }
+    }
     if !by_measure && !has_proof {
         // Every choice of one argument per function
         let mut choice = vec.Vec::<usize>.new();
@@ -10489,7 +11133,7 @@ fn declare_group(
                             Result.Ok(vals) => {
                                 match declare_values(env, st, ctx, toks, ds, &fns, lps.as_slice(), outer.as_slice(), vals.as_slice()) {
                                     Result.Ok(()) => {
-                                        for k in 0usize..fns.len() { declare_text(env, ds, &fns, k, lps.as_slice(), outer.as_slice()); }
+                                        for k in 0usize..fns.len() { declare_text(env, ds, &fns, k, lps.as_slice(), outer.as_slice(), choice.as_slice()); }
                                         return Result.Ok(lps);
                                     }
                                     Result.Err((_, e)) => { push_reason(env, &mut why, &fns, choice.as_slice(), e.as_slice()); }
@@ -11094,10 +11738,75 @@ struct StructBuild {
     names: vec.Vec<vec.Vec<u8>>,
     vals: vec.Vec<u32>,
     missing: vec.Vec<u8>,
+    // Fields whose default needs a field that comes later: the name, its metavariable, its `owners`
+    later: vec.Vec<LaterField>,
+    // `default_of` found a default that has to wait
+    waits: bool,
 }
 
-// The default of field `f`, from the outermost structure that gives one
-fn default_of(env: &mut arena_ast.Env, sb: &StructBuild, f: &[u8]) -> Option<u32> {
+struct LaterField {
+    name: vec.Vec<u8>,
+    val: u32,
+    owners: vec.Vec<(u32, vec.Vec<u32>, vec.Vec<u32>)>,
+}
+
+fn clone_owners(owners: &vec.Vec<(u32, vec.Vec<u32>, vec.Vec<u32>)>) -> vec.Vec<(u32, vec.Vec<u32>, vec.Vec<u32>)> {
+    let mut out = vec.Vec::<(u32, vec.Vec<u32>, vec.Vec<u32>)>.new();
+    for i in 0usize..owners.len() {
+        out.push((owners[i].0, lkernel.clone_u32_vec(owners[i].1.as_slice()), lkernel.clone_u32_vec(owners[i].2.as_slice())));
+    }
+    return out;
+}
+
+// The defaults that had to wait for other fields; what is still open then is missing
+fn fill_later_fields(env: &mut arena_ast.Env, ctx: &mut unify_elab.ElabCtx, sb: &mut StructBuild) {
+    let mut waiting = mem.replace(&mut sb.later, vec.Vec::<LaterField>.new());
+    let mut moved: bool = true;
+    while moved && waiting.len() > 0usize {
+        moved = false;
+        let mut rest = vec.Vec::<LaterField>.new();
+        for i in 0usize..waiting.len() {
+            sb.owners = clone_owners(&waiting[i].owners);
+            // A field that is open itself cannot be used yet
+            match default_of(env, sb, waiting[i].name.as_slice(), waiting.as_slice()) {
+                Option.Some(e) => {
+                    let at: u32 = waiting[i].val;
+                    let _ = unify_elab.unify_exprs(ctx, env, at, e);
+                    waiting[i].name.clear();
+                    moved = true;
+                }
+                Option.None => {}
+            }
+        }
+        for i in 0usize..waiting.len() {
+            if waiting[i].name.len() > 0usize {
+                rest.push(LaterField.{ name: bytes_util.clone_bytes(waiting[i].name.as_slice()), val: waiting[i].val, owners: clone_owners(&waiting[i].owners) });
+            }
+        }
+        waiting = rest;
+    }
+    for i in 0usize..waiting.len() {
+        add_missing(sb, waiting[i].name.as_slice());
+    }
+}
+
+fn add_missing(sb: &mut StructBuild, name: &[u8]) {
+    if sb.missing.len() > 0usize { sb.missing.extend_from_slice(b", "); }
+    sb.missing.push(96u8);
+    sb.missing.extend_from_slice(name);
+    sb.missing.push(96u8);
+}
+
+fn is_later(waiting: &[LaterField], name: &[u8]) -> bool {
+    for i in 0usize..waiting.len() {
+        if bytes_util.bytes_eq(waiting[i].name.as_slice(), name) { return true; }
+    }
+    return false;
+}
+
+// The default of field `f`, from the outermost structure that gives one. It cannot use the fields in `waiting`.
+fn default_of(env: &mut arena_ast.Env, sb: &mut StructBuild, f: &[u8], waiting: &[LaterField]) -> Option<u32> {
+    sb.waits = false;
     for o in 0usize..sb.owners.len() {
         let owner: u32 = sb.owners[o].0;
         let f_nm: u32 = arena_ast.name_str(env, owner, f);
@@ -11116,14 +11825,17 @@ fn default_of(env: &mut arena_ast.Env, sb: &StructBuild, f: &[u8]) -> Option<u32
             let body: u32 = arena_ast.node(env, val).c;
             let mut found: Option<u32> = Option.None;
             for k in 0usize..sb.names.len() {
-                if bytes_util.bytes_eq(sb.names[k].as_slice(), need.as_slice()) { found = Option.Some(sb.vals[k]); }
+                if bytes_util.bytes_eq(sb.names[k].as_slice(), need.as_slice()) && !is_later(waiting, need.as_slice()) { found = Option.Some(sb.vals[k]); }
             }
             match found {
                 Option.Some(v) => { val = lkernel.inst1(env, body, v); }
                 Option.None => { ok = false; }
             }
         }
-        if !ok { continue; }
+        if !ok {
+            sb.waits = true;
+            return Option.None;
+        }
         // `@id T v`
         let (h, args) = arena_ast.ex_get_app_args(env, val);
         let n_id: u32 = root_name(env, b"id");
@@ -11224,11 +11936,18 @@ rec fn build_struct(
                 Option.None => {}
             }
         }
+        let mut waits: bool = false;
         if val == arena_ast.NONE_ID {
-            match default_of(env, sb, last.as_slice()) {
+            let open = mem.replace(&mut sb.later, vec.Vec::<LaterField>.new());
+            match default_of(env, sb, last.as_slice(), open.as_slice()) {
                 Option.Some(e) => { val = e; }
-                Option.None => {}
+                Option.None => { waits = sb.waits; }
             }
+            sb.later = open;
+        }
+        if waits {
+            val = unify_elab.elab_ctx_mk_mvar(ctx, env, dom, b"", false);
+            sb.later.push(LaterField.{ name: bytes_util.clone_bytes(last.as_slice()), val: val, owners: clone_owners(&sb.owners) });
         }
         if val == arena_ast.NONE_ID {
             match tactic_of(env, sb, v.fields[i]) {
@@ -11254,10 +11973,7 @@ rec fn build_struct(
             return Result.Err(m);
         }
         if val == arena_ast.NONE_ID {
-            if sb.missing.len() > 0usize { sb.missing.extend_from_slice(b", "); }
-            sb.missing.push(96u8);
-            sb.missing.extend_from_slice(last.as_slice());
-            sb.missing.push(96u8);
+            add_missing(sb, last.as_slice());
             // The other fields are still read, for their errors
             val = unify_elab.elab_ctx_mk_mvar(ctx, env, dom, b"", false);
         }
@@ -11295,11 +12011,15 @@ fn elab_struct_where(
         names: vec.Vec::<vec.Vec<u8>>.new(),
         vals: vec.Vec::<u32>.new(),
         missing: vec.Vec::<u8>.new(),
+        later: vec.Vec::<LaterField>.new(),
+        waits: false,
     };
     // `def f : A → S where ..` does not exist in Lean, an instance may still have hidden arguments
     let mut xs = vec.Vec::<u32>.new();
     let goal: u32 = open_binders(env, ty, ALL_BINDERS, &mut xs);
-    let r: u32 = build_struct(env, ctx, src, toks, &mut defs, &mut sb, goal)?;
+    let mut r: u32 = build_struct(env, ctx, src, toks, &mut defs, &mut sb, goal)?;
+    fill_later_fields(env, ctx, &mut sb);
+    r = unify_elab.zonk_expr(ctx, env, r);
     for k in 0usize..defs.len() {
         if !defs[k].used {
             let mut m = bytes_util.clone_bytes(b"`");
@@ -12136,6 +12856,44 @@ fn is_declared_structure(env: &mut arena_ast.Env, nm: u32, cs: &vec.Vec<CtorView
     return cs[0usize].fields.len() > 0usize || bytes_util.bytes_eq(c_last.as_slice(), b"mk");
 }
 
+// `f (pattern) := program` after `simproc_decl`: the definition `f`, and a note of the terms that it is for
+fn elab_simproc(env: &mut arena_ast.Env, st: &mut FrontendState, ctx: &mut unify_elab.ElabCtx, src: &[u8], toks: &[Tok], p: &Parser, end: usize) -> Result<(), vec.Vec<u8>> {
+    let lo: usize = p.pos + 1usize;
+    let mut hi: usize = lo;
+    let mut depth: i32 = 0i32;
+    while hi < end {
+        if opens_group(toks[hi].kind) { depth = depth + 1i32; }
+        if closes_group(toks[hi].kind) { depth = depth - 1i32; }
+        if depth == 0i32 { break; }
+        hi = hi + 1usize;
+    }
+    if toks[p.pos].kind != TK_IDENT || lo >= end || toks[lo].kind != TK_LPAREN || hi + 2usize >= end || toks[hi + 1usize].kind != TK_ASSIGN {
+        return Result.Err(bytes_util.clone_bytes(b"expected `name (pattern) := procedure`"));
+    }
+    let dsimp: bool = bytes_util.bytes_eq(p_text(src, toks[p.pos - 1usize]), b"dsimproc_decl");
+    let mut text = bytes_util.clone_bytes(b"def ");
+    text.extend_from_slice(p_text(src, toks[p.pos]));
+    text.extend_from_slice(if dsimp then b" : Lean.Meta.Simp.DSimproc :=\n" else b" : Lean.Meta.Simp.Simproc :=\n");
+    let body = at_its_column(src, toks[hi + 2usize].start, toks[end - 1usize].end);
+    text.extend_from_slice(body.as_slice());
+    let starts: [usize; 1] = [0usize];
+    match read_definitions(env, st, ctx, text.as_slice(), &starts) {
+        Result.Ok(_) => {}
+        Result.Err(e) => {
+            let intro: usize = b"deriving failed: ".len();
+            return Result.Err(bytes_util.clone_bytes(&e.as_slice()[intro..e.len()]));
+        }
+    }
+    let rel: u32 = intern_dotted_name(env, p_text(src, toks[p.pos]));
+    let nm: u32 = qualify_name(env, st, rel);
+    populate_elab_ctx(env, ctx, st, p.lparams.as_slice());
+    let pattern: u32 = elab_tokens(env, ctx, src, toks, lo + 1usize, hi, arena_ast.NONE_ID)?;
+    let mut keys = vec.Vec::<u64>.new();
+    simp_engine.pattern_keys(ctx, env, pattern, &mut keys);
+    env.notes.simprocs.push((nm, keys));
+    return Result.Ok(());
+}
+
 // Reads the definitions that begin at `starts` in `text`, one mutual block. Errors come back as one,
 // without a place in the file.
 fn read_definitions(env: &mut arena_ast.Env, st: &mut FrontendState, ctx: &mut unify_elab.ElabCtx, text: &[u8], starts: &[usize]) -> Result<(), vec.Vec<u8>> {
@@ -12460,6 +13218,7 @@ pub fn compile_lean_file(
         cmd_failed: false,
         last_err: vec.Vec::<u8>.new(),
         main_root: bytes_util.clone_bytes(if opts.setup.mod_name.len() > 0usize then first_part(opts.setup.mod_name.as_slice()) else b"_stdin"),
+        vm: Option.None,
     };
     env.trust_level = opts.trust_level;
 
@@ -12470,7 +13229,7 @@ pub fn compile_lean_file(
         }
         Result.Err(e) => {
             emit_diag(&mut st, 1u32, 0u32, 1u32, 0u32, 2u32, e.as_slice());
-            let FrontendState.{ file_name: _, line_starts: _, ns_stack: _, scopes: _, vars: _, simp_undo: _, local_insts: _, var_lparams: _, opens: _, auto_implicit: _, max_heartbeats: _, profiler: _, profiler_threshold_ms: _, has_prelude: _, is_module, init_loaded: _, direct_imports, diags, stdout_bytes, has_error: _, cmd_failed: _, last_err: _, main_root: _ } = st;
+            let FrontendState.{ file_name: _, line_starts: _, ns_stack: _, scopes: _, vars: _, simp_undo: _, local_insts: _, var_lparams: _, opens: _, auto_implicit: _, max_heartbeats: _, profiler: _, profiler_threshold_ms: _, has_prelude: _, is_module, init_loaded: _, direct_imports, diags, stdout_bytes, has_error: _, cmd_failed: _, last_err: _, main_root: _, vm: _ } = st;
             return CompileResult.{
                 ok: false,
                 exit_code: 1i32,
@@ -12582,6 +13341,9 @@ pub fn compile_lean_file(
             }
             in_prefix = false;
             cmd_at = p.pos;
+            ctx.failed_tac.clear();
+            ctx.aux_locals.clear();
+            ctx.decl_nm = 0u32;
             // Each command has a budget of its own. What one left over would let the next one fail.
             env.steps = 0u64;
             env.max_steps = if st.max_heartbeats == 0u64 then 0xffffffffffffffffu64
@@ -12958,11 +13720,11 @@ pub fn compile_lean_file(
                 }
                 let types = parse_deriving_classes(toks.as_slice(), &mut p);
                 if p.has_err { break; }
+                populate_elab_ctx(env, &mut ctx, &st, p.lparams.as_slice());
                 for ti in 0usize..types.len() {
                     let t: Tok = types[ti];
                     let rel_nm = intern_dotted_name(env, p_text(src, t));
-                    let own_nm = qualify_name(env, &st, rel_nm);
-                    let nm: u32 = if olean_io.env_ensure_decl(env, own_nm).is_some() then own_nm else rel_nm;
+                    let nm: u32 = unify_elab.resolve_name_in_ctx(&ctx, env, p_text(src, t)).unwrap_or(rel_nm);
                     if olean_io.env_ensure_decl(env, nm).is_none() {
                         let mut m = bytes_util.clone_bytes(b"Unknown constant `");
                         m.extend_from_slice(p_text(src, t));
@@ -13358,7 +14120,8 @@ pub fn compile_lean_file(
                     let mut e: u32 = 0u32;
                     e = parse_expr(env, src, toks.as_slice(), &mut p);
                     if p.has_err { break; }
-                    if !guard_holds(env, &mut ctx, e, st.init_loaded) {
+                    let init_ok: bool = st.init_loaded;
+                    if !guard_holds(env, &mut st, &mut ctx, e, init_ok) {
                         let msg = if env.has_err then bytes_util.clone_bytes(env.err_msg.as_slice())
                             else bytes_util.clone_bytes(b"expression did not evaluate to 'true'");
                         env.has_err = false;
@@ -13420,6 +14183,17 @@ pub fn compile_lean_file(
                 break;
             }
 
+            // `simproc_decl f (pattern) := program`
+            if p_eat_kw(src, toks.as_slice(), &mut p, b"simproc_decl") || p_eat_kw(src, toks.as_slice(), &mut p, b"dsimproc_decl") {
+                let end: usize = find_cmd_end(src, toks.as_slice(), p.pos);
+                match elab_simproc(env, &mut st, &mut ctx, src, toks.as_slice(), &p, end) {
+                    Result.Ok(_) => {}
+                    Result.Err(e) => { def_err(env, &mut st, cmd_tok, e.as_slice()); }
+                }
+                p.pos = end;
+                continue;
+            }
+
             if cmd_tok.kind == TK_IDENT && is_other_command(p_text(src, cmd_tok)) {
                 let mut m = bytes_util.clone_bytes(b"barline does not support the command `");
                 m.extend_from_slice(p_text(src, cmd_tok));
@@ -13449,6 +14223,9 @@ pub fn compile_lean_file(
         env.has_err = false;
         in_prefix = false;
         p.pos = find_cmd_end(src, toks.as_slice(), decl_keyword_at(src, toks.as_slice(), cmd_at)).max(resume);
+        let cmd_from: usize = toks[cmd_at].start;
+        let cmd_to: usize = toks[p.pos].start;
+        place_error(&mut ctx, &mut st, src, cmd_from, cmd_to);
     }
 
     note_attributes(env, &st, &ctx, old_simp.as_slice());
@@ -13460,7 +14237,7 @@ pub fn compile_lean_file(
                 if st.init_loaded {
                     match eval_meta.run_main_io(env, nm_main, opts.run_args.as_slice(), &mut st.stdout_bytes) {
                         Result.Ok(rc) => {
-                            let FrontendState.{ file_name: _, line_starts: _, ns_stack: _, scopes: _, vars: _, simp_undo: _, local_insts: _, var_lparams: _, opens: _, auto_implicit: _, max_heartbeats: _, profiler: _, profiler_threshold_ms: _, has_prelude: _, is_module, init_loaded: _, direct_imports, diags, stdout_bytes, has_error: _, cmd_failed: _, last_err: _, main_root: _ } = st;
+                            let FrontendState.{ file_name: _, line_starts: _, ns_stack: _, scopes: _, vars: _, simp_undo: _, local_insts: _, var_lparams: _, opens: _, auto_implicit: _, max_heartbeats: _, profiler: _, profiler_threshold_ms: _, has_prelude: _, is_module, init_loaded: _, direct_imports, diags, stdout_bytes, has_error: _, cmd_failed: _, last_err: _, main_root: _, vm: _ } = st;
                             return CompileResult.{
                                 ok: rc == 0i32,
                                 exit_code: rc,
@@ -13489,7 +14266,7 @@ pub fn compile_lean_file(
     }
 
     let ok: bool = !st.has_error;
-    let FrontendState.{ file_name: _, line_starts: _, ns_stack: _, scopes: _, vars: _, simp_undo: _, local_insts: _, var_lparams: _, opens: _, auto_implicit: _, max_heartbeats: _, profiler: _, profiler_threshold_ms: _, has_prelude: _, is_module, init_loaded: _, direct_imports, diags, stdout_bytes, has_error: _, cmd_failed: _, last_err: _, main_root: _ } = st;
+    let FrontendState.{ file_name: _, line_starts: _, ns_stack: _, scopes: _, vars: _, simp_undo: _, local_insts: _, var_lparams: _, opens: _, auto_implicit: _, max_heartbeats: _, profiler: _, profiler_threshold_ms: _, has_prelude: _, is_module, init_loaded: _, direct_imports, diags, stdout_bytes, has_error: _, cmd_failed: _, last_err: _, main_root: _, vm: _ } = st;
     return CompileResult.{
         ok: ok,
         exit_code: if ok then 0i32 else 1i32,

@@ -213,6 +213,11 @@ pub struct ModuleNotes {
     pub parents: vec.Vec<(u32, u32, u32, bool)>, // structure, projection, parent, whether it is a field
     pub namespaces: vec.Vec<u32>,                // by `namespace`, even if nothing is in it
     pub aliases: vec.Vec<(u32, u32)>,            // by `export`: other name, constant
+    // The functions that a `match` of this file became: type and name. Not in the .olean, where the name says it.
+    pub matchers: vec.Vec<(u32, u32)>,
+    // The `casesOn` for some constructors only that such functions use: type and constructors, name
+    pub sparse_cases: vec.Vec<(vec.Vec<u32>, u32)>,
+    pub simprocs: vec.Vec<(u32, vec.Vec<u64>)>, // by `simproc_decl`: name, keys of the terms that it is for
 }
 
 fn module_notes_new() -> ModuleNotes {
@@ -225,6 +230,9 @@ fn module_notes_new() -> ModuleNotes {
         parents: vec.Vec::<(u32, u32, u32, bool)>.new(),
         namespaces: vec.Vec::<u32>.new(),
         aliases: vec.Vec::<(u32, u32)>.new(),
+        matchers: vec.Vec::<(u32, u32)>.new(),
+        sparse_cases: vec.Vec::<(vec.Vec<u32>, u32)>.new(),
+        simprocs: vec.Vec::<(u32, vec.Vec<u64>)>.new(),
     };
 }
 
@@ -336,6 +344,25 @@ pub view struct Env {
     pub expr_slots: vec.Vec<u64>,
     pub level_slots: vec.Vec<u64>,
     pub bignat_slots: vec.Vec<u32>,
+    pub string_slots: vec.Vec<u32>,
+    // Two `match` functions with one value count as equal, although they have two names: for `generalize`
+    pub same_matches: bool,
+    // Set while the discriminant of a match is opened by the equations of its functions
+    pub opening: bool,
+    // The hashes of the names marked `[irreducible]`, open addressing, 0 = free
+    pub shut_slots: vec.Vec<u64>,
+    pub shut_count: usize,
+    // Set while the elaborator asks: the kernel then leaves those functions closed. `shut_met` says that it had to,
+    // so that the answer is not for the caches.
+    pub keep_shut: bool,
+    pub shut_met: bool,
+    // Matchers whose conditional equations `simp` asked for: those still to make, and all of them
+    pub eq_wanted: vec.Vec<u32>,
+    pub eq_asked: vec.Vec<u32>,
+    // The answers of one such question: the number of the question above the expression, and what it reduces to
+    pub shut_keys: vec.Vec<u64>,
+    pub shut_vals: vec.Vec<u32>,
+    pub shut_id: u32,
     pub quot_init: bool,
     pub main_module: u32,
     pub cur_mod_idx: u32,
@@ -358,6 +385,7 @@ pub view struct Env {
     pub short_names: vec.Vec<(u32, vec.Vec<u8>)>,
     // The instances that the notes of imported modules name
     pub noted_insts: vec.Vec<(u32, u32, u32)>,
+    pub noted_simprocs: vec.Vec<(u32, vec.Vec<u64>)>,
     // The imported modules, each after those that it imports itself. An offset into a buffer stays
     // valid when the other parts of the module are read and put behind the first.
     pub olean_buffers: vec.Vec<vec.Vec<u8>>,
@@ -551,6 +579,18 @@ pub fn env_new() -> Env {
         expr_slots: make_u64_filled(OWN_SLOTS, EMPTY_SLOT),
         level_slots: make_u64_filled(FIRST_SLOTS, EMPTY_SLOT),
         bignat_slots: make_u32_filled(1024usize, NONE_ID),
+        string_slots: make_u32_filled(1024usize, NONE_ID),
+        same_matches: false,
+        opening: false,
+        shut_slots: vec.Vec::<u64>.new(),
+        shut_count: 0usize,
+        keep_shut: false,
+        shut_met: false,
+        eq_wanted: vec.Vec::<u32>.new(),
+        eq_asked: vec.Vec::<u32>.new(),
+        shut_keys: vec.Vec::<u64>.new(),
+        shut_vals: vec.Vec::<u32>.new(),
+        shut_id: 0u32,
         quot_init: false,
         main_module: 0u32,
         cur_mod_idx: 0u32,
@@ -570,6 +610,7 @@ pub fn env_new() -> Env {
         notes: module_notes_new(),
         short_names: vec.Vec::<(u32, vec.Vec<u8>)>.new(),
         noted_insts: vec.Vec::<(u32, u32, u32)>.new(),
+        noted_simprocs: vec.Vec::<(u32, vec.Vec<u64>)>.new(),
         olean_buffers: vec.Vec::<vec.Vec<u8>>.new(),
         olean_bases: vec.Vec::<u64>.new(),
         olean_mod_idx: vec.Vec::<u32>.new(),
@@ -679,9 +720,32 @@ pub fn env_set_err(env: &mut Env, msg: &[u8]) {
     }
 }
 
+// One number for equal texts, so that equal literals are one expression
 pub fn intern_string(env: &mut Env, s: &[u8]) -> u32 {
+    if env.strings.len() * 2usize >= env.string_slots.len() {
+        let grown: usize = env.string_slots.len() * 2usize;
+        let mut slots = make_u32_filled(grown, NONE_ID);
+        for id in 0usize..env.strings.len() {
+            let mut to: usize = slot_start(bytes_util.hash_bytes_fnv(env.strings[id].as_slice()), grown);
+            while slots[to] != NONE_ID {
+                to = (to + 1usize) & (grown - 1usize);
+            }
+            slots[to] = id as% u32;
+        }
+        env.string_slots = slots;
+    }
+    let size: usize = env.string_slots.len();
+    let mut at: usize = slot_start(bytes_util.hash_bytes_fnv(s), size);
+    while env.string_slots[at] != NONE_ID {
+        let id: u32 = env.string_slots[at];
+        if bytes_util.bytes_eq(env.strings[id as usize].as_slice(), s) {
+            return id;
+        }
+        at = (at + 1usize) & (size - 1usize);
+    }
     let idx: u32 = env.strings.len() as% u32;
     env.strings.push(bytes_util.clone_bytes(s));
+    env.string_slots[at] = idx;
     return idx;
 }
 
@@ -1990,6 +2054,7 @@ pub fn env_copy_rest(env: &Env, to: &mut Env) {
     }
     to.bignats = bignats;
     to.bignat_slots = vec.Vec::<u32>.from_slice(env.bignat_slots.as_slice());
+    to.string_slots = vec.Vec::<u32>.from_slice(env.string_slots.as_slice());
     to.names = vec.Vec::<NameNode>.from_slice(env.names.as_slice());
     to.name_hash64 = vec.Vec::<u64>.from_slice(env.name_hash64.as_slice());
     to.name_slots = vec.Vec::<u64>.from_slice(env.name_slots.as_slice());
@@ -2192,4 +2257,41 @@ pub fn pp_expr(env: &Env, e: u32) -> vec.Vec<u8> {
     let mut out = vec.Vec::<u8>.new();
     ex_append_pp(env, e, &mut out, 32u32);
     return out;
+}
+
+// Notes that the constant with this name hash is marked `[irreducible]`
+pub fn env_add_shut(env: &mut Env, h: u64) {
+    if (env.shut_count + 1usize) * 2usize > env.shut_slots.len() {
+        let old: usize = env.shut_slots.len();
+        let size: usize = if old == 0usize then 1024usize else old * 2usize;
+        let mut slots = vec.Vec::<u64>.new();
+        for _ in 0usize..size { slots.push(0u64); }
+        for i in 0usize..old {
+            let x: u64 = env.shut_slots[i];
+            if x != 0u64 {
+                let at: usize = shut_slot(slots.as_slice(), x);
+                slots[at] = x;
+            }
+        }
+        env.shut_slots = slots;
+    }
+    let at: usize = shut_slot(env.shut_slots.as_slice(), h);
+    if env.shut_slots[at] == 0u64 {
+        env.shut_slots[at] = h;
+        env.shut_count = env.shut_count + 1usize;
+    }
+}
+
+// The slot that holds `h`, or the free one where it belongs
+fn shut_slot(slots: &[u64], h: u64) -> usize {
+    let mask: usize = slots.len() - 1usize;
+    let mut at: usize = ((h >>% 7u64) as% usize) & mask;
+    while slots[at] != 0u64 && slots[at] != h {
+        at = (at + 1usize) & mask;
+    }
+    return at;
+}
+
+pub fn env_is_shut(env: &Env, h: u64) -> bool {
+    return env.shut_count > 0usize && env.shut_slots[shut_slot(env.shut_slots.as_slice(), h)] == h;
 }

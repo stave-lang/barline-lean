@@ -1066,6 +1066,10 @@ fn unfold_const_once(env: &mut arena_ast.Env, e: u32) -> Option<u32> {
         return Option.None;
     }
     let nm: u32 = arena_ast.node(env, e).a;
+    if env.keep_shut && arena_ast.env_is_shut(env, env.name_hash64[nm as usize]) {
+        env.shut_met = true;
+        return Option.None;
+    }
     let Option.Some(di) = lookup_decl(env, nm) else {
         return Option.None;
     };
@@ -1537,10 +1541,12 @@ rec fn whnf_to_number(env: &mut arena_ast.Env, e: u32, depth: u32) -> u32 {
 // For the elaborator: `e`, an operation on numbers, evaluated as far as it takes to see whether it is a number, and
 // whether it will never be one
 pub fn eval_nat_op(env: &mut arena_ast.Env, e: u32) -> (u32, bool) {
+    let state = shut_start(env);
     let w: u32 = whnf_to_number(env, e, 0u32);
+    let stuck: bool = !env.has_err && arena_ast.ex_has_fvar(env, w) && never_a_number(env, w, 0u32);
+    shut_end(env, state);
     if env.has_err { return (e, false); }
-    let stuck: bool = arena_ast.ex_has_fvar(env, w) && never_a_number(env, w, 0u32);
-    return (w, stuck && !env.has_err);
+    return (w, stuck);
 }
 
 // Whether `w`, which `reduce_nat` could not evaluate, is an operation that does not evaluate to a number later
@@ -1798,6 +1804,39 @@ fn expand_lit_to_ctor(env: &mut arena_ast.Env, e: u32) -> u32 {
     return e;
 }
 
+const SHUT_SLOTS: usize = 4096usize;
+
+fn shut_key(env: &arena_ast.Env, e: u32) -> (usize, u64) {
+    let key: u64 = ((env.shut_id as u64) <<% 32u64) | (e as u64);
+    return (cache_slot_u32(e) & (SHUT_SLOTS - 1usize), key);
+}
+
+// `whnf_core` for the elaborator: functions marked `[irreducible]` stay closed, also where the kernel would look
+// into them to reduce a recursor
+pub fn whnf_core_shut(env: &mut arena_ast.Env, e: u32) -> u32 {
+    let state = shut_start(env);
+    let r: u32 = whnf_core(env, e, 0u32);
+    shut_end(env, state);
+    return r;
+}
+
+fn shut_start(env: &mut arena_ast.Env) -> (bool, bool) {
+    let state = (env.keep_shut, env.shut_met);
+    env.keep_shut = true;
+    env.shut_met = false;
+    env.shut_id = env.shut_id +% 1u32;
+    while env.shut_keys.len() < SHUT_SLOTS {
+        env.shut_keys.push(0u64);
+        env.shut_vals.push(0u32);
+    }
+    return state;
+}
+
+fn shut_end(env: &mut arena_ast.Env, state: (bool, bool)) {
+    env.keep_shut = state.0;
+    env.shut_met = state.1;
+}
+
 // For the elaborator: closed arithmetic becomes a number here too
 pub fn whnf_core(env: &mut arena_ast.Env, e: u32, depth: u32) -> u32 {
     let w: u32 = whnf_core_mode(env, e, false, depth);
@@ -2027,6 +2066,11 @@ pub rec fn whnf(env: &mut arena_ast.Env, e: u32, depth: u32) -> u32 {
             return cv;
         }
     }
+    let (shut_at, shut_k) = shut_key(env, e);
+    if env.keep_shut && env.shut_keys[shut_at] == shut_k {
+        env.shut_met = true;
+        return env.shut_vals[shut_at];
+    }
     let mut cur: u32 = e;
     let mut iter: u32 = 0u32;
     while iter < 100000u32 {
@@ -2050,10 +2094,14 @@ pub rec fn whnf(env: &mut arena_ast.Env, e: u32, depth: u32) -> u32 {
                 Option.None => {}
             }
         }
-        if can_cache && !env.has_err {
+        if can_cache && !env.has_err && !env.shut_met {
             arena_ast.cache_touch(env, cidx);
             env.whnf_cache_keys[cidx] = e;
             env.whnf_cache_vals[cidx] = w;
+        }
+        if env.keep_shut && env.shut_met && !env.has_err && arena_ast.ex_loose_bvar_range(env, e) == 0u32 {
+            env.shut_keys[shut_at] = shut_k;
+            env.shut_vals[shut_at] = w;
         }
         return w;
     }
@@ -2119,7 +2167,7 @@ pub rec fn is_def_eq(env: &mut arena_ast.Env, t0: u32, s0: u32, depth: u32) -> b
     let eval_off: bool = env.eval_mem.off;
     let res: bool = is_def_eq_inner(env, t, s, depth);
     env.eval_mem.off = eval_off;
-    if can_cache && !env.has_err {
+    if can_cache && !env.has_err && !env.shut_met {
         arena_ast.cache_touch(env, cidx);
         env.defeq_cache_keys[cidx] = k64;
         env.defeq_cache_vals[cidx] = if res then DEFEQ_YES else DEFEQ_NO;
@@ -2211,7 +2259,7 @@ rec fn is_def_eq_same_head(env: &mut arena_ast.Env, t: u32, s: u32, depth: u32) 
         && is_def_eq_args(env, targs.as_slice(), sargs.as_slice(), depth + 1u32) {
         return true;
     }
-    if !env.has_err {
+    if !env.has_err && !env.shut_met {
         match slot {
             Option.Some((at, key)) => {
                 arena_ast.cache_touch(env, at);
