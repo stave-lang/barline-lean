@@ -1,0 +1,1449 @@
+// `lake build`: which modules a target needs, which of them are out of date by Lake's own rule, and their compilation.
+//
+// The rule is the hash trace of Lake 5.0 (Lean 4.37.1), not the time of a file: `<Module>.trace` holds a hash of the source
+// text, the options and the hashes of the imported `.olean` files. A module that Lean built and that is up to date is taken
+// as it is. What barline builds gets a trace with a hash of this program in the place of Lean's version: Lake then sees that
+// Lean did not build it and builds it again, and a changed barline builds it again too.
+//
+// barline makes no native code. The `.c` file it leaves beside a module is a stub, so a program is only accepted when Lake
+// has linked it from what is there now; otherwise the target fails.
+
+import std.env;
+import std.io;
+import std.path;
+import std.thread;
+import limits;
+import std.time;
+import std.vec;
+import arena_ast;
+import audits;
+import bytes_util;
+import eval_meta;
+import frontend;
+import lake_config as conf;
+import olean_io;
+
+pub const L_TRACE: u32 = 0u32;
+pub const L_INFO: u32 = 1u32;
+pub const L_WARNING: u32 = 2u32;
+pub const L_ERROR: u32 = 3u32;
+
+// Lake's hash of nothing
+const NIL: u64 = 1723u64;
+// Its hash of `Lean.githash`, of the job `extraDep` and of `isModule: false`
+const LEAN_HASH: u64 = 0x485c9e081f019b16u64;
+const EXTRA_DEP_HASH: u64 = 0x3bbcb9642bf89ff6u64;
+const NOT_MODULE_HASH: u64 = 0xfeefd2a0d3a1847eu64;
+
+pub struct Options {
+    // The least level that is shown, and the least that fails a job
+    pub out_level: u32,
+    pub fail_level: u32,
+    pub verbose: bool,
+    pub quiet: bool,
+    pub no_build: bool,
+    pub fail_fast: bool,
+    // No warning when there is no target at all
+    pub allow_empty: bool,
+    // Do not believe the `.hash` files
+    pub rehash: bool,
+}
+
+struct Entry {
+    level: u32,
+    text: vec.Vec<u8>,
+}
+
+struct Mod {
+    name: vec.Vec<u8>,
+    name_hash: u64,
+    pkg: usize,
+    lib: usize,
+    src: vec.Vec<u8>,
+    // The path that messages show
+    shown: vec.Vec<u8>,
+    text: vec.Vec<u8>,
+    is_module: bool,
+    // Neither this module nor one it imports uses the module system, so Lean's own trace can be compared
+    plain: bool,
+    // The imports that are modules of the workspace
+    imports: vec.Vec<usize>,
+    open: bool,
+    // Its imports cannot be read; what imports it is wrong too
+    bad_header: bool,
+    // `imports` are built and this module was looked at
+    done: bool,
+    ok: bool,
+    // Stopped by `--fail-fast`
+    canceled: bool,
+    log: vec.Vec<Entry>,
+    verb: u32,
+    ms: u64,
+    olean_hash: u64,
+    // Lake's "transitive imports (legacy)"
+    below: u64,
+    stale: bool,
+}
+
+const VERB_RUN: u32 = 0u32;
+const VERB_REPLAY: u32 = 1u32;
+const VERB_BUILD: u32 = 2u32;
+
+const NO_MOD: usize = 0xFFFFFFFFusize;
+
+struct Job {
+    name: vec.Vec<u8>,
+    // The module that this job builds, or NO_MOD
+    of: usize,
+    // A program: its package and entry
+    program: Option<(usize, usize)>,
+}
+
+struct Build {
+    ws: conf.Workspace,
+    opts: Options,
+    mods: vec.Vec<Mod>,
+    jobs: vec.Vec<Job>,
+    own_hash: u64,
+}
+
+const T_LIB: u32 = 0u32;
+const T_MODULE: u32 = 1u32;
+const T_PROGRAM: u32 = 2u32;
+
+struct Target {
+    kind: u32,
+    pkg: usize,
+    lib: usize,
+    name: vec.Vec<u8>,
+    facet: vec.Vec<u8>,
+}
+
+pub fn fail(msg: &[u8]) -> i32 {
+    let _ = io.write_all(2i32, conf.cat(&[b"error: ", msg, b"\n"]).as_slice());
+    return 1i32;
+}
+
+fn hex(h: u64) -> vec.Vec<u8> {
+    let digits: &[u8] = b"0123456789abcdef";
+    let mut out = vec.Vec::<u8>.new();
+    for i in 0u64..16u64 {
+        out.push(digits[((h >>% (60u64 - i * 4u64)) & 15u64) as usize]);
+    }
+    return out;
+}
+
+fn from_hex(s: &[u8]) -> Option<u64> {
+    if s.len() < 16usize {
+        return Option.None;
+    }
+    let mut h: u64 = 0u64;
+    for i in 0usize..16usize {
+        h = (h <<% 4u64) | (conf.hex_digit(s[i])? as u64);
+    }
+    return Option.Some(h);
+}
+
+fn mix(h: u64, k: u64) -> u64 {
+    return bytes_util.lean_mix_hash64(h, k);
+}
+
+fn hash_of(s: &[u8]) -> u64 {
+    return mix(NIL, bytes_util.lean_string_hash64(s));
+}
+
+// The hash of a text file does not depend on the ends of its lines
+fn text_hash(s: &[u8]) -> u64 {
+    let mut unix = vec.Vec::<u8>.with_capacity(s.len());
+    for i in 0usize..s.len() {
+        if s[i] != 13u8 || i + 1usize == s.len() || s[i + 1usize] != 10u8 {
+            unix.push(s[i]);
+        }
+    }
+    return hash_of(unix.as_slice());
+}
+
+fn list_hash(xs: &[vec.Vec<u8>]) -> u64 {
+    let mut h: u64 = NIL;
+    for i in 0usize..xs.len() {
+        h = mix(h, hash_of(xs[i].as_slice()));
+    }
+    return h;
+}
+
+// The hash that Lake keeps beside a file
+fn file_hash(file: &[u8], is_text: bool, rehash: bool) -> Option<u64> {
+    if !rehash {
+        match io.read_file_bytes(conf.cat(&[file, b".hash"]).as_slice()) {
+            Result.Ok(h) => {
+                match from_hex(h.as_slice()) {
+                    Option.Some(v) => { return Option.Some(v); }
+                    Option.None => {}
+                }
+            }
+            Result.Err(_) => {}
+        }
+    }
+    let data = io.read_file_bytes(file).ok()?;
+    return Option.Some(if is_text then text_hash(data.as_slice()) else hash_of(data.as_slice()));
+}
+
+fn write_file(file: &[u8], data: &[u8]) -> bool {
+    match path.parent_bytes(file) {
+        Option.Some(dir) => { let _ = io.create_dir_all(conf.text(dir).as_str()); }
+        Option.None => {}
+    }
+    return io.write_file(conf.text(file).as_str(), data).is_ok();
+}
+
+fn remove(file: &[u8]) {
+    let _ = io.remove_file(conf.text(file).as_str());
+}
+
+// ---- Modules ----
+
+fn module_path(dir: &[u8], name: &[u8], ext: &[u8]) -> vec.Vec<u8> {
+    let mut rel = conf.own(name);
+    for i in 0usize..rel.len() {
+        if rel[i] == 46u8 {
+            rel[i] = 47u8;
+        }
+    }
+    rel.extend_from_slice(ext);
+    return path.join_bytes(dir, rel.as_slice());
+}
+
+fn lib_file(b: &Build, m: usize, ext: &[u8]) -> vec.Vec<u8> {
+    let dir = path.join_bytes(b.ws.packages[b.mods[m].pkg].build.as_slice(), b"lib/lean");
+    return module_path(dir.as_slice(), b.mods[m].name.as_slice(), ext);
+}
+
+fn c_file(b: &Build, m: usize, ext: &[u8]) -> vec.Vec<u8> {
+    let dir = path.join_bytes(b.ws.packages[b.mods[m].pkg].build.as_slice(), b"ir");
+    return module_path(dir.as_slice(), b.mods[m].name.as_slice(), ext);
+}
+
+fn is_prefix(a: &[u8], b: &[u8]) -> bool {
+    return conf.eq(a, b) || (b.len() > a.len() && conf.eq(a, &b[0usize..a.len()]) && b[a.len()] == 46u8);
+}
+
+fn glob_matches(glob: &[u8], name: &[u8]) -> bool {
+    if conf.ends_with(glob, b".*") {
+        return is_prefix(&glob[0usize..glob.len() - 2usize], name);
+    }
+    if conf.ends_with(glob, b".+") {
+        let base: &[u8] = &glob[0usize..glob.len() - 2usize];
+        return is_prefix(base, name) && !conf.eq(base, name);
+    }
+    return conf.eq(glob, name);
+}
+
+fn lib_has(lib: &conf.Lib, name: &[u8]) -> bool {
+    for i in 0usize..lib.globs.len() {
+        if glob_matches(lib.globs[i].as_slice(), name) {
+            return true;
+        }
+    }
+    for i in 0usize..lib.roots.len() {
+        if is_prefix(lib.roots[i].as_slice(), name) {
+            for j in 0usize..lib.globs.len() {
+                if glob_matches(lib.globs[j].as_slice(), lib.roots[i].as_slice()) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+fn module_in(p: &conf.Package, name: &[u8]) -> Option<usize> {
+    let mut i: usize = p.libs.len();
+    while i > 0usize {
+        i = i - 1usize;
+        if !p.libs[i].is_exe && lib_has(&p.libs[i], name) {
+            return Option.Some(i);
+        }
+    }
+    return Option.None;
+}
+
+// A module that can be a target: also the root of a program
+fn target_module_in(p: &conf.Package, name: &[u8]) -> Option<usize> {
+    let mut i: usize = p.libs.len();
+    while i > 0usize {
+        i = i - 1usize;
+        if p.libs[i].is_exe && conf.eq(p.libs[i].roots[0].as_slice(), name) {
+            return Option.Some(i);
+        }
+    }
+    return module_in(p, name);
+}
+
+rec fn walk(dir: &[u8], prefix: &[u8], out: &mut vec.Vec<vec.Vec<u8>>, depth: u32) {
+    let Result.Ok(entries) = io.read_dir_bytes(dir) else {
+        return;
+    };
+    if depth > 100u32 {
+        return;
+    }
+    for i in 0usize..entries.len() {
+        let nm: &[u8] = entries[i].name.as_slice();
+        let full = path.join_bytes(dir, nm);
+        if conf.is_dir(full.as_slice()) {
+            let sub = conf.cat(&[prefix, nm, b"."]);
+            walk(full.as_slice(), sub.as_slice(), out, depth + 1u32);
+        } else if conf.ends_with(nm, b".lean") {
+            out.push(conf.cat(&[prefix, &nm[0usize..nm.len() - 5usize]]));
+        }
+    }
+}
+
+fn lib_modules(lib: &conf.Lib) -> vec.Vec<vec.Vec<u8>> {
+    let mut out = vec.Vec::<vec.Vec<u8>>.new();
+    for i in 0usize..lib.globs.len() {
+        let g: &[u8] = lib.globs[i].as_slice();
+        let all: bool = conf.ends_with(g, b".*");
+        if !all && !conf.ends_with(g, b".+") {
+            out.push(conf.own(g));
+            continue;
+        }
+        let base: &[u8] = &g[0usize..g.len() - 2usize];
+        if all {
+            out.push(conf.own(base));
+        }
+        walk(module_path(lib.src.as_slice(), base, b"").as_slice(), conf.cat(&[base, b"."]).as_slice(), &mut out, 0u32);
+    }
+    return out;
+}
+
+// Whether the first word of the file is `module`
+fn uses_module_system(s: &[u8]) -> bool {
+    let mut i: usize = 0usize;
+    while i < s.len() {
+        let c: u8 = s[i];
+        if c == 32u8 || c == 10u8 || c == 13u8 || c == 9u8 {
+            i = i + 1usize;
+        } else if bytes_util.bytes_starts_with(&s[i..s.len()], b"--") {
+            while i < s.len() && s[i] != 10u8 {
+                i = i + 1usize;
+            }
+        } else if bytes_util.bytes_starts_with(&s[i..s.len()], b"/-") {
+            let mut depth: u32 = 0u32;
+            loop {
+                if i >= s.len() {
+                    return false;
+                }
+                if bytes_util.bytes_starts_with(&s[i..s.len()], b"/-") {
+                    depth = depth + 1u32;
+                    i = i + 2usize;
+                } else if bytes_util.bytes_starts_with(&s[i..s.len()], b"-/") {
+                    depth = depth - 1u32;
+                    i = i + 2usize;
+                    if depth == 0u32 {
+                        break;
+                    }
+                } else {
+                    i = i + 1usize;
+                }
+            }
+        } else {
+            return bytes_util.bytes_starts_with(&s[i..s.len()], b"module") && (i + 6usize == s.len() || s[i + 6usize] <= 32u8);
+        }
+    }
+    return false;
+}
+
+fn add_job(b: &mut Build, name: vec.Vec<u8>, of: usize) {
+    b.jobs.push(Job.{ name: name, of: of, program: Option.None });
+}
+
+// Lake makes an empty job for each package and each library that it touches
+fn add_extra(b: &mut Build, name: vec.Vec<u8>) {
+    for i in 0usize..b.jobs.len() {
+        if conf.eq(b.jobs[i].name.as_slice(), name.as_slice()) {
+            return;
+        }
+    }
+    add_job(b, name, NO_MOD);
+}
+
+fn add_extras(b: &mut Build, pkg: usize, lib: usize) {
+    let of_pkg = conf.cat(&[b.ws.packages[pkg].name.as_slice(), b":extraDep"]);
+    let of_lib = conf.cat(&[b.ws.packages[pkg].name.as_slice(), b"/", b.ws.packages[pkg].libs[lib].name.as_slice(), b":extraDep"]);
+    add_extra(b, of_pkg);
+    add_extra(b, of_lib);
+}
+
+fn error_entry(parts: &[&[u8]]) -> Entry {
+    return Entry.{ level: L_ERROR, text: conf.cat(parts) };
+}
+
+// Adds a module after those that it imports
+rec fn add_module(b: &mut Build, pkg: usize, lib: usize, name: &[u8]) -> usize {
+    let h: u64 = bytes_util.lean_string_hash64(name);
+    for i in 0usize..b.mods.len() {
+        if b.mods[i].name_hash == h && b.mods[i].pkg == pkg && conf.eq(b.mods[i].name.as_slice(), name) {
+            return i;
+        }
+    }
+    add_extras(b, pkg, lib);
+    let src = module_path(b.ws.packages[pkg].libs[lib].src.as_slice(), name, b".lean");
+    let shown = match path.strip_prefix_bytes(src.as_slice(), b.ws.packages[pkg].dir.as_slice()) {
+        Option.Some(rel) => conf.own(rel),
+        Option.None => conf.own(src.as_slice()),
+    };
+    let me: usize = b.mods.len();
+    b.mods.push(Mod.{
+        name: conf.own(name),
+        name_hash: h,
+        pkg: pkg,
+        lib: lib,
+        src: conf.own(src.as_slice()),
+        shown: conf.own(shown.as_slice()),
+        text: vec.Vec::<u8>.new(),
+        is_module: false,
+        plain: true,
+        imports: vec.Vec::<usize>.new(),
+        open: true,
+        bad_header: false,
+        done: false,
+        ok: false,
+        canceled: false,
+        log: vec.Vec::<Entry>.new(),
+        verb: VERB_RUN,
+        ms: 0u64,
+        olean_hash: 0u64,
+        below: 0u64,
+        stale: false,
+    });
+    match io.read_file_bytes(src.as_slice()) {
+        Result.Ok(data) => {
+            let (_, imports) = frontend.scan_lean_imports(data.as_slice());
+            b.mods[me].is_module = uses_module_system(data.as_slice());
+            b.mods[me].plain = !b.mods[me].is_module;
+            b.mods[me].text = data;
+            for i in 0usize..imports.len() {
+                add_import(b, me, imports[i].as_slice(), shown.as_slice());
+            }
+        }
+        Result.Err(_) => {
+            b.mods[me].bad_header = true;
+            b.mods[me].log.push(error_entry(&[b"no such file or directory (error code: 2)\n  file: ", src.as_slice()]));
+        }
+    }
+    b.mods[me].open = false;
+    add_job(b, conf.own(name), me);
+    add_job(b, conf.cat(&[name, b":irArts"]), NO_MOD);
+    return me;
+}
+
+rec fn add_import(b: &mut Build, me: usize, import_name: &[u8], shown: &[u8]) {
+    if conf.eq(import_name, b.mods[me].name.as_slice()) {
+        b.mods[me].bad_header = true;
+        b.mods[me].log.push(error_entry(&[shown, b": module imports itself"]));
+        return;
+    }
+    for p in 0usize..b.ws.packages.len() {
+        let Option.Some(l) = module_in(&b.ws.packages[p], import_name) else {
+            continue;
+        };
+        let m: usize = add_module(b, p, l, import_name);
+        if b.mods[m].open {
+            let mut text = conf.own(b"build cycle detected:");
+            for i in m..b.mods.len() {
+                if b.mods[i].open {
+                    text.extend_from_slice(conf.cat(&[b"\n  ", b.ws.packages[b.mods[i].pkg].name.as_slice(), b"/+", b.mods[i].name.as_slice()]).as_slice());
+                }
+            }
+            text.extend_from_slice(conf.cat(&[b"\n  ", b.ws.packages[p].name.as_slice(), b"/+", import_name]).as_slice());
+            b.mods[me].log.push(Entry.{ level: L_ERROR, text: text });
+        }
+        if b.mods[m].open || b.mods[m].bad_header {
+            b.mods[me].bad_header = true;
+            b.mods[me].log.push(error_entry(&[shown, b": bad import '", import_name, b"'"]));
+        }
+        b.mods[me].plain = b.mods[me].plain && b.mods[m].plain;
+        b.mods[me].imports.push(m);
+        return;
+    }
+}
+
+// ---- Traces ----
+
+fn all_arts(b: &Build, m: usize) -> u64 {
+    return mix(NIL, b.mods[m].olean_hash);
+}
+
+fn imports_hash(b: &Build, m: usize) -> u64 {
+    let mut h: u64 = NIL;
+    for i in 0usize..b.mods[m].imports.len() {
+        let d: usize = b.mods[m].imports[i];
+        h = mix(mix(h, b.mods[d].below), all_arts(b, d));
+    }
+    return h;
+}
+
+// The parts of the trace with their captions, in Lake's order
+fn trace_parts(b: &Build, m: usize, tool: &[u8], tool_hash: u64) -> vec.Vec<(vec.Vec<u8>, u64)> {
+    let md: &Mod = &b.mods[m];
+    let p: &conf.Package = &b.ws.packages[md.pkg];
+    let mut out = vec.Vec::<(vec.Vec<u8>, u64)>.new();
+    out.push((conf.own(b"deps"), mix(mix(NIL, EXTRA_DEP_HASH), imports_hash(b, m))));
+    out.push((conf.own(b"libs"), mix(mix(mix(mix(NIL, NIL), NIL), NIL), NIL)));
+    out.push((conf.own(tool), tool_hash));
+    out.push((conf.own(md.src.as_slice()), text_hash(md.text.as_slice())));
+    out.push((conf.own(b"options"), list_hash(p.libs[md.lib].options.as_slice())));
+    out.push((conf.own(if md.is_module then b"isModule: true" else b"isModule: false"), if md.is_module then hash_of(b"isModule") else NOT_MODULE_HASH));
+    out.push((conf.cat(&[b"Module.name: ", md.name.as_slice()]), mix(NIL, conf.name_hash(md.name.as_slice()))));
+    out.push((conf.cat(&[b"Package.id?: (some ", p.name.as_slice(), b")"]), mix(NIL, mix(bytes_util.lean_string_hash64(p.id.as_slice()), 13u64))));
+    out.push((conf.own(b"Module.leanArgs"), list_hash(p.libs[md.lib].args.as_slice())));
+    return out;
+}
+
+fn parts_hash(parts: &[(vec.Vec<u8>, u64)]) -> u64 {
+    let mut h: u64 = NIL;
+    for i in 0usize..parts.len() {
+        h = mix(h, parts[i].1);
+    }
+    return h;
+}
+
+fn own_hash() -> u64 {
+    let data = io.read_file_bytes(b"/proc/self/exe").unwrap_or(vec.Vec::<u8>.new());
+    return hash_of(data.as_slice());
+}
+
+fn level_of(name: &[u8]) -> u32 {
+    if conf.eq(name, b"trace") {
+        return L_TRACE;
+    }
+    if conf.eq(name, b"info") {
+        return L_INFO;
+    }
+    return if conf.eq(name, b"warning") then L_WARNING else L_ERROR;
+}
+
+fn level_name(level: u32) -> &[u8] {
+    if level == L_TRACE {
+        return b"trace";
+    }
+    if level == L_INFO {
+        return b"info";
+    }
+    return if level == L_WARNING then b"warning" else b"error";
+}
+
+// Whether the files of `m` are those of its source now; then its log is the one of that build. `by_lean`: only what Lean
+// itself built counts.
+fn is_current(b: &Build, m: usize, by_lean: bool, log: &mut vec.Vec<Entry>) -> bool {
+    let Result.Ok(data) = io.read_file_bytes(lib_file(b, m, b".trace").as_slice()) else {
+        return false;
+    };
+    let Option.Some(xs) = conf.read_json(data.as_slice()) else {
+        return false;
+    };
+    let was = conf.value(xs.as_slice(), b"depHash");
+    let lean = parts_hash(trace_parts(b, m, b"", LEAN_HASH).as_slice());
+    let mine = parts_hash(trace_parts(b, m, b"", b.own_hash).as_slice());
+    if !(b.mods[m].plain && conf.eq(was.as_slice(), hex(lean).as_slice())) && (by_lean || !conf.eq(was.as_slice(), hex(mine).as_slice())) {
+        return false;
+    }
+    if !conf.is_file(lib_file(b, m, b".olean").as_slice()) || !conf.is_file(lib_file(b, m, b".ilean").as_slice()) || !conf.is_file(c_file(b, m, b".c").as_slice()) {
+        return false;
+    }
+    let mut n: usize = 0usize;
+    loop {
+        let mut at = conf.own(b"log[");
+        bytes_util.push_u64_dec(&mut at, n as u64);
+        let Option.Some(i) = conf.get(xs.as_slice(), conf.cat(&[at.as_slice(), b"].message"]).as_slice()) else {
+            return true;
+        };
+        let level = conf.value(xs.as_slice(), conf.cat(&[at.as_slice(), b"].level"]).as_slice());
+        log.push(Entry.{ level: level_of(level.as_slice()), text: conf.own(xs[i].text.as_slice()) });
+        n = n + 1usize;
+    }
+}
+
+fn olean_hash(b: &Build, m: usize) -> Option<u64> {
+    let mut h: u64 = file_hash(lib_file(b, m, b".olean").as_slice(), false, b.opts.rehash)?;
+    if b.mods[m].is_module {
+        let parts: [&[u8]; 2] = [b".olean.server", b".olean.private"];
+        for i in 0usize..parts.len() {
+            match file_hash(lib_file(b, m, parts[i]).as_slice(), false, b.opts.rehash) {
+                Option.Some(k) => { h = mix(h, k); }
+                Option.None => {}
+            }
+        }
+    }
+    return Option.Some(h);
+}
+
+fn write_trace(b: &Build, m: usize, made: &Made) {
+    let tool = conf.cat(&[b"barline-lean for Lean 4.37.1, program ", hex(b.own_hash).as_slice()]);
+    let parts = trace_parts(b, m, tool.as_slice(), b.own_hash);
+    let mut s = conf.own(b"{\"synthetic\": false,\n \"schemaVersion\": \"2025-09-10\",\n \"outputs\":\n {\"o\": [\"");
+    s.extend_from_slice(hex(made.olean).as_slice());
+    s.extend_from_slice(b".olean\"],\n  \"m\": false,\n  \"i\": \"");
+    s.extend_from_slice(hex(made.ilean).as_slice());
+    s.extend_from_slice(b".ilean\",\n  \"c\": \"");
+    s.extend_from_slice(hex(made.c).as_slice());
+    s.extend_from_slice(b".c\"},\n \"log\":\n [");
+    for i in 0usize..made.log.len() {
+        s.extend_from_slice(if i == 0usize then b"{\"message\":\n   \"" else b",\n  {\"message\":\n   \"");
+        bytes_util.push_json_escaped(&mut s, made.log[i].text.as_slice());
+        s.extend_from_slice(b"\",\n   \"level\": \"");
+        s.extend_from_slice(level_name(made.log[i].level));
+        s.extend_from_slice(b"\"}");
+    }
+    s.extend_from_slice(b"],\n \"inputs\":\n [");
+    for i in 0usize..parts.len() {
+        s.extend_from_slice(if i == 0usize then b"[\"" else b",\n  [\"");
+        bytes_util.push_json_escaped(&mut s, parts[i].0.as_slice());
+        s.extend_from_slice(b"\", \"");
+        s.extend_from_slice(hex(parts[i].1).as_slice());
+        s.extend_from_slice(b"\"]");
+    }
+    s.extend_from_slice(b"],\n \"depHash\": \"");
+    s.extend_from_slice(hex(parts_hash(parts.as_slice())).as_slice());
+    s.extend_from_slice(b"\"}");
+    let _ = write_file(lib_file(b, m, b".trace").as_slice(), s.as_slice());
+}
+
+// ---- Compilation ----
+
+// What a worker makes of a module. It has the path of each file, and nothing that another worker writes to.
+struct Made {
+    of: usize,
+    ok: bool,
+    ms: u64,
+    olean: u64,
+    ilean: u64,
+    c: u64,
+    log: vec.Vec<Entry>,
+}
+
+pub fn lean_path(ws: &conf.Workspace) -> vec.Vec<vec.Vec<u8>> {
+    let mut out = vec.Vec::<vec.Vec<u8>>.new();
+    let mut i: usize = ws.packages.len();
+    while i > 0usize {
+        i = i - 1usize;
+        out.push(path.join_bytes(ws.packages[i].build.as_slice(), b"lib/lean"));
+    }
+    return out;
+}
+
+// Sets `-Dname=value` as Lean does, or says why not. Options that only change what is shown, how long Lean may work or
+// how it splits its work are accepted and change nothing.
+pub fn set_option(opts: &mut frontend.CompileOptions, warnings_fail: &mut bool, kv: &[u8]) -> Option<vec.Vec<u8>> {
+    let at: usize = conf.find_byte(kv, 61u8).unwrap_or(kv.len());
+    if at == kv.len() {
+        return Option.Some(conf.cat(&[b"invalid -D parameter, argument must contain '='"]));
+    }
+    let mut key: &[u8] = &kv[0usize..at];
+    let val: &[u8] = &kv[at + 1usize..kv.len()];
+    let weak: bool = bytes_util.bytes_starts_with(key, b"weak.");
+    if weak {
+        key = &key[5usize..key.len()];
+    }
+    let on: bool = conf.eq(val, b"true");
+    let is_bool: bool = on || conf.eq(val, b"false");
+    let mut wants_bool: bool = true;
+    let numbers: [&[u8]; 8] = [b"maxHeartbeats", b"maxRecDepth", b"maxSynthPendingDepth", b"exponentiation.threshold", b"maxUniverseOffset",
+        b"synthInstance.maxHeartbeats", b"synthInstance.maxSize", b"profiler.threshold"];
+    for i in 0usize..numbers.len() {
+        if conf.eq(key, numbers[i]) && bytes_util.parse_u64_dec(val).is_none() {
+            return Option.Some(conf.cat(&[b"invalid -D parameter, invalid configuration option '", val, b"' value, it must be a natural number"]));
+        }
+    }
+    if conf.eq(key, b"autoImplicit") {
+        opts.auto_implicit = on;
+    } else if conf.eq(key, b"profiler") {
+        opts.profiler = on;
+    } else if conf.eq(key, b"warningAsError") {
+        *warnings_fail = on;
+    } else if conf.eq(key, b"relaxedAutoImplicit") {
+        // barline binds names of any length, which is Lean's default
+        if !on && is_bool {
+            return Option.Some(conf.own(b"barline does not support 'relaxedAutoImplicit=false'"));
+        }
+    } else if conf.eq(key, b"profiler.threshold") {
+        wants_bool = false;
+        opts.profiler_threshold_ms = bytes_util.parse_u64_dec(val).unwrap_or(100u64);
+    } else {
+        wants_bool = false;
+        let shown: [&[u8]; 9] = [b"pp.", b"linter.", b"trace.", b"synthInstance.", b"format.", b"internal.", b"compiler.", b"diagnostics.", b"server."];
+        let names: [&[u8]; 9] = [b"maxHeartbeats", b"maxRecDepth", b"maxSynthPendingDepth", b"Elab.async", b"diagnostics", b"exponentiation.threshold",
+            b"tactic.hygienic", b"hygiene", b"maxUniverseOffset"];
+        let mut known: bool = weak;
+        for i in 0usize..shown.len() {
+            known = known || bytes_util.bytes_starts_with(key, shown[i]);
+        }
+        for i in 0usize..names.len() {
+            known = known || conf.eq(key, names[i]);
+        }
+        if !known {
+            return Option.Some(conf.cat(&[b"invalid -D parameter, unknown configuration option '", key,
+                b"'\n\nIf the option is defined in a library, use '-Dweak.", key, b"' to set it conditionally"]));
+        }
+    }
+    if wants_bool && !is_bool {
+        return Option.Some(conf.cat(&[b"invalid -D parameter, invalid configuration option '", val, b"' value, it must be true/false"]));
+    }
+    return Option.None;
+}
+
+fn lean_args(b: &Build, m: usize) -> vec.Vec<vec.Vec<u8>> {
+    let l: &conf.Lib = &b.ws.packages[b.mods[m].pkg].libs[b.mods[m].lib];
+    let mut out = vec.Vec::<vec.Vec<u8>>.new();
+    let lists: [&[vec.Vec<u8>]; 3] = [l.weak_args.as_slice(), l.args.as_slice(), l.options.as_slice()];
+    for k in 0usize..lists.len() {
+        for i in 0usize..lists[k].len() {
+            out.push(conf.own(lists[k][i].as_slice()));
+        }
+    }
+    return out;
+}
+
+// The command that does the same by hand
+fn command_line(b: &Build, m: usize) -> vec.Vec<u8> {
+    let mut s = conf.own(b".> LEAN_PATH=");
+    let dirs = lean_path(&b.ws);
+    for i in 0usize..dirs.len() {
+        if i > 0usize {
+            s.push(58u8);
+        }
+        s.extend_from_slice(dirs[i].as_slice());
+    }
+    s.push(32u8);
+    match io.read_link_bytes(b"/proc/self/exe") {
+        Result.Ok(Option.Some(exe)) => { s.extend_from_slice(exe.as_slice()); }
+        _ => { s.extend_from_slice(b"barline"); }
+    }
+    let args = lean_args(b, m);
+    for i in 0usize..args.len() {
+        s.push(32u8);
+        s.extend_from_slice(args[i].as_slice());
+    }
+    s.extend_from_slice(conf.cat(&[b" ", b.mods[m].src.as_slice(), b" -o ", lib_file(b, m, b".olean").as_slice(), b" -i ",
+        lib_file(b, m, b".ilean").as_slice(), b" -c ", c_file(b, m, b".c").as_slice()]).as_slice());
+    return s;
+}
+
+pub fn entry_text(d: &eval_meta.DiagMsg) -> vec.Vec<u8> {
+    let mut t = conf.own(d.file_name.as_slice());
+    t.push(58u8);
+    bytes_util.push_u32_dec(&mut t, d.line);
+    t.push(58u8);
+    bytes_util.push_u32_dec(&mut t, d.col);
+    t.extend_from_slice(b": ");
+    let mut lo: usize = 0usize;
+    let mut hi: usize = d.data.len();
+    while hi > lo && d.data[hi - 1usize] <= 32u8 {
+        hi = hi - 1usize;
+    }
+    while lo < hi && d.data[lo] <= 32u8 {
+        lo = lo + 1usize;
+    }
+    t.extend_from_slice(&d.data.as_slice()[lo..hi]);
+    return t;
+}
+
+// Compiles `made.of` and writes its files. Runs on a worker thread: `b` is only read.
+fn compile(b: &Build, made: &mut Made) {
+    let t0: u64 = time.now_ns();
+    let m: usize = made.of;
+    let md: &Mod = &b.mods[m];
+    made.log.push(Entry.{ level: L_TRACE, text: command_line(b, m) });
+    let olean = lib_file(b, m, b".olean");
+    let ilean = lib_file(b, m, b".ilean");
+    let c = c_file(b, m, b".c");
+    let old: [&[u8]; 6] = [b".olean", b".olean.server", b".olean.private", b".ilean", b".ir", b".ir.sig"];
+    for i in 0usize..old.len() {
+        let f = lib_file(b, m, old[i]);
+        remove(f.as_slice());
+        remove(conf.cat(&[f.as_slice(), b".hash"]).as_slice());
+    }
+    remove(c.as_slice());
+    remove(conf.cat(&[c.as_slice(), b".hash"]).as_slice());
+    remove(lib_file(b, m, b".trace").as_slice());
+
+    let mut opts = frontend.default_compile_options();
+    let mut warnings_fail: bool = false;
+    let args = lean_args(b, m);
+    for i in 0usize..args.len() {
+        let a: &[u8] = args[i].as_slice();
+        let bad = if bytes_util.bytes_starts_with(a, b"-D") then set_option(&mut opts, &mut warnings_fail, &a[2usize..a.len()])
+            else Option.Some(conf.cat(&[b"barline does not support the Lean argument '", a, b"' in a lakefile"]));
+        match bad {
+            Option.Some(e) => {
+                made.log.push(Entry.{ level: L_ERROR, text: conf.cat(&[b"<input>:1:0: ", e.as_slice()]) });
+                made.ms = (time.now_ns() - t0) / 1000000u64;
+                return;
+            }
+            Option.None => {}
+        }
+    }
+    opts.json_out = true;
+    opts.setup.has_setup = true;
+    opts.setup.mod_name = conf.own(md.name.as_slice());
+    opts.setup.pkg_name = conf.own(b.ws.packages[md.pkg].name.as_slice());
+    opts.setup.is_module = md.is_module;
+    opts.setup.auto_implicit = opts.auto_implicit;
+    opts.search_paths = lean_path(&b.ws);
+    let more = olean_io.build_search_paths(b"");
+    for i in 0usize..more.len() {
+        opts.search_paths.push(conf.own(more[i].as_slice()));
+    }
+    let mut lenv = arena_ast.env_new();
+    let res = audits.compile(&mut lenv, md.shown.as_slice(), md.text.as_slice(), &opts);
+    let mut ok: bool = res.ok;
+    for i in 0usize..res.diags.len() {
+        let sev: u32 = if warnings_fail && res.diags[i].severity == 1u32 then 2u32 else res.diags[i].severity;
+        ok = ok && sev < 2u32;
+        made.log.push(Entry.{ level: if sev == 0u32 then L_INFO else if sev == 1u32 then L_WARNING else L_ERROR, text: entry_text(&res.diags[i]) });
+    }
+    if ok {
+        match path.parent_bytes(olean.as_slice()) {
+            Option.Some(d) => { let _ = io.create_dir_all(conf.text(d).as_str()); }
+            Option.None => {}
+        }
+        match path.parent_bytes(c.as_slice()) {
+            Option.Some(d) => { let _ = io.create_dir_all(conf.text(d).as_str()); }
+            Option.None => {}
+        }
+        let mut err = olean_io.write_olean_file(&lenv, conf.text(olean.as_slice()).as_str(), res.is_module).err();
+        if err.is_none() {
+            err = olean_io.write_ilean_file(&lenv, md.name.as_slice(), conf.text(ilean.as_slice()).as_str()).err();
+        }
+        if err.is_none() {
+            err = olean_io.write_c_stub_file(&lenv, md.name.as_slice(), conf.text(c.as_slice()).as_str()).err();
+        }
+        match err {
+            Option.Some(e) => {
+                ok = false;
+                made.log.push(Entry.{ level: L_ERROR, text: e });
+            }
+            Option.None => {}
+        }
+    } else if made.log.len() == 1usize {
+        made.log.push(error_entry(&[b"barline exited with an error"]));
+    }
+    if ok {
+        made.olean = file_hash(olean.as_slice(), false, true).unwrap_or(0u64);
+        made.ilean = file_hash(ilean.as_slice(), true, true).unwrap_or(0u64);
+        made.c = file_hash(c.as_slice(), true, true).unwrap_or(0u64);
+        let _ = write_file(conf.cat(&[olean.as_slice(), b".hash"]).as_slice(), hex(made.olean).as_slice());
+        let _ = write_file(conf.cat(&[ilean.as_slice(), b".hash"]).as_slice(), hex(made.ilean).as_slice());
+        let _ = write_file(conf.cat(&[c.as_slice(), b".hash"]).as_slice(), hex(made.c).as_slice());
+    }
+    made.ok = ok;
+    made.ms = (time.now_ns() - t0) / 1000000u64;
+}
+
+fn settle(b: &mut Build, m: usize) {
+    let h = olean_hash(b, m).unwrap_or(0u64);
+    b.mods[m].olean_hash = h;
+    let below: u64 = imports_hash(b, m);
+    b.mods[m].below = below;
+    b.mods[m].ok = true;
+}
+
+// Looks at each module whose imports are done; compiles those that are out of date, several at a time. Returns whether
+// anything was done.
+fn step(b: &mut Build) -> bool {
+    // Each module at work has its own copy of what it imports: more than eight would cost much memory
+    let most: usize = if !limits.may_use_threads() then 1usize else if thread.workers() < 8usize then thread.workers() else 8usize;
+    let mut todo = vec.Vec::<Made>.new();
+    let mut moved: bool = false;
+    for m in 0usize..b.mods.len() {
+        if b.mods[m].done {
+            continue;
+        }
+        let mut ready: bool = true;
+        let mut lost: bool = b.mods[m].bad_header;
+        for i in 0usize..b.mods[m].imports.len() {
+            let d: usize = b.mods[m].imports[i];
+            ready = ready && b.mods[d].done;
+            lost = lost || (b.mods[d].done && !b.mods[d].ok);
+        }
+        if !ready && !b.mods[m].bad_header {
+            continue;
+        }
+        if lost {
+            b.mods[m].done = true;
+            moved = true;
+            continue;
+        }
+        let mut log = vec.Vec::<Entry>.new();
+        if is_current(b, m, false, &mut log) {
+            b.mods[m].log = log;
+            b.mods[m].verb = VERB_REPLAY;
+            b.mods[m].done = true;
+            settle(b, m);
+            moved = true;
+            continue;
+        }
+        if b.opts.no_build {
+            b.mods[m].log.push(error_entry(&[b"target is out-of-date and needs to be rebuilt"]));
+            b.mods[m].stale = true;
+            b.mods[m].verb = VERB_BUILD;
+            b.mods[m].done = true;
+            moved = true;
+            continue;
+        }
+        if todo.len() < most {
+            todo.push(Made.{ of: m, ok: false, ms: 0u64, olean: 0u64, ilean: 0u64, c: 0u64, log: vec.Vec::<Entry>.new() });
+        }
+    }
+    if todo.len() == 0usize {
+        return moved;
+    }
+    {
+        let all: &Build = b;
+        thread.par_for_mut(todo.as_mut_slice(), fn(_i: usize, w: &mut Made) { compile(all, w); });
+    }
+    let mut failed: bool = false;
+    loop {
+        let Option.Some(w) = todo.pop() else {
+            break;
+        };
+        let m: usize = w.of;
+        b.mods[m].done = true;
+        b.mods[m].verb = VERB_BUILD;
+        b.mods[m].ms = w.ms;
+        if w.ok {
+            write_trace(b, m, &w);
+            settle(b, m);
+        }
+        failed = failed || !w.ok;
+        let Made.{ log, of: _, ok: _, ms: _, olean: _, ilean: _, c: _ } = w;
+        b.mods[m].log = log;
+    }
+    if failed && b.opts.fail_fast {
+        for m in 0usize..b.mods.len() {
+            if !b.mods[m].done {
+                b.mods[m].done = true;
+                b.mods[m].canceled = true;
+            }
+        }
+    }
+    return true;
+}
+
+// ---- Native programs ----
+
+// The hash that stands beside a file with this one in a list of a trace
+fn trace_names(xs: &[conf.Setting], h: u64) -> bool {
+    let want = hex(h);
+    for i in 0usize..xs.len() {
+        if conf.eq(xs[i].text.as_slice(), want.as_slice()) && bytes_util.bytes_starts_with(xs[i].key.as_slice(), b"inputs[") {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn read_trace(file: &[u8]) -> Option<vec.Vec<conf.Setting>> {
+    let data = io.read_file_bytes(file).ok()?;
+    return conf.read_json(data.as_slice());
+}
+
+pub fn program_file(ws: &conf.Workspace, pkg: usize, lib: usize) -> vec.Vec<u8> {
+    let dir = path.join_bytes(ws.packages[pkg].build.as_slice(), b"bin");
+    return path.join_bytes(dir.as_slice(), ws.packages[pkg].libs[lib].name.as_slice());
+}
+
+// Whether Lake linked the program from the modules as they are now. All modules of `b` belong to it. What is missing goes
+// to `why`.
+fn program_is_current(b: &mut Build, pkg: usize, lib: usize, why: &mut vec.Vec<u8>) -> bool {
+    let file = program_file(&b.ws, pkg, lib);
+    if !conf.is_file(file.as_slice()) {
+        why.extend_from_slice(b"it is not there");
+        return false;
+    }
+    let Option.Some(linked) = read_trace(conf.cat(&[file.as_slice(), b".trace"]).as_slice()) else {
+        why.extend_from_slice(b"it has no trace of Lake");
+        return false;
+    };
+    let mut m: usize = 0usize;
+    // A module comes before its imports in `mods`, so go from the end; with several rounds until all are done
+    let mut left: usize = b.mods.len();
+    while left > 0usize {
+        let before: usize = left;
+        m = b.mods.len();
+        while m > 0usize {
+            m = m - 1usize;
+            if b.mods[m].done {
+                continue;
+            }
+            let mut ready: bool = !b.mods[m].bad_header;
+            for i in 0usize..b.mods[m].imports.len() {
+                ready = ready && b.mods[b.mods[m].imports[i]].done;
+            }
+            if !ready {
+                continue;
+            }
+            let mut log = vec.Vec::<Entry>.new();
+            if !is_current(b, m, true, &mut log) {
+                why.extend_from_slice(conf.cat(&[b"its module ", b.mods[m].name.as_slice(), b" is not as Lean built it"]).as_slice());
+                return false;
+            }
+            settle(b, m);
+            b.mods[m].done = true;
+            left = left - 1usize;
+            let object = c_file(b, m, b".c.o.export");
+            let c_hash: u64 = file_hash(c_file(b, m, b".c").as_slice(), true, b.opts.rehash).unwrap_or(0u64);
+            let o_hash: u64 = file_hash(object.as_slice(), false, b.opts.rehash).unwrap_or(0u64);
+            let mut ok: bool = trace_names(linked.as_slice(), o_hash);
+            match read_trace(conf.cat(&[object.as_slice(), b".trace"]).as_slice()) {
+                Option.Some(xs) => { ok = ok && trace_names(xs.as_slice(), c_hash) && trace_names(xs.as_slice(), LEAN_HASH); }
+                Option.None => { ok = false; }
+            }
+            if !ok {
+                why.extend_from_slice(conf.cat(&[b"it was not linked from the module ", b.mods[m].name.as_slice(), b" as it is now"]).as_slice());
+                return false;
+            }
+        }
+        if left == before {
+            why.extend_from_slice(b"its modules cannot be read");
+            return false;
+        }
+    }
+    return true;
+}
+
+fn new_build(ws: conf.Workspace, opts: Options, own: u64) -> Build {
+    return Build.{ ws: ws, opts: opts, mods: vec.Vec::<Mod>.new(), jobs: vec.Vec::<Job>.new(), own_hash: own };
+}
+
+pub fn quiet_options() -> Options {
+    return Options.{ out_level: L_INFO, fail_level: L_ERROR, verbose: false, quiet: true, no_build: false, fail_fast: false, allow_empty: false, rehash: false };
+}
+
+// `None` when the program can be used, else the reason
+pub fn check_program(ws: &conf.Workspace, pkg: usize, lib: usize, rehash: bool) -> Option<vec.Vec<u8>> {
+    let mut o = quiet_options();
+    o.rehash = rehash;
+    let mut b = new_build(conf.copy_workspace(ws), o, 0u64);
+    let root = conf.own(ws.packages[pkg].libs[lib].roots[0].as_slice());
+    let _ = add_module(&mut b, pkg, lib, root.as_slice());
+    let mut why = vec.Vec::<u8>.new();
+    if program_is_current(&mut b, pkg, lib, &mut why) {
+        return Option.None;
+    }
+    return Option.Some(conf.cat(&[b"barline makes no native code; the program '", ws.packages[pkg].libs[lib].name.as_slice(), b"' in\n  ",
+        program_file(ws, pkg, lib).as_slice(), b"\ncannot be used: ", why.as_slice(), b"\nBuild it with the `lake` of Lean"]));
+}
+
+// ---- Targets ----
+
+fn package_named(ws: &conf.Workspace, name: &[u8]) -> Option<usize> {
+    for i in 0usize..ws.packages.len() {
+        if conf.eq(ws.packages[i].name.as_slice(), name) {
+            return Option.Some(i);
+        }
+    }
+    return Option.None;
+}
+
+fn has_name(names: &[&[u8]], name: &[u8]) -> bool {
+    for i in 0usize..names.len() {
+        if conf.eq(names[i], name) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn module_target(pkg: usize, lib: usize, name: &[u8], facet: &[u8], out: &mut vec.Vec<Target>) -> Option<vec.Vec<u8>> {
+    let known: [&[u8]; 5] = [b"", b"leanArts", b"irArts", b"olean", b"ilean"];
+    let native: [&[u8]; 12] = [b"c", b"bc", b"o", b"c.o", b"bc.o", b"o.export", b"o.noexport", b"c.o.export", b"c.o.noexport", b"dynlib", b"ltar", b"ir"];
+    if has_name(&known, facet) {
+        out.push(Target.{ kind: T_MODULE, pkg: pkg, lib: lib, name: conf.own(name), facet: conf.own(facet) });
+        return Option.None;
+    }
+    if has_name(&native, facet) {
+        return Option.Some(conf.cat(&[b"barline makes no native code, so it cannot build `", name, b":", facet, b"`"]));
+    }
+    return Option.Some(conf.cat(&[b"unknown module facet `", facet, b"`"]));
+}
+
+// The library or program `name` of a package
+fn entry_target(ws: &conf.Workspace, pkg: usize, name: &[u8], facet: &[u8], out: &mut vec.Vec<Target>) -> Option<Option<vec.Vec<u8>>> {
+    for i in 0usize..ws.packages[pkg].libs.len() {
+        let l: &conf.Lib = &ws.packages[pkg].libs[i];
+        if !conf.eq(l.name.as_slice(), name) {
+            continue;
+        }
+        let known: [&[u8]; 3] = [b"", b"default", if l.is_exe then b"exe" else b"leanArts"];
+        let native: [&[u8]; 3] = [b"static", b"static.export", b"shared"];
+        if has_name(&known, facet) {
+            out.push(Target.{ kind: if l.is_exe then T_PROGRAM else T_LIB, pkg: pkg, lib: i, name: conf.own(name), facet: conf.own(facet) });
+            return Option.Some(Option.None);
+        }
+        if !l.is_exe && has_name(&native, facet) {
+            return Option.Some(Option.Some(conf.cat(&[b"barline makes no native code, so it cannot build `", name, b":", facet, b"`"])));
+        }
+        return Option.Some(Option.Some(conf.cat(&[b"unknown ", if l.is_exe then b"lean_exe" else b"lean_lib", b" facet `", facet, b"`"])));
+    }
+    return Option.None;
+}
+
+fn target_in_package(ws: &conf.Workspace, pkg: usize, name: &[u8], facet: &[u8], out: &mut vec.Vec<Target>) -> Option<vec.Vec<u8>> {
+    match entry_target(ws, pkg, name, facet, out) {
+        Option.Some(r) => { return r; }
+        Option.None => {}
+    }
+    match target_module_in(&ws.packages[pkg], name) {
+        Option.Some(l) => { return module_target(pkg, l, name, facet, out); }
+        Option.None => {}
+    }
+    return Option.Some(conf.cat(&[b"package '", ws.packages[pkg].name.as_slice(), b"' has no target '", name, b"'"]));
+}
+
+fn package_target(ws: &conf.Workspace, pkg: usize, facet: &[u8], out: &mut vec.Vec<Target>) -> Option<vec.Vec<u8>> {
+    if facet.len() > 0usize {
+        let known: [&[u8]; 10] = [b"extraDep", b"deps", b"transDeps", b"cache", b"optCache", b"release", b"optRelease", b"gitHubRelease", b"optGitHubRelease", b"reservoirBarrel"];
+        if has_name(&known, facet) {
+            return Option.Some(conf.cat(&[b"barline's lake does not support the package facet `", facet, b"`"]));
+        }
+        return Option.Some(conf.cat(&[b"unknown package facet `", facet, b"`"]));
+    }
+    for i in 0usize..ws.packages[pkg].defaults.len() {
+        match target_in_package(ws, pkg, ws.packages[pkg].defaults[i].as_slice(), b"", out) {
+            Option.Some(e) => { return Option.Some(e); }
+            Option.None => {}
+        }
+    }
+    return Option.None;
+}
+
+fn module_anywhere(ws: &conf.Workspace, name: &[u8]) -> Option<(usize, usize)> {
+    for p in 0usize..ws.packages.len() {
+        match target_module_in(&ws.packages[p], name) {
+            Option.Some(l) => { return Option.Some((p, l)); }
+            Option.None => {}
+        }
+    }
+    return Option.None;
+}
+
+fn module_of_file(ws: &conf.Workspace, file: &[u8]) -> Option<(usize, usize, vec.Vec<u8>)> {
+    if !conf.ends_with(file, b".lean") {
+        return Option.None;
+    }
+    for p in 0usize..ws.packages.len() {
+        for l in 0usize..ws.packages[p].libs.len() {
+            let Option.Some(rel) = path.strip_prefix_bytes(file, ws.packages[p].libs[l].src.as_slice()) else {
+                continue;
+            };
+            let mut name = conf.own(&rel[0usize..rel.len() - 5usize]);
+            for i in 0usize..name.len() {
+                if name[i] == 47u8 {
+                    name[i] = 46u8;
+                }
+            }
+            match target_module_in(&ws.packages[p], name.as_slice()) {
+                Option.Some(at) => { return Option.Some((p, at, name)); }
+                Option.None => {}
+            }
+        }
+    }
+    return Option.None;
+}
+
+// Lake's syntax `[@package/][+]target[:facet]`
+fn parse_target(ws: &conf.Workspace, whole: &[u8], out: &mut vec.Vec<Target>) -> Option<vec.Vec<u8>> {
+    let colon: usize = conf.find_byte(whole, 58u8).unwrap_or(whole.len());
+    let mut word: &[u8] = &whole[0usize..colon];
+    let facet: &[u8] = if colon < whole.len() then &whole[colon + 1usize..whole.len()] else b"";
+    if conf.find_byte(facet, 58u8).is_some() {
+        return Option.Some(conf.cat(&[b"invalid target specifier '", whole, b"' (too many ':')"]));
+    }
+    if word.len() > 0usize && word[0] == 43u8 {
+        let name: &[u8] = &word[1usize..word.len()];
+        return match module_anywhere(ws, name) {
+            Option.Some((p, l)) => module_target(p, l, name, facet, out),
+            Option.None => Option.Some(conf.cat(&[b"unknown module `", name, b"`"])),
+        };
+    }
+    let explicit: bool = word.len() > 0usize && word[0] == 64u8;
+    let mut is_path: bool = false;
+    if explicit {
+        word = &word[1usize..word.len()];
+    } else if word.len() > 0usize && conf.is_file(word) {
+        match module_of_file(ws, conf.real_path(word).as_slice()) {
+            Option.Some((p, l, name)) => { return module_target(p, l, name.as_slice(), facet, out); }
+            Option.None => {}
+        }
+        is_path = true;
+    } else {
+        is_path = !conf.is_dir(word);
+    }
+    let Option.Some(slash) = conf.find_byte(word, 47u8) else {
+        if word.len() == 0usize {
+            return package_target(ws, 0usize, facet, out);
+        }
+        if !explicit {
+            for p in 0usize..ws.packages.len() {
+                match entry_target(ws, p, word, facet, out) {
+                    Option.Some(r) => { return r; }
+                    Option.None => {}
+                }
+            }
+        }
+        match package_named(ws, word) {
+            Option.Some(p) => { return package_target(ws, p, facet, out); }
+            Option.None => {}
+        }
+        if explicit {
+            return Option.Some(conf.cat(&[b"unknown package `", word, b"`"]));
+        }
+        return match module_anywhere(ws, word) {
+            Option.Some((p, l)) => module_target(p, l, word, facet, out),
+            Option.None => Option.Some(conf.cat(&[b"unknown target `", word, b"`"])),
+        };
+    };
+    let first: &[u8] = &word[0usize..slash];
+    let rest: &[u8] = &word[slash + 1usize..word.len()];
+    if conf.find_byte(rest, 47u8).is_some() {
+        return Option.Some(if is_path then conf.cat(&[b"unknown module source path `", word, b"`"])
+            else conf.cat(&[b"invalid target specifier '", word, b"' (too many '/')"]));
+    }
+    let mut pkg: usize = 0usize;
+    if first.len() > 0usize {
+        let Option.Some(p) = package_named(ws, first) else {
+            return Option.Some(conf.cat(&[b"unknown package `", first, b"`"]));
+        };
+        pkg = p;
+    }
+    if rest.len() == 0usize {
+        return package_target(ws, pkg, facet, out);
+    }
+    if rest[0] == 43u8 {
+        let name: &[u8] = &rest[1usize..rest.len()];
+        return match target_module_in(&ws.packages[pkg], name) {
+            Option.Some(l) => module_target(pkg, l, name, facet, out),
+            Option.None => Option.Some(conf.cat(&[b"unknown module `", name, b"`"])),
+        };
+    }
+    return target_in_package(ws, pkg, rest, facet, out);
+}
+
+// The program that `lake exe` means
+pub fn find_program(ws: &conf.Workspace, whole: &[u8]) -> Result<(usize, usize), vec.Vec<u8>> {
+    let mut word: &[u8] = whole;
+    let mut lo: usize = 0usize;
+    let mut hi: usize = ws.packages.len();
+    match conf.find_byte(word, 47u8) {
+        Option.Some(at) => {
+            let mut p: &[u8] = &word[0usize..at];
+            if p.len() > 0usize && p[0] == 64u8 {
+                p = &p[1usize..p.len()];
+            }
+            word = &word[at + 1usize..word.len()];
+            if p.len() > 0usize {
+                let Option.Some(i) = package_named(ws, p) else {
+                    return Result.Err(conf.cat(&[b"unknown package `", p, b"`"]));
+                };
+                lo = i;
+            }
+            hi = lo + 1usize;
+        }
+        Option.None => {}
+    }
+    for p in lo..hi {
+        for l in 0usize..ws.packages[p].libs.len() {
+            if ws.packages[p].libs[l].is_exe && conf.eq(ws.packages[p].libs[l].name.as_slice(), word) {
+                return Result.Ok((p, l));
+            }
+        }
+    }
+    return Result.Err(conf.cat(&[b"unknown executable ", whole]));
+}
+
+// ---- Report ----
+
+fn push_time(out: &mut vec.Vec<u8>, ms: u64) {
+    if ms > 10000u64 {
+        bytes_util.push_u64_dec(out, ms / 1000u64);
+        out.push(115u8);
+    } else if ms > 1000u64 {
+        bytes_util.push_u64_dec(out, ms / 1000u64);
+        out.push(46u8);
+        bytes_util.push_u64_dec(out, (ms + 50u64) / 100u64 % 10u64);
+        out.push(115u8);
+    } else {
+        bytes_util.push_u64_dec(out, ms);
+        out.extend_from_slice(b"ms");
+    }
+}
+
+// Shows a finished job as Lake does; returns whether it failed
+fn report(o: &Options, at: usize, total: usize, name: &[u8], verb: u32, ms: u64, canceled: bool, log: &[Entry]) -> bool {
+    let mut top: u32 = L_TRACE;
+    for i in 0usize..log.len() {
+        top = if log[i].level > top then log[i].level else top;
+    }
+    let failed: bool = log.len() > 0usize && top >= o.fail_level;
+    let has_output: bool = failed || (log.len() > 0usize && top >= o.out_level);
+    if !has_output && !canceled && (o.quiet || (verb != VERB_BUILD && !o.verbose)) {
+        return failed;
+    }
+    let mut s = vec.Vec::<u8>.new();
+    if !has_output {
+        s.extend_from_slice(if canceled then b"\xe2\x8a\x98" else b"\xe2\x9c\x94");
+    } else if top == L_ERROR {
+        s.extend_from_slice(b"\xe2\x9c\x96");
+    } else {
+        s.extend_from_slice(if top == L_WARNING then b"\xe2\x9a\xa0" else b"\xe2\x84\xb9");
+    }
+    s.extend_from_slice(b" [");
+    bytes_util.push_u64_dec(&mut s, at as u64);
+    s.push(47u8);
+    bytes_util.push_u64_dec(&mut s, total as u64);
+    s.extend_from_slice(b"] ");
+    if canceled && !failed {
+        s.extend_from_slice(b"Canceled ");
+    } else if verb == VERB_BUILD {
+        s.extend_from_slice(if failed then b"Building " else b"Built ");
+    } else if verb == VERB_REPLAY {
+        s.extend_from_slice(if failed then b"Replaying " else b"Replayed ");
+    } else {
+        s.extend_from_slice(if failed then b"Running " else b"Ran ");
+    }
+    s.extend_from_slice(name);
+    if ms > 0u64 {
+        s.extend_from_slice(b" (");
+        push_time(&mut s, ms);
+        s.push(41u8);
+    }
+    s.push(10u8);
+    if has_output {
+        for i in 0usize..log.len() {
+            if failed || log[i].level >= o.out_level {
+                s.extend_from_slice(conf.cat(&[level_name(log[i].level), b": ", log[i].text.as_slice(), b"\n"]).as_slice());
+            }
+        }
+    }
+    let _ = io.write_all(1i32, s.as_slice());
+    return failed;
+}
+
+// Builds the targets, or the default ones. The result is the exit code of `lake build`.
+pub fn build(ws: conf.Workspace, specs: &[vec.Vec<u8>], opts: Options) -> i32 {
+    let mut targets = vec.Vec::<Target>.new();
+    for i in 0usize..specs.len() {
+        match parse_target(&ws, specs[i].as_slice(), &mut targets) {
+            Option.Some(e) => { return fail(e.as_slice()); }
+            Option.None => {}
+        }
+    }
+    if targets.len() == 0usize {
+        match package_target(&ws, 0usize, b"", &mut targets) {
+            Option.Some(e) => { return fail(e.as_slice()); }
+            Option.None => {}
+        }
+    }
+    if targets.len() == 0usize && !opts.allow_empty {
+        io.eprint("warning: no targets specified and no default targets configured\n  Note: This will be an error in a future version of Lake.\n");
+        io.eprint("  Hint: This warning (or error) can be suppressed with '--allow-empty'.\n");
+        if opts.fail_level <= L_WARNING {
+            return 1i32;
+        }
+    }
+    let mut b = new_build(ws, opts, own_hash());
+    for i in 0usize..targets.len() {
+        let t: &Target = &targets[i];
+        if t.kind == T_MODULE {
+            let before: usize = b.mods.len();
+            let _ = add_module(&mut b, t.pkg, t.lib, t.name.as_slice());
+            if b.mods.len() > before && (conf.eq(t.facet.as_slice(), b"olean") || conf.eq(t.facet.as_slice(), b"ilean")) {
+                // Then Lake has no job for the native half of the module
+                let _ = b.jobs.pop();
+            }
+            continue;
+        }
+        let label = conf.cat(&[b.ws.packages[t.pkg].name.as_slice(), b"/", t.name.as_slice(), if t.kind == T_LIB then b":default" else b":exe"]);
+        let mut known: bool = false;
+        for j in 0usize..b.jobs.len() {
+            known = known || conf.eq(b.jobs[j].name.as_slice(), label.as_slice());
+        }
+        if known {
+            continue;
+        }
+        if t.kind == T_PROGRAM {
+            b.jobs.push(Job.{ name: label, of: NO_MOD, program: Option.Some((t.pkg, t.lib)) });
+            continue;
+        }
+        add_extras(&mut b, t.pkg, t.lib);
+        let names = lib_modules(&b.ws.packages[t.pkg].libs[t.lib]);
+        for j in 0usize..names.len() {
+            let _ = add_module(&mut b, t.pkg, t.lib, names[j].as_slice());
+        }
+        add_job(&mut b, label, NO_MOD);
+    }
+    let total: usize = b.jobs.len();
+    let mut failures = vec.Vec::<vec.Vec<u8>>.new();
+    let mut stale: bool = false;
+    let none = vec.Vec::<Entry>.new();
+    if b.opts.verbose {
+        let _ = report(&b.opts, 0usize, total, b"job computation", VERB_RUN, 0u64, false, none.as_slice());
+    }
+    for j in 0usize..total {
+        let m: usize = b.jobs[j].of;
+        if m == NO_MOD {
+            let mut log = vec.Vec::<Entry>.new();
+            match b.jobs[j].program {
+                Option.Some((p, l)) => {
+                    match check_program(&b.ws, p, l, b.opts.rehash) {
+                        Option.Some(why) => { log.push(Entry.{ level: L_ERROR, text: why }); }
+                        Option.None => {}
+                    }
+                }
+                Option.None => {}
+            }
+            if report(&b.opts, j + 1usize, total, b.jobs[j].name.as_slice(), VERB_RUN, 0u64, false, log.as_slice()) {
+                failures.push(conf.own(b.jobs[j].name.as_slice()));
+            }
+            continue;
+        }
+        while !b.mods[m].done {
+            if !step(&mut b) {
+                // Cannot happen: a cycle is a bad header, and that is done at once
+                return fail(conf.cat(&[b"no way to build ", b.mods[m].name.as_slice()]).as_slice());
+            }
+        }
+        stale = stale || b.mods[m].stale;
+        let md: &Mod = &b.mods[m];
+        if report(&b.opts, j + 1usize, total, md.name.as_slice(), md.verb, md.ms, md.canceled, md.log.as_slice()) {
+            failures.push(conf.own(md.name.as_slice()));
+        }
+    }
+    let mut all_ok: bool = failures.len() == 0usize;
+    for m in 0usize..b.mods.len() {
+        all_ok = all_ok && b.mods[m].ok;
+    }
+    if all_ok {
+        if !b.opts.quiet {
+            let mut s = conf.own(if b.opts.no_build then b"All targets up-to-date (" else b"Build completed successfully (");
+            if total == 0usize {
+                s = conf.own(b"Nothing to build.\n");
+            } else {
+                bytes_util.push_u64_dec(&mut s, total as u64);
+                s.extend_from_slice(if total == 1usize then b" job).\n" else b" jobs).\n");
+            }
+            let _ = io.write_all(1i32, s.as_slice());
+        }
+        return 0i32;
+    }
+    let mut s = conf.own(b"Some required targets logged failures:\n");
+    for i in 0usize..failures.len() {
+        s.extend_from_slice(conf.cat(&[b"- ", failures[i].as_slice(), b"\n"]).as_slice());
+    }
+    let _ = io.write_all(1i32, s.as_slice());
+    if stale {
+        return 3i32;
+    }
+    return fail(b"build failed");
+}

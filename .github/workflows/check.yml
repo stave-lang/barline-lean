@@ -1,0 +1,83 @@
+name: check
+on:
+  push:
+    branches: [main]
+  pull_request:
+  merge_group:
+permissions:
+  contents: read
+concurrency:
+  group: check-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+env:
+  STAVE_VERSION: 0.1.0-alpha.8
+  LEAN_VERSION: 4.37.1
+jobs:
+  # Unit tests, then the five gates of tests/verify_against_lean.sh against the original Lean
+  gates:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64-linux
+            runner: ubuntu-24.04
+            lean: linux
+            stave_sha256: c0ea9ebb365dfe61c02c92ecaf01431cfddc1acd7dd0544d03a105fa9334107f
+            lean_sha256: dd354d8f12414de3ca9c53290c70c38f4272bd6d6c9b659da24fd3438873bea1
+          - arch: aarch64-linux
+            runner: ubuntu-24.04-arm
+            lean: linux_aarch64
+            stave_sha256: bd835c225b0efc648e98d4aca408d6afe0dd282e690014ff46251d3a13538d33
+            lean_sha256: 58a922df91f3ffb084639f0cacc2cf370716c520a41d26c2a4da7e22fc31078f
+    name: gates (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - name: Install Stave and Lean
+        env:
+          ARCH: ${{ matrix.arch }}
+          LEAN: ${{ matrix.lean }}
+          STAVE_SHA256: ${{ matrix.stave_sha256 }}
+          LEAN_SHA256: ${{ matrix.lean_sha256 }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/tools" && cd "$RUNNER_TEMP/tools"
+          curl -fsSL --retry 3 -o stave.tar.xz "https://github.com/stave-lang/stave/releases/download/v$STAVE_VERSION/stave-$STAVE_VERSION-$ARCH.tar.xz"
+          curl -fsSL --retry 3 -o lean.tar.zst "https://github.com/leanprover/lean4/releases/download/v$LEAN_VERSION/lean-$LEAN_VERSION-$LEAN.tar.zst"
+          printf '%s  %s\n' "$STAVE_SHA256" stave.tar.xz "$LEAN_SHA256" lean.tar.zst | sha256sum -c -
+          tar xf stave.tar.xz
+          tar xf lean.tar.zst
+          rm stave.tar.xz lean.tar.zst
+          echo "$PWD/stave-$STAVE_VERSION-$ARCH/bin" >> "$GITHUB_PATH"
+          echo "$PWD/lean-$LEAN_VERSION-$LEAN/bin" >> "$GITHUB_PATH"
+          echo "LEAN_BIN=$PWD/lean-$LEAN_VERSION-$LEAN/bin" >> "$GITHUB_ENV"
+      # The proof library of Stave, compiled by Lean. Its version is in the manifest.
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: formal/.lake/packages
+          key: stavecore-${{ matrix.arch }}-${{ hashFiles('formal/lake-manifest.json', 'formal/lean-toolchain') }}
+      - name: Build
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: stave build . --release --target "$ARCH" -o barline-lean
+      - name: Unit tests
+        run: stave test .
+      - name: Build ircode
+        run: lake --dir formal build stavecore/ircode
+      - name: Gates
+        env:
+          IRCODE_BIN: formal/.lake/packages/stavecore/formal/.lake/build/bin/ircode
+        run: |
+          STAVE_BIN="$(command -v stave)" sh tests/verify_against_lean.sh --barline ./barline-lean --lean-bin "$LEAN_BIN" | tee gates.txt
+          # A gate that did not run is no pass
+          grep -q 'SKIP=0' gates.txt
+  # The one check that a pull request needs
+  check:
+    needs: gates
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - env:
+          GATES: ${{ needs.gates.result }}
+        run: test "$GATES" = success

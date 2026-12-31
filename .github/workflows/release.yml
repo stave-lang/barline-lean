@@ -1,0 +1,131 @@
+name: release
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths: [.github/workflows/release.yml]
+permissions:
+  contents: read
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+env:
+  STAVE_VERSION: 0.1.0-alpha.8
+  STAVE_SHA256: c0ea9ebb365dfe61c02c92ecaf01431cfddc1acd7dd0544d03a105fa9334107f
+jobs:
+  pack:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: the tag is a commit of main that passed check
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git merge-base --is-ancestor HEAD origin/main
+          passed=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow check.yml --event push --branch main \
+            --commit "$(git rev-parse HEAD)" --status success --json databaseId --jq length)
+          [ "$passed" -ge 1 ]
+      - name: install Stave
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o stave.tar.xz "https://github.com/stave-lang/stave/releases/download/v$STAVE_VERSION/stave-$STAVE_VERSION-x86_64-linux.tar.xz"
+          printf '%s  stave.tar.xz\n' "$STAVE_SHA256" | sha256sum -c -
+          tar xf stave.tar.xz
+          echo "$PWD/stave-$STAVE_VERSION-x86_64-linux/bin" >> "$GITHUB_PATH"
+      - name: pack
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          [ "$EVENT" = push ] || version=0.0.0-pr
+          mkdir pack
+          for arch in x86_64-linux aarch64-linux; do
+            dir="barline-lean-$version-$arch"
+            mkdir -p "$dir/bin"
+            stave build . --release --target "$arch" -o "$dir/bin/barline-lean"
+            ln -s barline-lean "$dir/bin/barline-lake"
+            cp README.md LICENSE-MIT LICENSE-APACHE "$dir/"
+            tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$(git log -1 --format=%ct)" -cJf "pack/$dir.tar.xz" "$dir"
+          done
+          cd pack
+          sha256sum ./*.tar.xz | sed 's|\./||' > SHA256SUMS
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: release
+          path: pack/
+          if-no-files-found: error
+          retention-days: 7
+  # The packed programs start and check a small export, each on its own processor
+  test:
+    needs: pack
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x86_64-linux
+          - runner: ubuntu-24.04-arm
+            arch: aarch64-linux
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    env:
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: release
+          path: pack
+      - run: |
+          (cd pack && sha256sum -c SHA256SUMS && tar xf ./*-"$ARCH".tar.xz)
+          bin=$(echo pack/*-"$ARCH"/bin/barline-lean)
+          "$bin" --version | grep -q "4.37.1, ${ARCH%-linux}-"
+          "$bin" --export tests/export/valid/InductiveFamilies.ndjson
+          if "$bin" --export tests/export/invalid/BadCircularProof.ndjson; then exit 1; fi
+          "$(dirname "$bin")/barline-lake" --version
+  publish:
+    needs: [pack, test]
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: release
+      - run: sha256sum -c SHA256SUMS
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        with:
+          subject-path: "*.tar.xz"
+      - name: publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cat > notes.md <<EOF
+          Pre-alpha, an experiment. Check important proofs with the original Lean too.
+
+          Unpack and run \`bin/barline-lean --export FILE\`. It needs x86-64 or AArch64 Linux. To compile Lean files it also needs the library files of Lean 4.37.1, named by \`LEAN_SYSROOT\`.
+
+          Check that this repository's release workflow built the archive from this tag:
+
+          \`\`\`sh
+          gh attestation verify barline-lean-${GITHUB_REF_NAME#v}-\$(uname -m)-linux.tar.xz --repo $GITHUB_REPOSITORY \\
+            --signer-workflow $GITHUB_REPOSITORY/.github/workflows/release.yml \\
+            --source-ref refs/tags/$GITHUB_REF_NAME --deny-self-hosted-runners
+          \`\`\`
+          EOF
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease \
+            --title "barline-lean ${GITHUB_REF_NAME#v}" --notes-file notes.md ./*.tar.xz SHA256SUMS

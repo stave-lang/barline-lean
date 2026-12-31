@@ -1,0 +1,24 @@
+name = "barline_lean"
+defaultTargets = ["Extracted", "Specs", "Proofs", "Axioms"]
+
+# Misspelled identifiers in theorem statements must fail, not become implicit variables.
+[leanOptions]
+autoImplicit = false
+
+[[require]]
+name = "stavecore"
+git = "https://github.com/stave-lang/stave.git"
+rev = "v0.1.0-alpha.8"
+subDir = "formal"
+
+[[lean_lib]]
+name = "Extracted"
+
+[[lean_lib]]
+name = "Specs"
+
+[[lean_lib]]
+name = "Proofs"
+
+[[lean_lib]]
+name = "Axioms"

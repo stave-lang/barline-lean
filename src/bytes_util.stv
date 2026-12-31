@@ -1,0 +1,267 @@
+// Common byte-slice and byte-buffer helpers used across barline-lean.
+
+import std.vec;
+
+pub fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0usize..a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+    }
+    return true;
+}
+
+pub fn bytes_starts_with(s: &[u8], prefix: &[u8]) -> bool {
+    if s.len() < prefix.len() {
+        return false;
+    }
+    for i in 0usize..prefix.len() {
+        if s[i] != prefix[i] {
+            return false;
+        }
+    }
+    return true;
+}
+
+pub fn clone_bytes(s: &[u8]) -> vec.Vec<u8> {
+    let mut out = vec.Vec::<u8>.new();
+    out.extend_from_slice(s);
+    return out;
+}
+
+pub fn push_u32_dec(out: &mut vec.Vec<u8>, v: u32) {
+    if v == 0u32 {
+        out.push(48u8);
+        return;
+    }
+    let mut rev: [u8; 16] = [0u8; 16];
+    let mut n: usize = 0usize;
+    let mut cur: u32 = v;
+    while cur > 0u32 {
+        rev[n] = (48u32 + (cur % 10u32)) as% u8;
+        cur = cur / 10u32;
+        n = n + 1usize;
+    }
+    let mut i: usize = n;
+    while i > 0usize {
+        i = i - 1usize;
+        out.push(rev[i]);
+    }
+}
+
+pub fn push_u64_dec(out: &mut vec.Vec<u8>, v: u64) {
+    if v == 0u64 {
+        out.push(48u8);
+        return;
+    }
+    let mut rev: [u8; 24] = [0u8; 24];
+    let mut n: usize = 0usize;
+    let mut cur: u64 = v;
+    while cur > 0u64 {
+        rev[n] = (48u64 + (cur % 10u64)) as% u8;
+        cur = cur / 10u64;
+        n = n + 1usize;
+    }
+    let mut i: usize = n;
+    while i > 0usize {
+        i = i - 1usize;
+        out.push(rev[i]);
+    }
+}
+
+pub fn parse_u64_dec(s: &[u8]) -> Option<u64> {
+    if s.len() == 0usize {
+        return Option.None;
+    }
+    let mut acc: u64 = 0u64;
+    for i in 0usize..s.len() {
+        let b: u8 = s[i];
+        if b < 48u8 || b > 57u8 {
+            return Option.None;
+        }
+        let d: u64 = (b - 48u8) as u64;
+        if acc > (0xFFFFFFFFFFFFFFFFu64 - d) / 10u64 {
+            return Option.None;
+        }
+        acc = acc * 10u64 + d;
+    }
+    return Option.Some(acc);
+}
+
+pub fn parse_u32_dec(s: &[u8]) -> Option<u32> {
+    let Option.Some(v) = parse_u64_dec(s) else {
+        return Option.None;
+    };
+    if v > 0xFFFFFFFFu64 {
+        return Option.None;
+    }
+    return Option.Some(v as% u32);
+}
+
+pub fn hash_bytes_fnv(s: &[u8]) -> u32 without(trap) {
+    let mut h: u32 = 2166136261u32;
+    for i in 0usize..s.len() {
+        h = (h ^ (s[i] as u32)) *% 16777619u32;
+    }
+    return h;
+}
+
+pub fn bytes_ends_with(s: &[u8], suffix: &[u8]) -> bool {
+    if s.len() < suffix.len() {
+        return false;
+    }
+    let off: usize = s.len() - suffix.len();
+    for i in 0usize..suffix.len() {
+        if s[off + i] != suffix[i] {
+            return false;
+        }
+    }
+    return true;
+}
+
+pub fn bytes_find_byte(s: &[u8], needle: u8, start: usize) -> Option<usize> {
+    if start >= s.len() {
+        return Option.None;
+    }
+    for i in start..s.len() {
+        if s[i] == needle {
+            return Option.Some(i);
+        }
+    }
+    return Option.None;
+}
+
+pub fn read_u16_le(buf: &[u8], off: usize) -> u16 {
+    let v: u32 = (buf[off] as u32) | ((buf[off + 1usize] as u32) <<% 8u32);
+    return v as% u16;
+}
+
+pub fn read_u32_le(buf: &[u8], off: usize) -> u32 {
+    return (buf[off] as u32)
+        | ((buf[off + 1usize] as u32) <<% 8u32)
+        | ((buf[off + 2usize] as u32) <<% 16u32)
+        | ((buf[off + 3usize] as u32) <<% 24u32);
+}
+
+pub fn read_i32_le(buf: &[u8], off: usize) -> i32 {
+    return read_u32_le(buf, off) as% i32;
+}
+
+pub fn read_u64_le(buf: &[u8], off: usize) -> u64 {
+    return (buf[off] as u64)
+        | ((buf[off + 1usize] as u64) <<% 8u64)
+        | ((buf[off + 2usize] as u64) <<% 16u64)
+        | ((buf[off + 3usize] as u64) <<% 24u64)
+        | ((buf[off + 4usize] as u64) <<% 32u64)
+        | ((buf[off + 5usize] as u64) <<% 40u64)
+        | ((buf[off + 6usize] as u64) <<% 48u64)
+        | ((buf[off + 7usize] as u64) <<% 56u64);
+}
+
+pub fn push_u16_le(out: &mut vec.Vec<u8>, v: u16) {
+    let u: u32 = v as u32;
+    out.push((u & 0xFFu32) as% u8);
+    out.push(((u >>% 8u32) & 0xFFu32) as% u8);
+}
+
+pub fn push_u32_le(out: &mut vec.Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32) as% u8);
+    out.push(((v >>% 8u32) & 0xFFu32) as% u8);
+    out.push(((v >>% 16u32) & 0xFFu32) as% u8);
+    out.push(((v >>% 24u32) & 0xFFu32) as% u8);
+}
+
+pub fn push_i32_le(out: &mut vec.Vec<u8>, v: i32) {
+    push_u32_le(out, v as% u32);
+}
+
+pub fn push_u64_le(out: &mut vec.Vec<u8>, v: u64) {
+    out.push((v & 0xFFu64) as% u8);
+    out.push(((v >>% 8u64) & 0xFFu64) as% u8);
+    out.push(((v >>% 16u64) & 0xFFu64) as% u8);
+    out.push(((v >>% 24u64) & 0xFFu64) as% u8);
+    out.push(((v >>% 32u64) & 0xFFu64) as% u8);
+    out.push(((v >>% 40u64) & 0xFFu64) as% u8);
+    out.push(((v >>% 48u64) & 0xFFu64) as% u8);
+    out.push(((v >>% 56u64) & 0xFFu64) as% u8);
+}
+
+fn hex_lower(n: u8) -> u8 {
+    return if n < 10u8 then (48u8 + n) else (87u8 + n);
+}
+
+pub fn push_json_escaped(out: &mut vec.Vec<u8>, s: &[u8]) {
+    for i in 0usize..s.len() {
+        let b: u8 = s[i];
+        if b == 34u8 {
+            out.push(92u8);
+            out.push(34u8);
+        } else if b == 92u8 {
+            out.push(92u8);
+            out.push(92u8);
+        } else if b == 10u8 {
+            out.push(92u8);
+            out.push(110u8);
+        } else if b == 13u8 {
+            out.push(92u8);
+            out.push(114u8);
+        } else if b == 9u8 {
+            out.push(92u8);
+            out.push(116u8);
+        } else if b < 0x20u8 {
+            out.extend_from_slice(b"\\u00");
+            out.push(hex_lower((b >>% 4u8) & 0x0Fu8));
+            out.push(hex_lower(b & 0x0Fu8));
+        } else {
+            out.push(b);
+        }
+    }
+}
+
+pub fn lean_mix_hash64(h: u64, k: u64) -> u64 without(trap) {
+    let mut kk: u64 = k *% 0xc6a4a7935bd1e995u64;
+    kk = kk ^ (kk >>% 47u64);
+    kk = kk ^ 0xc6a4a7935bd1e995u64;
+    return (h ^ kk) *% 0xc6a4a7935bd1e995u64;
+}
+
+pub fn lean_string_hash64(b: &[u8]) -> u64 {
+    let m: u64 = 0xc6a4a7935bd1e995u64;
+    let n: usize = b.len();
+    let mut h: u64 = 11u64 ^ ((n as% u64) *% m);
+    let mut i: usize = 0usize;
+    while i +% 8usize <= n {
+        let mut k: u64 = (b[i] as u64)
+            | ((b[i +% 1usize] as u64) <<% 8u64)
+            | ((b[i +% 2usize] as u64) <<% 16u64)
+            | ((b[i +% 3usize] as u64) <<% 24u64)
+            | ((b[i +% 4usize] as u64) <<% 32u64)
+            | ((b[i +% 5usize] as u64) <<% 40u64)
+            | ((b[i +% 6usize] as u64) <<% 48u64)
+            | ((b[i +% 7usize] as u64) <<% 56u64);
+        k = k *% m;
+        k = k ^ (k >>% 47u64);
+        k = k *% m;
+        h = h ^ k;
+        h = h *% m;
+        i = i +% 8usize;
+    }
+    let rem: usize = n -% i;
+    if rem > 0usize {
+        let mut rem_val: u64 = 0u64;
+        let mut j: usize = 0usize;
+        while j < rem {
+            rem_val = rem_val | ((b[i +% j] as u64) <<% ((j *% 8usize) as% u64));
+            j = j +% 1usize;
+        }
+        h = h ^ rem_val;
+        h = h *% m;
+    }
+    h = h ^ (h >>% 47u64);
+    h = h *% m;
+    h = h ^ (h >>% 47u64);
+    return h;
+}

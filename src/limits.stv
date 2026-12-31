@@ -1,0 +1,25 @@
+// Whether this process may start threads. The runtime reserves a large stack for each and stops the
+// program if it does not get the address space.
+
+import std.io;
+import bytes_util;
+
+pub fn may_use_threads() -> bool {
+    // Linux; elsewhere the file is missing, and address space is not limited in practice
+    let Result.Ok(text) = io.read_file_bytes(b"/proc/self/limits") else { return true; };
+    let s: &[u8] = text.as_slice();
+    let key: &[u8] = b"Max address space";
+    let mut at: usize = 0usize;
+    while at < s.len() {
+        let mut end: usize = at;
+        while end < s.len() && s[end] != 10u8 { end = end + 1usize; }
+        let line: &[u8] = &s[at..end];
+        if bytes_util.bytes_starts_with(line, key) {
+            let mut i: usize = key.len();
+            while i < line.len() && line[i] == 32u8 { i = i + 1usize; }
+            return bytes_util.bytes_starts_with(&line[i..line.len()], b"unlimited");
+        }
+        at = end + 1usize;
+    }
+    return true;
+}

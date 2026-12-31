@@ -1,0 +1,3118 @@
+// The interpreter behind `lean --run` and `#eval`.
+//
+// It follows the definitions of the library as they stand in the `.olean` files, so an operation that is not known here
+// still has the right value; a table (`BUILTINS`) only makes the common ones fast. What has no definition to follow (an
+// `opaque` function that Lean implements in C, an axiom) ends the program with an error: no value is ever made up.
+//
+// Types and proofs are not evaluated. Arguments are, from the left to the right, except the branches of a case distinction
+// and the results of a recursion: these are kept as thunks until they are used. The machine has its own stacks, so the
+// depth of a recursion is limited by memory only.
+
+import std.env as os_env;
+import std.io;
+import std.mem;
+import std.string;
+import std.time;
+import std.vec;
+import arena_ast;
+import bignat;
+import bytes_util;
+import olean_io;
+
+// ---- Values ----
+
+struct V {
+    k: u32,
+    a: u32,
+    b: u64,
+}
+impl Copy for V {}
+
+// A type, a proof, or the state of the world
+const ERASED: u32 = 0u32;
+// These three hold a natural number: `b` itself, or with `a == 1` the number `b` of `bigs`
+const NAT: u32 = 1u32;
+const FIN: u32 = 2u32;
+const BV: u32 = 3u32;
+// `UInt8` .. `USize`; `a` is the width
+const UINT: u32 = 4u32;
+const CHAR: u32 = 5u32;
+// The magnitude like NAT, with `a & 1` as sign and `a & 2` for a big one
+const INT: u32 = 6u32;
+// The first `a` entries of storage `b`. Two values can share a storage: what stands behind the end of the longest one is
+// free, so that a string or an array that grows is not copied each time.
+const STR: u32 = 7u32;
+const BYTES: u32 = 8u32;
+const ARR: u32 = 9u32;
+// `a` is the name; `b` packs offset, number of fields and index of the constructor
+const CTOR: u32 = 10u32;
+// A lambda `a` and its environment `b`
+const CLO: u32 = 11u32;
+// Head `a` with too few arguments; `b` packs offset and number
+const PAP: u32 = 12u32;
+const THUNK: u32 = 13u32;
+const REF: u32 = 14u32;
+// A standard stream (0 to 2) or the file `b - 3`
+const HANDLE: u32 = 15u32;
+// A value that is not known: `a` is the head + 1 of a constant without a definition to follow, or 0 for what follows from
+// a contradiction. The proofs in a program may have some. All that is made from one is not known either, and a program
+// that ends with one, or prints one, ends with an error.
+const DEAD: u32 = 16u32;
+
+struct Link {
+    v: V,
+    up: u32,
+}
+impl Copy for Link {}
+
+struct Thunk {
+    // The term, or DONE
+    e: u32,
+    env: u32,
+    v: V,
+}
+impl Copy for Thunk {}
+
+const NONE: u32 = 0xFFFFFFFFu32;
+
+// What a constant does when it has all its arguments
+const H_BAD: u32 = 0u32;
+const H_ERASED: u32 = 1u32;
+const H_DEF: u32 = 2u32;
+const H_CTOR: u32 = 3u32;
+const H_CASES: u32 = 4u32;
+const H_REC: u32 = 5u32;
+const H_BUILTIN: u32 = 6u32;
+
+struct Head {
+    kind: u32,
+    name: u32,
+    arity: u32,
+    // Bit `i`: argument `i` is only evaluated when it is used; is a type or a proof
+    lazy: u64,
+    skip: u64,
+    // The body of a definition below its `arity` lambdas; the code of a built-in; the index of a constructor
+    x: u32,
+    // The declaration of the constructor, recursor or inductive type
+    decl: u32,
+    params: u32,
+    // Of a definition without arguments: its value once it is known
+    known: bool,
+    v: V,
+}
+impl Copy for Head {}
+
+// What to do with a value
+const F_APPLY: u32 = 0u32;
+const F_ARGS: u32 = 1u32;
+const F_HEAD: u32 = 2u32;
+const F_THUNK: u32 = 3u32;
+const F_CLOSED: u32 = 4u32;
+const F_CONST: u32 = 5u32;
+const F_PROJ: u32 = 6u32;
+const F_LET: u32 = 7u32;
+const F_CALL: u32 = 8u32;
+
+struct Frame {
+    op: u32,
+    // F_ARGS: the head, or NONE when the function is a value below the arguments. Else what `op` needs.
+    x: u32,
+    env: u32,
+    i: u32,
+    n: u32,
+    terms: u32,
+    args: u32,
+    // The sizes of the stores before the argument is evaluated, and the oldest thunk that was changed since
+    low: u32,
+    low_arr: u32,
+    objs: u32,
+    links: u32,
+    thunks: u32,
+    arrs: u32,
+    texts: u32,
+    bigs: u32,
+}
+impl Copy for Frame {}
+
+// An application
+struct Call {
+    // The head if the function is a constant, else NONE and the term of the function
+    x: u32,
+    fun: u32,
+    first: u32,
+    n: u32,
+    silent: bool,
+    closed: bool,
+    // The function is a recursion
+    recursive: bool,
+}
+impl Copy for Call {}
+
+// An array whose storage went to a newer one that differs in one entry: this one has `len` entries, and `v` at `i`. The
+// newer one had `after`.
+struct Older {
+    v: V,
+    i: u32,
+    len: u32,
+    after: u32,
+    newer: u32,
+}
+impl Copy for Older {}
+
+struct File {
+    path: vec.Vec<u8>,
+    // Of a file that is read: its bytes and the place in them. Of one that is written: all bytes so far.
+    data: vec.Vec<u8>,
+    at: usize,
+    writes: bool,
+}
+
+struct Machine {
+    stack: vec.Vec<V>,
+    // The applications met so far; by term: the place in `calls` + 1; and their arguments, NONE for a type or a proof
+    calls: vec.Vec<Call>,
+    call_of: vec.Vec<u32>,
+    terms: vec.Vec<u32>,
+    frames: vec.Vec<Frame>,
+    objs: vec.Vec<V>,
+    links: vec.Vec<Link>,
+    thunks: vec.Vec<Thunk>,
+    arrs: vec.Vec<vec.Vec<V>>,
+    older: vec.Vec<Older>,
+    texts: vec.Vec<vec.Vec<u8>>,
+    bigs: vec.Vec<bignat.BigNat>,
+    refs: vec.Vec<V>,
+    files: vec.Vec<File>,
+    stdin_read: bool,
+    heads: vec.Vec<Head>,
+    // By name: the head + 1
+    head_of: vec.Vec<u32>,
+    // By term: the place of its value in `closed` + 1
+    closed_at: vec.Vec<u32>,
+    closed: vec.Vec<V>,
+    // By name and by term, 1: no, 2: yes, see `is_prop` and `is_silent`
+    props: vec.Vec<u8>,
+    silent: vec.Vec<u8>,
+    low: u32,
+    low_arr: u32,
+    // Bytes in new texts and arrays since the last `collect`, and when the next one is
+    bulk: usize,
+    limit: usize,
+    // What is next, see `run`
+    next: u32,
+    args: u32,
+    e: u32,
+    env: u32,
+    v: V,
+    // What a built-in function found among its arguments, if that is a DEAD
+    dead: V,
+    err: vec.Vec<u8>,
+    failed: bool,
+    exit: Option<i32>,
+    out: vec.Vec<u8>,
+    n_true: u32,
+    n_false: u32,
+    n_pair: u32,
+    // `isTrue` and `isFalse`
+    yes: V,
+    no: V,
+}
+
+// The term `e` in `env` is evaluated; `v` is given to the last frame; `v` is applied to the stack above `args`
+const N_DOWN: u32 = 0u32;
+const N_UP: u32 = 1u32;
+const N_APPLY: u32 = 2u32;
+// As N_DOWN, for a term that `at_once` did not know
+const N_DEEP: u32 = 3u32;
+
+fn val(k: u32, a: u32, b: u64) -> V {
+    return V.{ k: k, a: a, b: b };
+}
+
+fn pack(off: usize, n: usize, idx: u32) -> u64 {
+    return ((off as u64) <<% 32u64) | ((n as u64) <<% 16u64) | (idx as u64);
+}
+
+fn off_of(v: V) -> usize {
+    return (v.b >>% 32u64) as usize;
+}
+
+fn count_of(v: V) -> usize {
+    return ((v.b >>% 16u64) & 0xFFFFu64) as usize;
+}
+
+fn fail(m: &mut Machine, parts: &[&[u8]]) {
+    if !m.failed {
+        m.failed = true;
+        m.err.clear();
+        for i in 0usize..parts.len() {
+            m.err.extend_from_slice(parts[i]);
+        }
+    }
+}
+
+// The next step has this value
+fn give(m: &mut Machine, v: V) {
+    m.next = N_UP;
+    m.v = v;
+}
+
+// The next step applies this function to the values above `args` on the stack
+fn give_to(m: &mut Machine, f: V, args: usize) {
+    m.next = N_APPLY;
+    m.v = f;
+    m.args = args as% u32;
+}
+
+// The next step evaluates this term
+fn enter(m: &mut Machine, e: u32, env: u32) {
+    m.next = N_DOWN;
+    m.e = e;
+    m.env = env;
+}
+
+fn mk_bool(m: &Machine, b: bool) -> V {
+    return if b then val(CTOR, m.n_true, 1u64) else val(CTOR, m.n_false, 0u64);
+}
+
+fn mk_obj(m: &mut Machine, name: u32, idx: u32, fields: &[V]) -> V {
+    let off: usize = m.objs.len();
+    m.objs.extend_from_slice(fields);
+    return val(CTOR, name, pack(off, fields.len(), idx));
+}
+
+fn mk_nat(m: &mut Machine, kind: u32, n: bignat.BigNat) -> V {
+    match bignat.bn_to_u64_opt(&n) {
+        Option.Some(s) => { return val(kind, 0u32, s); }
+        Option.None => {}
+    }
+    m.bigs.push(n);
+    return val(kind, 1u32, (m.bigs.len() - 1usize) as u64);
+}
+
+fn mk_int(m: &mut Machine, neg: bool, n: bignat.BigNat) -> V {
+    let mag = mk_nat(m, NAT, n);
+    let sign: u32 = if neg && (mag.a == 1u32 || mag.b != 0u64) then 1u32 else 0u32;
+    return val(INT, sign | (mag.a <<% 1u32), mag.b);
+}
+
+fn is_big(v: V) -> bool {
+    return if v.k == INT then (v.a & 2u32) != 0u32 else v.k != UINT && v.k != CHAR && v.a == 1u32;
+}
+
+// The number (of an INT: its magnitude)
+fn num(m: &Machine, v: V) -> bignat.BigNat {
+    return if is_big(v) then bignat.bn_clone(&m.bigs[v.b as usize]) else bignat.bn_from_u64(v.b);
+}
+
+fn mk_text(m: &mut Machine, kind: u32, s: vec.Vec<u8>) -> V {
+    let n: u32 = s.len() as% u32;
+    m.bulk = m.bulk + s.len();
+    m.texts.push(s);
+    return val(kind, n, (m.texts.len() - 1usize) as u64);
+}
+
+fn text_of(m: &Machine, v: V) -> &[u8] from m {
+    return if v.k == STR || v.k == BYTES then &m.texts[v.b as usize].as_slice()[0usize..v.a as usize] else b"";
+}
+
+fn append(m: &mut Machine, v: V, more: &[u8]) -> V {
+    let at: usize = v.b as usize;
+    let n: usize = v.a as usize;
+    if m.texts[at].len() == n {
+        m.texts[at].extend_from_slice(more);
+        return val(v.k, (n + more.len()) as% u32, v.b);
+    }
+    let mut s = vec.Vec::<u8>.with_capacity((n + more.len()) * 2usize);
+    s.extend_from_slice(&m.texts[at].as_slice()[0usize..n]);
+    s.extend_from_slice(more);
+    return mk_text(m, v.k, s);
+}
+
+fn mk_array(m: &mut Machine, xs: vec.Vec<V>) -> V {
+    let n: u32 = xs.len() as% u32;
+    m.arrs.push(xs);
+    m.older.push(Older.{ v: val(ERASED, 0u32, 0u64), i: 0u32, len: 0u32, after: 0u32, newer: NONE });
+    return val(ARR, n, (m.arrs.len() - 1usize) as u64);
+}
+
+// Gives an array its own storage back if a newer one took it
+fn settle(m: &mut Machine, v: V) {
+    let at: usize = v.b as usize;
+    if v.k != ARR || m.older[at].newer == NONE {
+        return;
+    }
+    let mut chain = vec.Vec::<u32>.new();
+    let mut cur: u32 = at as% u32;
+    while m.older[cur as usize].newer != NONE {
+        chain.push(cur);
+        cur = m.older[cur as usize].newer;
+    }
+    let mut xs = vec.Vec::<V>.from_slice(m.arrs[cur as usize].as_slice());
+    let mut k: usize = chain.len();
+    while k > 0usize {
+        k = k - 1usize;
+        let o: Older = m.older[chain[k] as usize];
+        xs.resize(o.len as usize, o.v);
+        xs[o.i as usize] = o.v;
+    }
+    m.arrs[at] = xs;
+    m.older[at].newer = NONE;
+    // The storage may be older than what is dropped next, and its entries are not
+    m.low_arr = 0u32;
+}
+
+fn array_items(m: &Machine, v: V) -> &[V] from m {
+    return if v.k == ARR then &m.arrs[v.b as usize].as_slice()[0usize..v.a as usize] else &m.arrs[0usize].as_slice()[0usize..0usize];
+}
+
+fn array_push(m: &mut Machine, v: V, x: V) -> V {
+    let at: usize = v.b as usize;
+    let n: usize = v.a as usize;
+    if m.arrs[at].len() == n {
+        m.arrs[at].push(x);
+        return val(ARR, v.a + 1u32, v.b);
+    }
+    let mut xs = vec.Vec::<V>.with_capacity(n * 2usize + 1usize);
+    xs.extend_from_slice(&m.arrs[at].as_slice()[0usize..n]);
+    xs.push(x);
+    m.bulk = m.bulk + n * 32usize;
+    return mk_array(m, xs);
+}
+
+// The array with entry `i` replaced, or without its last entry. The new one takes the storage: a program that goes on
+// with it, as nearly all do, has no copy to pay for. The old one is made again if it is still asked for.
+fn array_change(m: &mut Machine, v: V, i: usize, x: Option<V>) -> V {
+    let at: usize = v.b as usize;
+    let n: usize = v.a as usize;
+    let mut xs = vec.Vec::<V>.new();
+    let own: bool = m.arrs[at].len() == n;
+    if own {
+        xs = mem.replace(&mut m.arrs[at], vec.Vec::<V>.new());
+    } else {
+        xs.extend_from_slice(array_items(m, v));
+        m.bulk = m.bulk + n * 16usize;
+    }
+    let was: V = xs[i];
+    match x {
+        Option.Some(y) => { xs[i] = y; }
+        Option.None => { let _ = xs.pop(); }
+    }
+    let r = mk_array(m, xs);
+    if own {
+        m.older[at] = Older.{ v: was, i: i as% u32, len: n as% u32, after: r.a, newer: r.b as% u32 };
+        if (at as% u32) < m.low_arr {
+            m.low_arr = at as% u32;
+        }
+    }
+    return r;
+}
+
+fn mk_list(m: &mut Machine, env: &mut arena_ast.Env, xs: &[V]) -> V {
+    let nil: u32 = arena_ast.parse_dotted_name(env, b"List.nil");
+    let cons: u32 = arena_ast.parse_dotted_name(env, b"List.cons");
+    let mut l = val(CTOR, nil, 0u64);
+    let mut i: usize = xs.len();
+    while i > 0usize {
+        i = i - 1usize;
+        let cell: [V; 2] = [xs[i], l];
+        l = mk_obj(m, cons, 1u32, &cell);
+    }
+    return l;
+}
+
+// The entries of a list that is evaluated to its end, as each argument of a constructor is
+fn list_items(m: &mut Machine, l0: V) -> vec.Vec<V> {
+    let mut out = vec.Vec::<V>.new();
+    let mut l: V = l0;
+    while l.k == CTOR && count_of(l) == 2usize {
+        out.push(m.objs[off_of(l)]);
+        l = m.objs[off_of(l) + 1usize];
+    }
+    if l.k != CTOR {
+        fail(m, &[b"internal error: a list was expected"]);
+    }
+    return out;
+}
+
+fn push_cp(out: &mut vec.Vec<u8>, cp: u32) {
+    if cp < 0x80u32 {
+        out.push(cp as% u8);
+    } else if cp < 0x800u32 {
+        out.push((0xC0u32 | (cp >>% 6u32)) as% u8);
+        out.push((0x80u32 | (cp & 0x3Fu32)) as% u8);
+    } else if cp < 0x10000u32 {
+        out.push((0xE0u32 | (cp >>% 12u32)) as% u8);
+        out.push((0x80u32 | ((cp >>% 6u32) & 0x3Fu32)) as% u8);
+        out.push((0x80u32 | (cp & 0x3Fu32)) as% u8);
+    } else {
+        out.push((0xF0u32 | ((cp >>% 18u32) & 7u32)) as% u8);
+        out.push((0x80u32 | ((cp >>% 12u32) & 0x3Fu32)) as% u8);
+        out.push((0x80u32 | ((cp >>% 6u32) & 0x3Fu32)) as% u8);
+        out.push((0x80u32 | (cp & 0x3Fu32)) as% u8);
+    }
+}
+
+// The character that starts at `at`, and its length; `None` if none does. Only valid UTF-8 has them: no longer form than
+// needed, no surrogate, nothing above U+10FFFF.
+fn char_at(s: &[u8], at: usize) -> Option<(u32, usize)> {
+    if at >= s.len() {
+        return Option.None;
+    }
+    let c: u32 = s[at] as u32;
+    if c < 0x80u32 {
+        return Option.Some((c, 1usize));
+    }
+    let n: usize = if c >= 0xC2u32 && c < 0xE0u32 then 2usize else if c >= 0xE0u32 && c < 0xF0u32 then 3usize else if c >= 0xF0u32 && c < 0xF5u32 then 4usize
+        else 0usize;
+    if n == 0usize || at + n > s.len() {
+        return Option.None;
+    }
+    let mut cp: u32 = c & (0xFFu32 >>% ((n + 1usize) as% u32));
+    for i in 1usize..n {
+        let d: u32 = s[at + i] as u32;
+        if (d & 0xC0u32) != 0x80u32 {
+            return Option.None;
+        }
+        cp = (cp <<% 6u32) | (d & 0x3Fu32);
+    }
+    if (n == 3usize && cp < 0x800u32) || (n == 4usize && (cp < 0x10000u32 || cp > 0x10FFFFu32)) || (cp >= 0xD800u32 && cp < 0xE000u32) {
+        return Option.None;
+    }
+    return Option.Some((cp, n));
+}
+
+fn is_utf8(s: &[u8]) -> bool {
+    let mut i: usize = 0usize;
+    while i < s.len() {
+        match char_at(s, i) {
+            Option.Some((_, n)) => { i = i + n; }
+            Option.None => { return false; }
+        }
+    }
+    return true;
+}
+
+// ---- Fields and constructors ----
+
+// Index of the constructor of a value and the number of its fields
+fn shape(v: V) -> (u32, usize) {
+    if v.k == CTOR {
+        return ((v.b & 0xFFFFu64) as% u32, count_of(v));
+    }
+    if v.k == NAT {
+        return if v.a == 0u32 && v.b == 0u64 then (0u32, 0usize) else (1u32, 1usize);
+    }
+    if v.k == INT {
+        return (v.a & 1u32, 1usize);
+    }
+    return (0u32, if v.k == FIN || v.k == CHAR || v.k == STR || v.k == REF then 2usize else 1usize);
+}
+
+fn field(m: &mut Machine, env: &mut arena_ast.Env, v: V, i: usize) -> V {
+    if v.k == CTOR {
+        if i < count_of(v) {
+            return m.objs[off_of(v) + i];
+        }
+        fail(m, &[b"internal error: no such field"]);
+        return val(ERASED, 0u32, 0u64);
+    }
+    if v.k == DEAD {
+        return v;
+    }
+    if v.k == ERASED || (i > 0usize && v.k != HANDLE) {
+        return val(ERASED, 0u32, 0u64);
+    }
+    if v.k == NAT || (v.k == INT && (v.a & 1u32) != 0u32) {
+        // The predecessor; `Int.negSucc n` is `-(n + 1)`
+        if !is_big(v) {
+            return val(NAT, 0u32, v.b - 1u64);
+        }
+        let n = bignat.bn_sub_sat(&num(m, v), &bignat.bn_from_u64(1u64));
+        return mk_nat(m, NAT, n);
+    }
+    if v.k == INT {
+        return val(NAT, v.a >>% 1u32, v.b);
+    }
+    if v.k == FIN {
+        return val(NAT, v.a, v.b);
+    }
+    if v.k == BV {
+        return val(FIN, v.a, v.b);
+    }
+    if v.k == UINT {
+        return val(BV, 0u32, v.b);
+    }
+    if v.k == CHAR {
+        return val(UINT, 32u32, v.b);
+    }
+    if v.k == STR {
+        return val(BYTES, v.a, v.b);
+    }
+    if v.k == BYTES {
+        let mut xs = vec.Vec::<V>.new();
+        let s: &[u8] = text_of(m, v);
+        for j in 0usize..s.len() {
+            xs.push(val(UINT, 8u32, s[j] as u64));
+        }
+        return mk_array(m, xs);
+    }
+    if v.k == ARR {
+        settle(m, v);
+        let xs = vec.Vec::<V>.from_slice(array_items(m, v));
+        return mk_list(m, env, xs.as_slice());
+    }
+    fail(m, &[b"internal error: a structure was expected"]);
+    return val(ERASED, 0u32, 0u64);
+}
+
+// Codes of the constructors whose values have their own form
+const C_ZERO: u32 = 1u32;
+const C_SUCC: u32 = 2u32;
+const C_OF_NAT: u32 = 3u32;
+const C_NEG_SUCC: u32 = 4u32;
+const C_FIN: u32 = 5u32;
+const C_BV: u32 = 6u32;
+const C_CHAR: u32 = 7u32;
+const C_STR: u32 = 8u32;
+const C_BYTES: u32 = 9u32;
+const C_ARR: u32 = 10u32;
+const C_UINT: u32 = 100u32;
+
+fn native_ctor(s: &[u8]) -> u32 {
+    let names: [&[u8]; 10] = [b"Nat.zero", b"Nat.succ", b"Int.ofNat", b"Int.negSucc", b"Fin.mk", b"BitVec.ofFin", b"Char.mk", b"String.ofByteArray", b"ByteArray.mk", b"Array.mk"];
+    for i in 0usize..names.len() {
+        if bytes_util.bytes_eq(names[i], s) {
+            return (i as% u32) + 1u32;
+        }
+    }
+    let widths: [(&[u8], u32); 5] = [(b"UInt8.ofBitVec", 8u32), (b"UInt16.ofBitVec", 16u32), (b"UInt32.ofBitVec", 32u32), (b"UInt64.ofBitVec", 64u32),
+        (b"USize.ofBitVec", 64u32)];
+    for i in 0usize..widths.len() {
+        if bytes_util.bytes_eq(widths[i].0, s) {
+            return C_UINT + widths[i].1;
+        }
+    }
+    return 0u32;
+}
+
+fn need(m: &mut Machine, v: V, k: u32) -> bool {
+    if v.k == DEAD {
+        m.dead = v;
+    } else if v.k != k {
+        fail(m, &[b"internal error: a value of another kind was expected"]);
+    }
+    return v.k == k;
+}
+
+// The result of a function, or the DEAD that it met
+fn alive(m: &mut Machine, v: V) -> V {
+    let d: V = m.dead;
+    m.dead = val(ERASED, 0u32, 0u64);
+    return if d.k == DEAD then d else v;
+}
+
+fn dead_text(m: &Machine, env: &arena_ast.Env, v: V) -> vec.Vec<u8> {
+    if v.a == 0u32 {
+        return bytes_util.clone_bytes(b"the program uses a value that follows from a contradiction");
+    }
+    let mut s = bytes_util.clone_bytes(b"barline cannot run '");
+    s.extend_from_slice(arena_ast.name_to_string(env, m.heads[(v.a - 1u32) as usize].name).as_slice());
+    s.extend_from_slice(b"': it has no definition to follow");
+    return s;
+}
+
+fn construct(m: &mut Machine, env: &arena_ast.Env, h: Head, args: usize) -> V {
+    let first: usize = args + (h.params as usize);
+    let n: usize = (h.arity - h.params) as usize;
+    let zero = val(ERASED, 0u32, 0u64);
+    let a: V = if n > 0usize then m.stack[first] else zero;
+    let code: u32 = h.lazy as% u32;
+    if code == 0u32 || h.arity == 0u32 {
+        if h.x > 0xFFFFu32 || n > 0xFFFFusize {
+            fail(m, &[b"a constructor with too many fields or siblings"]);
+            return zero;
+        }
+        if h.arity == 0u32 && code == C_ZERO {
+            return val(NAT, 0u32, 0u64);
+        }
+        let off: usize = m.objs.len();
+        for i in 0usize..n {
+            let x: V = m.stack[first + i];
+            m.objs.push(x);
+        }
+        return val(CTOR, h.name, pack(if n == 0usize then 0usize else off, n, h.x));
+    }
+    if code == C_SUCC {
+        if !need(m, a, NAT) {
+            return zero;
+        }
+        if a.a == 0u32 && a.b < 0xFFFFFFFFFFFFFFFFu64 {
+            return val(NAT, 0u32, a.b + 1u64);
+        }
+        let s = bignat.bn_add(&num(m, a), &bignat.bn_from_u64(1u64));
+        return mk_nat(m, NAT, s);
+    }
+    if code == C_OF_NAT {
+        return if need(m, a, NAT) then val(INT, a.a <<% 1u32, a.b) else zero;
+    }
+    if code == C_NEG_SUCC {
+        if !need(m, a, NAT) {
+            return zero;
+        }
+        let s = bignat.bn_add(&num(m, a), &bignat.bn_from_u64(1u64));
+        return mk_int(m, true, s);
+    }
+    if code == C_FIN {
+        return if need(m, a, NAT) then val(FIN, a.a, a.b) else zero;
+    }
+    if code == C_BV {
+        return if need(m, a, FIN) then val(BV, a.a, a.b) else zero;
+    }
+    if code == C_CHAR {
+        return if need(m, a, UINT) then val(CHAR, 0u32, a.b) else zero;
+    }
+    if code == C_STR {
+        return if need(m, a, BYTES) then val(STR, a.a, a.b) else zero;
+    }
+    if code == C_BYTES {
+        if !need(m, a, ARR) {
+            return zero;
+        }
+        settle(m, a);
+        let mut s = vec.Vec::<u8>.new();
+        for i in 0usize..(a.a as usize) {
+            s.push(m.arrs[a.b as usize][i].b as% u8);
+        }
+        return mk_text(m, BYTES, s);
+    }
+    if code == C_ARR {
+        let xs = list_items(m, a);
+        return mk_array(m, xs);
+    }
+    let _ = env;
+    return if need(m, a, BV) then val(UINT, code - C_UINT, a.b) else zero;
+}
+
+// ---- Built-in functions ----
+
+const B_NAT: u32 = 0u32;
+const B_UINT: u32 = 100u32;
+const B_INT: u32 = 200u32;
+
+const NAT_NAMES: [&[u8]; 20] = [b"add", b"sub", b"mul", b"div", b"mod", b"pow", b"gcd", b"land", b"lor", b"xor", b"shiftLeft", b"shiftRight", b"beq",
+    b"ble", b"decEq", b"decLe", b"decLt", b"log2", b"repr", b"pred"];
+const UINT_NAMES: [&[u8]; 24] = [b"add", b"sub", b"mul", b"div", b"mod", b"land", b"lor", b"xor", b"shiftLeft", b"shiftRight", b"decEq", b"decLe", b"decLt",
+    b"complement", b"neg", b"toNat", b"ofNat", b"log2", b"toUInt8", b"toUInt16", b"toUInt32", b"toUInt64", b"toUSize", b"ofNatLT"];
+const INT_NAMES: [&[u8]; 7] = [b"add", b"sub", b"mul", b"neg", b"natAbs", b"decEq", b"subNatNat"];
+
+// Name, code, number of arguments, and those that wait until they are used (as bits)
+const OTHER: [(&[u8], u32, u32, u64); 61] = [
+    (b"BitVec.ofNat", 280u32, 2u32, 0u64),
+    (b"BitVec.toNat", 281u32, 2u32, 0u64),
+    (b"String.append", 300u32, 2u32, 0u64),
+    (b"String.push", 301u32, 2u32, 0u64),
+    (b"String.length", 302u32, 1u32, 0u64),
+    (b"String.decEq", 303u32, 2u32, 0u64),
+    (b"String.toList", 304u32, 1u32, 0u64),
+    (b"String.ofList", 305u32, 1u32, 0u64),
+    (b"String.hash", 307u32, 1u32, 0u64),
+    (b"mixHash", 308u32, 2u32, 0u64),
+    (b"String.Pos.Raw.get", 309u32, 2u32, 0u64),
+    (b"ByteArray.validateUTF8", 310u32, 1u32, 0u64),
+    (b"ByteArray.size", 311u32, 1u32, 0u64),
+    (b"ByteArray.push", 312u32, 2u32, 0u64),
+    (b"ByteArray.append", 313u32, 2u32, 0u64),
+    (b"ByteArray.get!", 314u32, 2u32, 0u64),
+    (b"ByteArray.get", 315u32, 3u32, 0u64),
+    (b"ByteArray.extract", 316u32, 3u32, 0u64),
+    (b"ByteArray.emptyWithCapacity", 317u32, 1u32, 0u64),
+    (b"Array.size", 400u32, 2u32, 0u64),
+    (b"Array.push", 401u32, 3u32, 0u64),
+    (b"Array.getInternal", 402u32, 4u32, 0u64),
+    (b"Array.set", 403u32, 5u32, 0u64),
+    (b"Array.get!Internal", 407u32, 4u32, 0u64),
+    (b"Array.emptyWithCapacity", 404u32, 2u32, 0u64),
+    (b"Array.pop", 405u32, 2u32, 0u64),
+    (b"Array.replicate", 406u32, 3u32, 0u64),
+    (b"ite", 500u32, 5u32, 24u64),
+    (b"dite", 501u32, 5u32, 24u64),
+    (b"Bool.and", 502u32, 2u32, 2u64),
+    (b"Bool.or", 503u32, 2u32, 2u64),
+    (b"cond", 504u32, 4u32, 12u64),
+    (b"WellFounded.fix", 505u32, 6u32, 0u64),
+    (b"WellFounded.fixF", 506u32, 6u32, 0u64),
+    (b"WellFounded.Nat.fix", 507u32, 5u32, 0u64),
+    (b"WellFounded.extrinsicFix", 508u32, 6u32, 0u64),
+    (b"Acc.rec", 509u32, 6u32, 0u64),
+    (b"panicCore", 510u32, 3u32, 0u64),
+    (b"dbgTrace", 511u32, 3u32, 0u64),
+    (b"Quot.mk", 512u32, 3u32, 0u64),
+    (b"Quot.lift", 513u32, 6u32, 0u64),
+    (b"System.Platform.getNumBits", 514u32, 1u32, 0u64),
+    (b"Bool.not", 515u32, 1u32, 0u64),
+    (b"repeatM", 516u32, 7u32, 0u64),
+    (b"IO.getStdin", 600u32, 1u32, 0u64),
+    (b"IO.getStdout", 601u32, 1u32, 0u64),
+    (b"IO.getStderr", 602u32, 1u32, 0u64),
+    (b"IO.FS.Handle.putStr", 603u32, 3u32, 0u64),
+    (b"IO.FS.Handle.write", 603u32, 3u32, 0u64),
+    (b"IO.FS.Handle.flush", 604u32, 2u32, 0u64),
+    (b"IO.FS.Handle.getLine", 605u32, 2u32, 0u64),
+    (b"IO.FS.Handle.read", 606u32, 3u32, 0u64),
+    (b"IO.FS.Handle.mk", 607u32, 3u32, 0u64),
+    (b"IO.FS.readBinFile", 609u32, 2u32, 0u64),
+    (b"IO.Process.exit", 610u32, 3u32, 0u64),
+    (b"System.FilePath.pathExists", 615u32, 2u32, 0u64),
+    (b"System.FilePath.isDir", 616u32, 2u32, 0u64),
+    (b"IO.getEnv", 611u32, 2u32, 0u64),
+    (b"IO.monoMsNow", 612u32, 1u32, 0u64),
+    (b"IO.monoNanosNow", 613u32, 1u32, 0u64),
+    (b"IO.initializing", 614u32, 1u32, 0u64),
+];
+const REFS: [(&[u8], u32, u32); 5] = [(b"ST.Prim.mkRef", 620u32, 4u32), (b"ST.Prim.Ref.get", 621u32, 4u32), (b"ST.Prim.Ref.set", 622u32, 5u32),
+    (b"ST.Prim.Ref.swap", 623u32, 5u32), (b"ST.Prim.Ref.take", 621u32, 4u32)];
+// Functions without a definition that Lean compiles to the same C function as one that has it. The other functions in an
+// `Internal` name space have theirs in `…Impl`.
+const SAME_AS: [(&[u8], &[u8]); 7] = [
+    (b"String.Internal.append", b"String.append"),
+    (b"String.Internal.length", b"String.length"),
+    (b"String.Internal.atEnd", b"String.Pos.Raw.atEnd"),
+    (b"String.Internal.extract", b"String.Pos.Raw.extract"),
+    (b"String.Internal.get", b"String.Pos.Raw.get"),
+    (b"String.Internal.next", b"String.Pos.Raw.next"),
+    (b"String.Internal.getUTF8Byte", b"String.getUTF8Byte"),
+];
+
+// Functions that only exist as the recursive calls of a fixed point: function, argument and (erased) proof
+const B_FIX_CALL: u32 = 590u32;
+const B_ACC_CALL: u32 = 591u32;
+
+fn strip(s: &[u8], prefix: &[u8]) -> Option<&[u8]> from s {
+    return if bytes_util.bytes_starts_with(s, prefix) then Option.Some(&s[prefix.len()..s.len()]) else Option.None;
+}
+
+fn position(names: &[&[u8]], s: &[u8]) -> Option<usize> {
+    for i in 0usize..names.len() {
+        if bytes_util.bytes_eq(names[i], s) {
+            return Option.Some(i);
+        }
+    }
+    return Option.None;
+}
+
+// Code, number of arguments and those that wait
+fn find_builtin(s: &[u8]) -> Option<(u32, u32, u64)> {
+    match strip(s, b"Nat.") {
+        Option.Some(r) => {
+            match position(&NAT_NAMES, r) {
+                Option.Some(i) => { return Option.Some((B_NAT + (i as% u32), if i < 17usize then 2u32 else 1u32, 0u64)); }
+                Option.None => {}
+            }
+        }
+        Option.None => {}
+    }
+    match strip(s, b"Int.") {
+        Option.Some(r) => {
+            match position(&INT_NAMES, r) {
+                Option.Some(i) => { return Option.Some((B_INT + (i as% u32), if i == 3usize || i == 4usize then 1u32 else 2u32, 0u64)); }
+                Option.None => {}
+            }
+        }
+        Option.None => {}
+    }
+    let uints: [(&[u8], u32); 5] = [(b"UInt8.", 8u32), (b"UInt16.", 16u32), (b"UInt32.", 32u32), (b"UInt64.", 64u32), (b"USize.", 64u32)];
+    for k in 0usize..uints.len() {
+        match strip(s, uints[k].0) {
+            Option.Some(r) => {
+                match position(&UINT_NAMES, r) {
+                    // The width stands above the code
+                    Option.Some(i) => {
+                        return Option.Some(((B_UINT + (i as% u32)) | (uints[k].1 <<% 16u32), if i < 13usize || i == 23usize then 2u32 else 1u32, 0u64));
+                    }
+                    Option.None => {}
+                }
+            }
+            Option.None => {}
+        }
+    }
+    for i in 0usize..OTHER.len() {
+        if bytes_util.bytes_eq(OTHER[i].0, s) {
+            return Option.Some((OTHER[i].1, OTHER[i].2, OTHER[i].3));
+        }
+    }
+    for i in 0usize..REFS.len() {
+        if bytes_util.bytes_eq(REFS[i].0, s) {
+            return Option.Some((REFS[i].1, REFS[i].2, 0u64));
+        }
+    }
+    return Option.None;
+}
+
+// ---- Constants ----
+
+fn grow(flags: &mut vec.Vec<u8>, n: usize) {
+    if flags.len() < n {
+        flags.resize(n + n / 4usize, 0u8);
+    }
+}
+
+// Whether the values of a type are types or proofs: its last part is a sort, or something that is a `Prop`. `false` if
+// that cannot be seen at once; then the value is evaluated.
+fn is_silent(m: &mut Machine, env: &mut arena_ast.Env, ty0: u32) -> bool {
+    if (ty0 as usize) < m.silent.len() && m.silent[ty0 as usize] != 0u8 {
+        return m.silent[ty0 as usize] == 2u8;
+    }
+    let (h, _) = last_head(env, ty0);
+    let nd = *arena_ast.node(env, h);
+    let r: bool = if nd.kind == arena_ast.EK_CONST then is_prop(m, env, nd.a) else nd.kind == arena_ast.EK_SORT;
+    grow(&mut m.silent, env.exprs.len());
+    m.silent[ty0 as usize] = if r then 2u8 else 1u8;
+    return r;
+}
+
+// The head of the last part of a type, and the number of binders around it
+fn last_head(env: &arena_ast.Env, ty0: u32) -> (u32, u32) {
+    let mut ty: u32 = ty0;
+    let mut n: u32 = 0u32;
+    loop {
+        let nd = *arena_ast.node(env, ty);
+        if nd.kind == arena_ast.EK_FORALL {
+            ty = nd.c;
+            n = n + 1u32;
+        } else if nd.kind == arena_ast.EK_LET {
+            ty = nd.d;
+            n = n + 1u32;
+        } else if nd.kind == arena_ast.EK_MDATA || nd.kind == arena_ast.EK_APP {
+            // `ty` is the type, or the function it is made with
+            ty = nd.a;
+        } else {
+            return (ty, n);
+        }
+    }
+}
+
+// Whether the type of this constant ends in `Prop`
+fn is_prop(m: &mut Machine, env: &mut arena_ast.Env, nm: u32) -> bool {
+    if (nm as usize) < m.props.len() && m.props[nm as usize] != 0u8 {
+        return m.props[nm as usize] == 2u8;
+    }
+    let mut r: bool = false;
+    match olean_io.env_ensure_decl(env, nm) {
+        Option.Some(di) => {
+            let mut ty: u32 = arena_ast.ex_consume_mdata(env, env.decls[di as usize].ty);
+            while arena_ast.node(env, ty).kind == arena_ast.EK_FORALL {
+                ty = arena_ast.ex_consume_mdata(env, arena_ast.node(env, ty).c);
+            }
+            let nd = *arena_ast.node(env, ty);
+            r = nd.kind == arena_ast.EK_SORT && arena_ast.lv_is_zero(env, nd.a);
+        }
+        Option.None => {}
+    }
+    grow(&mut m.props, env.names.len());
+    m.props[nm as usize] = if r then 2u8 else 1u8;
+    return r;
+}
+
+// The parameters of a function that are types or proofs
+fn skipped(m: &mut Machine, env: &mut arena_ast.Env, ty0: u32) -> u64 {
+    let mut out: u64 = 0u64;
+    let mut ty: u32 = arena_ast.ex_consume_mdata(env, ty0);
+    let mut i: u64 = 0u64;
+    let mut before = vec.Vec::<u32>.new();
+    while i < 64u64 && arena_ast.node(env, ty).kind == arena_ast.EK_FORALL {
+        let nd = *arena_ast.node(env, ty);
+        let mut yes: bool = is_silent(m, env, nd.b);
+        let (h, inner) = last_head(env, nd.b);
+        let hd = *arena_ast.node(env, h);
+        if hd.kind == arena_ast.EK_BVAR && hd.a >= inner && ((hd.a - inner) as usize) < before.len() {
+            // `p x` with a parameter `p : α → Prop`
+            let (last, _) = last_head(env, before[before.len() - 1usize - ((hd.a - inner) as usize)]);
+            let ld = *arena_ast.node(env, last);
+            yes = ld.kind == arena_ast.EK_SORT && arena_ast.lv_is_zero(env, ld.a);
+        }
+        before.push(nd.b);
+        if yes {
+            out = out | (1u64 <<% i);
+        }
+        i = i + 1u64;
+        ty = arena_ast.ex_consume_mdata(env, nd.c);
+    }
+    return out;
+}
+
+fn bits(from_i: u32, n: u32) -> u64 {
+    let mut out: u64 = 0u64;
+    for i in from_i..from_i + n {
+        if i < 64u32 {
+            out = out | (1u64 <<% (i as u64));
+        }
+    }
+    return out;
+}
+
+fn lambdas(env: &arena_ast.Env, e0: u32) -> (u32, u32) {
+    let mut n: u32 = 0u32;
+    let mut e: u32 = arena_ast.ex_consume_mdata(env, e0);
+    while arena_ast.node(env, e).kind == arena_ast.EK_LAM {
+        n = n + 1u32;
+        e = arena_ast.ex_consume_mdata(env, arena_ast.node(env, e).c);
+    }
+    return (n, e);
+}
+
+fn make_head(m: &mut Machine, env: &mut arena_ast.Env, nm: u32) -> Head {
+    let mut h = Head.{ kind: H_BAD, name: nm, arity: 0u32, lazy: 0u64, skip: 0u64, x: 0u32, decl: 0u32, params: 0u32, known: false, v: val(ERASED, 0u32, 0u64) };
+    let full = arena_ast.name_to_string(env, nm);
+    let Option.Some(di) = olean_io.env_ensure_decl(env, nm) else {
+        return h;
+    };
+    let d: usize = di as usize;
+    h.decl = di;
+    let kind: u32 = env.decls[d].kind;
+    let ty: u32 = env.decls[d].ty;
+    // A built-in stands for a declaration of the library only
+    if d < env.decl_mod_idx.len() && env.decl_mod_idx[d] != env.cur_mod_idx {
+        match find_builtin(full.as_slice()) {
+            Option.Some((code, arity, lazy)) => {
+                h.kind = H_BUILTIN;
+                h.x = code;
+                h.arity = arity;
+                h.lazy = lazy;
+                h.skip = skipped(m, env, ty);
+                return h;
+            }
+            Option.None => {}
+        }
+    }
+    if kind == arena_ast.DK_THM || kind == arena_ast.DK_IND || kind == arena_ast.DK_QUOT || (kind != arena_ast.DK_REC && is_silent(m, env, ty)) {
+        h.kind = H_ERASED;
+        return h;
+    }
+    h.skip = skipped(m, env, ty);
+    if kind == arena_ast.DK_CTOR {
+        h.kind = H_CTOR;
+        h.params = env.decls[d].num_params;
+        h.arity = h.params + env.decls[d].num_fields;
+        h.x = env.decls[d].cidx;
+        // `lazy` has the code of a constructor with a form of its own
+        h.lazy = native_ctor(full.as_slice()) as u64;
+        return h;
+    }
+    if kind == arena_ast.DK_REC {
+        h.kind = H_REC;
+        h.params = env.decls[d].num_params;
+        let before: u32 = h.params + env.decls[d].num_motives;
+        h.arity = before + env.decls[d].num_minors + env.decls[d].num_indices + 1u32;
+        h.lazy = bits(before, env.decls[d].num_minors);
+        return h;
+    }
+    let mut value: u32 = env.decls[d].value;
+    // What a `partial` function does, and one that recurses along a well-founded relation, is in a definition beside it.
+    // Lean compiles that one.
+    let twin: u32 = arena_ast.name_str(env, nm, b"_unsafe_rec");
+    match olean_io.env_ensure_decl(env, twin) {
+        Option.Some(ti) => { value = env.decls[ti as usize].value; }
+        Option.None => {
+            if kind == arena_ast.DK_OPAQUE {
+                let Option.Some(di2) = stand_in(env, full.as_slice()) else {
+                    return h;
+                };
+                value = env.decls[di2 as usize].value;
+            } else if kind != arena_ast.DK_DEF {
+                return h;
+            }
+        }
+    }
+    let ind: u32 = env.names[nm as usize].parent;
+    if kind == arena_ast.DK_DEF && bytes_util.bytes_eq(arena_ast.name_last_str(env, nm).as_slice(), b"casesOn") {
+        match olean_io.env_ensure_decl(env, ind) {
+            Option.Some(ii) => {
+                let i: usize = ii as usize;
+                if env.decls[i].kind == arena_ast.DK_IND {
+                    h.kind = H_CASES;
+                    h.decl = ii;
+                    h.params = env.decls[i].num_params + 1u32 + env.decls[i].num_indices;
+                    h.arity = h.params + 1u32 + (env.decls[i].ctors.len() as% u32);
+                    h.lazy = bits(h.params + 1u32, env.decls[i].ctors.len() as% u32);
+                    return h;
+                }
+            }
+            Option.None => {}
+        }
+    }
+    let (n, body) = lambdas(env, value);
+    h.kind = H_DEF;
+    h.arity = n;
+    h.x = body;
+    return h;
+}
+
+// The definition of a function that is only declared where it is used
+fn stand_in(env: &mut arena_ast.Env, s: &[u8]) -> Option<u32> {
+    let mut other = bytes_util.clone_bytes(s);
+    let mut found: bool = false;
+    for i in 0usize..SAME_AS.len() {
+        if bytes_util.bytes_eq(SAME_AS[i].0, s) {
+            other = bytes_util.clone_bytes(SAME_AS[i].1);
+            found = true;
+        }
+    }
+    if !found {
+        if !bytes_util.bytes_starts_with(s, b"String.") && !bytes_util.bytes_starts_with(s, b"Substring.") {
+            return Option.None;
+        }
+        other.extend_from_slice(b"Impl");
+    }
+    let nm: u32 = arena_ast.parse_dotted_name(env, other.as_slice());
+    let di = olean_io.env_ensure_decl(env, nm)?;
+    return if env.decls[di as usize].kind == arena_ast.DK_DEF then Option.Some(di) else Option.None;
+}
+
+fn head(m: &mut Machine, env: &mut arena_ast.Env, nm: u32) -> usize {
+    let at: usize = nm as usize;
+    if at < m.head_of.len() && m.head_of[at] != 0u32 {
+        return (m.head_of[at] - 1u32) as usize;
+    }
+    let h = make_head(m, env, nm);
+    m.heads.push(h);
+    if m.head_of.len() < env.names.len() {
+        m.head_of.resize(env.names.len(), 0u32);
+    }
+    m.head_of[at] = m.heads.len() as% u32;
+    return m.heads.len() - 1usize;
+}
+
+fn head_named(m: &mut Machine, env: &mut arena_ast.Env, name: &[u8]) -> usize {
+    let nm: u32 = arena_ast.parse_dotted_name(env, name);
+    return head(m, env, nm);
+}
+
+// Whether argument `i` of a head waits
+fn waits(m: &Machine, h: &Head, i: u32) -> bool {
+    if h.kind == H_CTOR {
+        // The two halves of a pair of a recursion: there is one pair for each step down to the last
+        return h.name == m.n_pair && i >= h.params;
+    }
+    return i < 64u32 && (h.lazy & (1u64 <<% (i as u64))) != 0u64;
+}
+
+// ---- The machine ----
+
+fn look_up(m: &Machine, env_at: u32, i: u32) -> Option<V> {
+    let mut at: u32 = env_at;
+    let mut k: u32 = i;
+    loop {
+        if at == NONE {
+            return Option.None;
+        }
+        let l: Link = m.links[at as usize];
+        if k == 0u32 {
+            return Option.Some(l.v);
+        }
+        k = k - 1u32;
+        at = l.up;
+    }
+}
+
+// The value of a term that needs no step
+fn at_once(m: &mut Machine, env: &mut arena_ast.Env, e0: u32, env_at: u32) -> Option<V> {
+    let e: u32 = arena_ast.ex_consume_mdata(env, e0);
+    let nd = *arena_ast.node(env, e);
+    if nd.kind == arena_ast.EK_BVAR {
+        let v = look_up(m, env_at, nd.a)?;
+        if v.k != THUNK {
+            return Option.Some(v);
+        }
+        let t: Thunk = m.thunks[v.b as usize];
+        return if t.e == NONE then Option.Some(t.v) else Option.None;
+    }
+    if nd.kind == arena_ast.EK_LAM {
+        return Option.Some(val(CLO, e, env_at as u64));
+    }
+    if nd.kind == arena_ast.EK_SORT || nd.kind == arena_ast.EK_FORALL {
+        return Option.Some(val(ERASED, 0u32, 0u64));
+    }
+    if nd.kind == arena_ast.EK_LIT_NAT {
+        match bignat.bn_to_u64_opt(&env.bignats[nd.a as usize]) {
+            Option.Some(n) => { return Option.Some(val(NAT, 0u32, n)); }
+            Option.None => { return closed_value(m, e); }
+        }
+    }
+    if nd.kind == arena_ast.EK_CONST {
+        let hi: usize = head(m, env, nd.a);
+        if m.heads[hi].kind == H_ERASED || m.heads[hi].known {
+            return Option.Some(m.heads[hi].v);
+        }
+        if m.heads[hi].kind == H_CTOR && m.heads[hi].arity == 0u32 {
+            let h: Head = m.heads[hi];
+            return Option.Some(construct(m, env, h, 0usize));
+        }
+        return if m.heads[hi].arity > 0u32 then Option.Some(val(PAP, hi as% u32, 0u64)) else Option.None;
+    }
+    if nd.kind == arena_ast.EK_APP {
+        let c: usize = call_at(m, env, e);
+        if m.calls[c].silent {
+            return Option.Some(val(ERASED, 0u32, 0u64));
+        }
+        return if m.calls[c].closed then closed_value(m, e) else Option.None;
+    }
+    return closed_value(m, e);
+}
+
+fn call_at(m: &mut Machine, env: &mut arena_ast.Env, e: u32) -> usize {
+    let at: usize = e as usize;
+    if at < m.call_of.len() && m.call_of[at] != 0u32 {
+        return (m.call_of[at] - 1u32) as usize;
+    }
+    let mut c = Call.{ x: NONE, fun: e, first: m.terms.len() as% u32, n: 0u32, silent: false, closed: arena_ast.ex_loose_bvar_range(env, e) == 0u32, recursive: false };
+    loop {
+        let td = *arena_ast.node(env, c.fun);
+        if td.kind == arena_ast.EK_APP {
+            m.terms.push(arena_ast.ex_consume_mdata(env, td.b));
+            c.fun = td.a;
+        } else if td.kind == arena_ast.EK_MDATA {
+            c.fun = td.a;
+        } else {
+            break;
+        }
+    }
+    let lo: usize = c.first as usize;
+    let n: usize = m.terms.len() - lo;
+    c.n = n as% u32;
+    for k in 0usize..n / 2usize {
+        m.terms.swap(lo + k, lo + n - 1usize - k);
+    }
+    let hd = *arena_ast.node(env, c.fun);
+    if hd.kind == arena_ast.EK_CONST {
+        let hi: usize = head(m, env, hd.a);
+        c.x = hi as% u32;
+        c.silent = m.heads[hi].kind == H_ERASED;
+        c.recursive = m.heads[hi].kind == H_REC;
+        for i in 0usize..n {
+            if i < 64usize && (m.heads[hi].skip & (1u64 <<% (i as u64))) != 0u64 {
+                m.terms[lo + i] = NONE;
+            }
+        }
+    }
+    m.calls.push(c);
+    if m.call_of.len() <= at {
+        m.call_of.resize(env.exprs.len(), 0u32);
+    }
+    m.call_of[at] = m.calls.len() as% u32;
+    return m.calls.len() - 1usize;
+}
+
+fn closed_value(m: &Machine, e: u32) -> Option<V> {
+    let at: usize = e as usize;
+    return if at < m.closed_at.len() && m.closed_at[at] != 0u32 then Option.Some(m.closed[(m.closed_at[at] - 1u32) as usize]) else Option.None;
+}
+
+fn frame(op: u32, x: u32, env_at: u32, args: usize, n: usize) -> Frame {
+    return Frame.{ op: op, x: x, env: env_at, i: 0u32, n: n as% u32, terms: 0u32, args: args as% u32, low: 0u32, low_arr: 0u32, objs: 0u32, links: 0u32, thunks: 0u32,
+        arrs: 0u32, texts: 0u32, bigs: 0u32 };
+}
+
+// Notes the sizes of the stores: if what follows gives a number or another value without parts, all that it made is
+// dropped again
+fn note_sizes(m: &mut Machine, f: &mut Frame) {
+    f.low = m.low;
+    f.low_arr = m.low_arr;
+    f.objs = m.objs.len() as% u32;
+    f.links = m.links.len() as% u32;
+    f.thunks = m.thunks.len() as% u32;
+    f.arrs = m.arrs.len() as% u32;
+    f.texts = m.texts.len() as% u32;
+    f.bigs = m.bigs.len() as% u32;
+    m.low = NONE;
+    m.low_arr = NONE;
+}
+
+fn drop_since(m: &mut Machine, f: &Frame, v: V) {
+    let plain: bool = v.k == ERASED || v.k == UINT || v.k == CHAR || (v.k >= NAT && v.k <= BV && v.a == 0u32) || (v.k == INT && v.a < 2u32) || (v.k == CTOR && count_of(v) == 0usize);
+    if plain && m.low >= f.thunks && m.low_arr >= f.arrs {
+        m.objs.truncate(f.objs as usize);
+        m.links.truncate(f.links as usize);
+        m.thunks.truncate(f.thunks as usize);
+        m.arrs.truncate(f.arrs as usize);
+        m.older.truncate(f.arrs as usize);
+        m.texts.truncate(f.texts as usize);
+        m.bigs.truncate(f.bigs as usize);
+    }
+    m.low = if f.low < m.low then f.low else m.low;
+    m.low_arr = if f.low_arr < m.low_arr then f.low_arr else m.low_arr;
+}
+
+fn force(m: &mut Machine, v: V) {
+    if v.k != THUNK {
+        give(m, v);
+        return;
+    }
+    let t: Thunk = m.thunks[v.b as usize];
+    if t.e == NONE {
+        give(m, t.v);
+        return;
+    }
+    m.frames.push(frame(F_THUNK, v.b as% u32, 0u32, 0usize, 0usize));
+    enter(m, t.e, t.env);
+}
+
+// Applies `f` to the values above `args` on the stack and takes them away
+fn apply(m: &mut Machine, env: &mut arena_ast.Env, f: V, args: usize) {
+    let n: usize = m.stack.len() - args;
+    if n == 0usize {
+        force(m, f);
+        return;
+    }
+    if f.k == ERASED || f.k == DEAD {
+        m.stack.truncate(args);
+        give(m, f);
+        return;
+    }
+    if f.k == THUNK {
+        m.frames.push(frame(F_APPLY, 0u32, 0u32, args, n));
+        force(m, f);
+        return;
+    }
+    if f.k == CLO {
+        let mut up: u32 = f.b as% u32;
+        let mut e: u32 = f.a;
+        let mut i: usize = 0usize;
+        while i < n && arena_ast.node(env, e).kind == arena_ast.EK_LAM {
+            let x: V = m.stack[args + i];
+            m.links.push(Link.{ v: x, up: up });
+            up = (m.links.len() - 1usize) as% u32;
+            e = arena_ast.ex_consume_mdata(env, arena_ast.node(env, e).c);
+            i = i + 1usize;
+        }
+        keep_rest(m, args, i, n);
+        enter(m, e, up);
+        return;
+    }
+    if f.k == PAP {
+        let k: usize = count_of(f);
+        if k > 0usize {
+            for i in 0usize..k {
+                let x: V = m.objs[off_of(f) + i];
+                m.stack.push(x);
+            }
+            // The noted arguments come first
+            let mut i: usize = n;
+            while i > 0usize {
+                i = i - 1usize;
+                m.stack[args + k + i] = m.stack[args + i];
+            }
+            for j in 0usize..k {
+                m.stack[args + j] = m.objs[off_of(f) + j];
+            }
+        }
+        call(m, env, f.a as usize, args);
+        return;
+    }
+    fail(m, &[b"internal error: a value that is no function is applied"]);
+}
+
+// Leaves the arguments from `i` on for the result of what follows
+fn keep_rest(m: &mut Machine, args: usize, i: usize, n: usize) {
+    if i < n {
+        for j in i..n {
+            m.stack[args + j - i] = m.stack[args + j];
+        }
+        m.stack.truncate(args + n - i);
+        m.frames.push(frame(F_APPLY, 0u32, 0u32, args, n - i));
+    } else {
+        m.stack.truncate(args);
+    }
+}
+
+// Calls a constant with the values above `args`
+fn call(m: &mut Machine, env: &mut arena_ast.Env, hi: usize, args: usize) {
+    let h: Head = m.heads[hi];
+    let n: usize = m.stack.len() - args;
+    let arity: usize = h.arity as usize;
+    if h.kind == H_ERASED {
+        m.stack.truncate(args);
+        give(m, h.v);
+        return;
+    }
+    if h.kind == H_BAD {
+        m.stack.truncate(args);
+        give(m, val(DEAD, (hi + 1usize) as% u32, 0u64));
+        return;
+    }
+    if n < arity {
+        let off: usize = m.objs.len();
+        for i in 0usize..n {
+            let x: V = m.stack[args + i];
+            m.objs.push(x);
+        }
+        m.stack.truncate(args);
+        give(m, val(PAP, hi as% u32, pack(off, n, 0u32)));
+        return;
+    }
+    if h.kind != H_DEF {
+        // An argument that came through a variable may still wait
+        for i in 0usize..arity {
+            let x: V = m.stack[args + i];
+            if x.k == THUNK && !waits(m, &h, i as% u32) {
+                let t: Thunk = m.thunks[x.b as usize];
+                if t.e != NONE {
+                    let mut f = frame(F_CALL, hi as% u32, 0u32, args, n);
+                    f.i = i as% u32;
+                    m.frames.push(f);
+                    force(m, x);
+                    return;
+                }
+                m.stack[args + i] = t.v;
+            }
+        }
+    }
+    if h.kind == H_DEF {
+        if arity == 0usize {
+            if h.known {
+                give_to(m, h.v, args);
+                return;
+            }
+            if n > 0usize {
+                m.frames.push(frame(F_APPLY, 0u32, 0u32, args, n));
+            }
+            m.frames.push(frame(F_CONST, hi as% u32, 0u32, 0usize, 0usize));
+            enter(m, h.x, NONE);
+            return;
+        }
+        let mut up: u32 = NONE;
+        for i in 0usize..arity {
+            let x: V = m.stack[args + i];
+            m.links.push(Link.{ v: x, up: up });
+            up = (m.links.len() - 1usize) as% u32;
+        }
+        keep_rest(m, args, arity, n);
+        enter(m, h.x, up);
+        return;
+    }
+    if h.kind == H_CTOR {
+        let v = construct(m, env, h, args);
+        m.stack.truncate(args);
+        let r = alive(m, v);
+        give(m, r);
+        return;
+    }
+    if h.kind == H_BUILTIN {
+        run_builtin(m, env, h, args, n);
+        return;
+    }
+    // A case distinction or a recursion: the value that decides is an argument that did not wait
+    let at: usize = if h.kind == H_CASES then args + (h.params as usize) else args + arity - 1usize;
+    let major: V = m.stack[at];
+    if major.k == DEAD {
+        m.stack.truncate(args);
+        give(m, major);
+        return;
+    }
+    if h.kind == H_CASES {
+        let (idx, count) = shape(major);
+        let ctors: usize = env.decls[h.decl as usize].ctors.len();
+        let mut fields: usize = count;
+        let mut which: usize = idx as usize;
+        if major.k == ERASED {
+            let of: u32 = env.decls[h.decl as usize].name;
+            if !on_proof(m, env, of, ctors, args) {
+                return;
+            }
+            which = 0usize;
+            let c: u32 = env.decls[h.decl as usize].ctors[0usize];
+            fields = match olean_io.env_ensure_decl(env, c) {
+                Option.Some(ci) => env.decls[ci as usize].num_fields as usize,
+                Option.None => 0usize,
+            };
+        }
+        if which >= ctors {
+            fail(m, &[b"internal error: no such case"]);
+            return;
+        }
+        let minor: V = m.stack[at + 1usize + which];
+        let top: usize = m.stack.len();
+        for i in 0usize..fields {
+            let x = field(m, env, major, i);
+            m.stack.push(x);
+        }
+        for i in arity..n {
+            let x: V = m.stack[args + i];
+            m.stack.push(x);
+        }
+        let k: usize = m.stack.len() - top;
+        for i in 0usize..k {
+            m.stack[args + i] = m.stack[top + i];
+        }
+        m.stack.truncate(args + k);
+        give_to(m, minor, args);
+        return;
+    }
+    let d: usize = h.decl as usize;
+    let rules: usize = env.decls[d].rules.len();
+    let (idx, count) = shape(major);
+    let mut which: usize = idx as usize;
+    if major.k == ERASED {
+        let of: u32 = env.names[h.name as usize].parent;
+        if !on_proof(m, env, of, rules, args) {
+            return;
+        }
+        which = 0usize;
+    }
+    if which >= rules {
+        fail(m, &[b"internal error: no such rule of a recursion"]);
+        return;
+    }
+    let rule: arena_ast.RecRule = env.decls[d].rules[which];
+    if major.k != ERASED && rule.nfields as usize != count {
+        fail(m, &[b"internal error: a recursion over another type"]);
+        return;
+    }
+    // The right side of the rule takes the parameters, the motives and the branches, then the fields
+    let first: usize = (env.decls[d].num_params + env.decls[d].num_motives + env.decls[d].num_minors) as usize;
+    let top: usize = m.stack.len();
+    for i in 0usize..(rule.nfields as usize) {
+        let x = field(m, env, major, i);
+        m.stack.push(x);
+    }
+    for i in arity..n {
+        let x: V = m.stack[args + i];
+        m.stack.push(x);
+    }
+    let k: usize = m.stack.len() - top;
+    for i in 0usize..k {
+        m.stack[args + first + i] = m.stack[top + i];
+    }
+    m.stack.truncate(args + first + k);
+    let rhs: u32 = arena_ast.ex_consume_mdata(env, rule.rhs);
+    give_to(m, val(CLO, rhs, NONE as u64), args);
+}
+
+// A case distinction on a proof. With one constructor the only branch is taken, all in it are types and proofs. With more
+// the result is a proof, too; with none this place cannot be reached.
+fn on_proof(m: &mut Machine, env: &mut arena_ast.Env, of: u32, ctors: usize, args: usize) -> bool {
+    if !is_prop(m, env, of) {
+        fail(m, &[b"internal error: a value was taken for a proof"]);
+        return false;
+    }
+    if ctors == 1usize {
+        return true;
+    }
+    m.stack.truncate(args);
+    give(m, val(if ctors == 0usize then DEAD else ERASED, 0u32, 0u64));
+    return false;
+}
+
+// Goes on with the arguments of the last frame, from its `i` on
+fn next_args(m: &mut Machine, env: &mut arena_ast.Env) {
+    let last: usize = m.frames.len() - 1usize;
+    let mut f: Frame = m.frames[last];
+    let known: bool = f.x != NONE;
+    let mut waiting: u64 = 0u64;
+    if known {
+        let hi: usize = f.x as usize;
+        waiting = m.heads[hi].lazy;
+        if m.heads[hi].kind == H_CTOR {
+            waiting = if m.heads[hi].name == m.n_pair then 0xFFFFFFFFFFFFFFFFu64 else 0u64;
+        }
+    }
+    while f.i < f.n {
+        let e: u32 = m.terms[(f.terms + f.i) as usize];
+        if e == NONE {
+            f.i = f.i + 1u32;
+            m.stack.push(val(ERASED, 0u32, 0u64));
+            continue;
+        }
+        let got = at_once(m, env, e, f.env);
+        f.i = f.i + 1u32;
+        match got {
+            Option.Some(v) => { m.stack.push(v); }
+            Option.None => {
+                let i: u32 = f.i - 1u32;
+                let mut lazy: bool = false;
+                if known {
+                    lazy = i < 64u32 && (waiting & (1u64 <<% (i as u64))) != 0u64;
+                } else {
+                    let g: V = m.stack[f.args as usize];
+                    if g.k == CLO && skips(m, env, g.a, i) {
+                        m.stack.push(val(ERASED, 0u32, 0u64));
+                        continue;
+                    }
+                    // The recursive call in the rule of a recursion waits, as the branch may not need it
+                    lazy = is_recursion(m, env, e);
+                }
+                if lazy {
+                    m.thunks.push(Thunk.{ e: e, env: f.env, v: val(ERASED, 0u32, 0u64) });
+                    m.stack.push(val(THUNK, 0u32, (m.thunks.len() - 1usize) as u64));
+                } else {
+                    note_sizes(m, &mut f);
+                    m.frames[last] = f;
+                    enter(m, e, f.env);
+                    m.next = N_DEEP;
+                    return;
+                }
+            }
+        }
+        if m.failed {
+            return;
+        }
+    }
+    let _ = m.frames.pop();
+    if f.x != NONE {
+        call(m, env, f.x as usize, f.args as usize);
+        return;
+    }
+    // The function is a value below its arguments
+    let args: usize = f.args as usize;
+    let g: V = m.stack[args];
+    for i in args + 1usize..m.stack.len() {
+        m.stack[i - 1usize] = m.stack[i];
+    }
+    let _ = m.stack.pop();
+    apply(m, env, g, args);
+}
+
+// Whether parameter `i` of a lambda is a type or a proof
+fn skips(m: &mut Machine, env: &mut arena_ast.Env, lam: u32, i: u32) -> bool {
+    let mut e: u32 = lam;
+    for _j in 0u32..i {
+        if arena_ast.node(env, e).kind != arena_ast.EK_LAM {
+            return false;
+        }
+        e = arena_ast.ex_consume_mdata(env, arena_ast.node(env, e).c);
+    }
+    let nd = *arena_ast.node(env, e);
+    return nd.kind == arena_ast.EK_LAM && is_silent(m, env, nd.b);
+}
+
+fn is_recursion(m: &mut Machine, env: &mut arena_ast.Env, e: u32) -> bool {
+    if arena_ast.node(env, e).kind != arena_ast.EK_APP {
+        return false;
+    }
+    let c: usize = call_at(m, env, e);
+    return m.calls[c].recursive;
+}
+
+fn down(m: &mut Machine, env: &mut arena_ast.Env) {
+    let e: u32 = arena_ast.ex_consume_mdata(env, m.e);
+    let env_at: u32 = m.env;
+    if m.next == N_DOWN {
+        match at_once(m, env, e, env_at) {
+            Option.Some(v) => {
+                give(m, v);
+                return;
+            }
+            Option.None => {}
+        }
+    }
+    let nd = *arena_ast.node(env, e);
+    if nd.kind == arena_ast.EK_BVAR {
+        match look_up(m, env_at, nd.a) {
+            Option.Some(v) => { force(m, v); }
+            Option.None => { fail(m, &[b"internal error: a variable without a value"]); }
+        }
+        return;
+    }
+    if nd.kind == arena_ast.EK_LET {
+        if is_silent(m, env, nd.b) {
+            m.links.push(Link.{ v: val(ERASED, 0u32, 0u64), up: env_at });
+            let at: u32 = (m.links.len() - 1usize) as% u32;
+            enter(m, nd.d, at);
+            return;
+        }
+        let mut f = frame(F_LET, nd.d, env_at, 0usize, 0usize);
+        note_sizes(m, &mut f);
+        m.frames.push(f);
+        enter(m, nd.c, env_at);
+        return;
+    }
+    if nd.kind == arena_ast.EK_PROJ {
+        m.frames.push(frame(F_PROJ, nd.b, nd.a, 0usize, 0usize));
+        enter(m, nd.c, env_at);
+        return;
+    }
+    if nd.kind == arena_ast.EK_CONST {
+        let hi: usize = head(m, env, nd.a);
+        let args: usize = m.stack.len();
+        call(m, env, hi, args);
+        return;
+    }
+    // The value of a term without variables is kept
+    if nd.kind != arena_ast.EK_APP || arena_ast.ex_loose_bvar_range(env, e) == 0u32 {
+        m.frames.push(frame(F_CLOSED, e, 0u32, 0usize, 0usize));
+    }
+    if nd.kind == arena_ast.EK_LIT_NAT {
+        let n = bignat.bn_clone(&env.bignats[nd.a as usize]);
+        let v = mk_nat(m, NAT, n);
+        give(m, v);
+        return;
+    }
+    if nd.kind == arena_ast.EK_LIT_STR {
+        let s = bytes_util.clone_bytes(env.strings[nd.a as usize].as_slice());
+        let v = mk_text(m, STR, s);
+        give(m, v);
+        return;
+    }
+    if nd.kind != arena_ast.EK_APP {
+        fail(m, &[b"this term cannot be run"]);
+        return;
+    }
+    let at: usize = call_at(m, env, e);
+    let c: Call = m.calls[at];
+    let mut f = frame(F_ARGS, c.x, env_at, m.stack.len(), c.n as usize);
+    f.terms = c.first;
+    if c.x != NONE {
+        m.frames.push(f);
+        next_args(m, env);
+        return;
+    }
+    match at_once(m, env, c.fun, env_at) {
+        Option.Some(v) => {
+            if v.k == ERASED || v.k == DEAD {
+                // A type, a proof, or not known, whatever the arguments are
+                give(m, v);
+                return;
+            }
+            m.stack.push(v);
+            m.frames.push(f);
+            next_args(m, env);
+        }
+        Option.None => {
+            m.frames.push(f);
+            m.frames.push(frame(F_HEAD, 0u32, 0u32, 0usize, 0usize));
+            enter(m, c.fun, env_at);
+        }
+    }
+}
+
+fn up(m: &mut Machine, env: &mut arena_ast.Env) {
+    let Option.Some(f) = m.frames.pop() else {
+        return;
+    };
+    let v: V = m.v;
+    if f.op == F_ARGS {
+        drop_since(m, &f, v);
+        m.stack.push(v);
+        m.frames.push(f);
+        next_args(m, env);
+    } else if f.op == F_APPLY {
+        apply(m, env, v, f.args as usize);
+    } else if f.op == F_CALL {
+        m.stack[(f.args + f.i) as usize] = v;
+        call(m, env, f.x as usize, f.args as usize);
+    } else if f.op == F_HEAD {
+        m.stack.push(v);
+        next_args(m, env);
+    } else if f.op == F_LET {
+        drop_since(m, &f, v);
+        m.links.push(Link.{ v: v, up: f.env });
+        let at: u32 = (m.links.len() - 1usize) as% u32;
+        enter(m, f.x, at);
+    } else if f.op == F_PROJ {
+        if v.k == ERASED && !is_prop(m, env, f.env) {
+            fail(m, &[b"internal error: a value was taken for a proof"]);
+            return;
+        }
+        let x = field(m, env, v, f.x as usize);
+        force(m, x);
+    } else if f.op == F_THUNK {
+        m.thunks[f.x as usize] = Thunk.{ e: NONE, env: 0u32, v: v };
+        if f.x < m.low {
+            m.low = f.x;
+        }
+        give(m, v);
+    } else if f.op == F_CLOSED {
+        if m.closed_at.len() <= f.x as usize {
+            m.closed_at.resize(env.exprs.len(), 0u32);
+        }
+        m.closed.push(v);
+        m.closed_at[f.x as usize] = m.closed.len() as% u32;
+        m.low = 0u32;
+        m.low_arr = 0u32;
+        give(m, v);
+    } else if f.op == F_CONST {
+        m.heads[f.x as usize].known = true;
+        m.heads[f.x as usize].v = v;
+        m.low = 0u32;
+        m.low_arr = 0u32;
+        give(m, v);
+    }
+}
+
+// ---- Memory ----
+
+// The stores while the values in use move to new ones
+struct Move {
+    objs: vec.Vec<V>,
+    links: vec.Vec<Link>,
+    thunks: vec.Vec<Thunk>,
+    arrs: vec.Vec<vec.Vec<V>>,
+    older: vec.Vec<Older>,
+    texts: vec.Vec<vec.Vec<u8>>,
+    bigs: vec.Vec<bignat.BigNat>,
+    // By old place: the new one + 1
+    to_obj: vec.Vec<u32>,
+    to_link: vec.Vec<u32>,
+    to_thunk: vec.Vec<u32>,
+    to_arr: vec.Vec<u32>,
+    to_text: vec.Vec<u32>,
+    to_big: vec.Vec<u32>,
+    // By new array: how many entries are in use, and how many of these have moved
+    used: vec.Vec<u32>,
+    moved: vec.Vec<u32>,
+    again: vec.Vec<u32>,
+}
+
+fn table(n: usize) -> vec.Vec<u32> {
+    let mut t = vec.Vec::<u32>.new();
+    t.resize(n, 0u32);
+    return t;
+}
+
+fn move_link(m: &Machine, g: &mut Move, at: u32) -> u32 {
+    if at == NONE {
+        return NONE;
+    }
+    let i: usize = at as usize;
+    if g.to_link[i] == 0u32 {
+        g.links.push(m.links[i]);
+        g.to_link[i] = g.links.len() as% u32;
+    }
+    return g.to_link[i] - 1u32;
+}
+
+fn move_thunk(m: &Machine, g: &mut Move, at: u32) -> u32 {
+    let i: usize = at as usize;
+    if g.to_thunk[i] == 0u32 {
+        g.thunks.push(m.thunks[i]);
+        g.to_thunk[i] = g.thunks.len() as% u32;
+    }
+    return g.to_thunk[i] - 1u32;
+}
+
+fn move_array(m: &mut Machine, g: &mut Move, at: usize, n: u32) -> u32 {
+    if g.to_arr[at] == 0u32 {
+        g.arrs.push(mem.replace(&mut m.arrs[at], vec.Vec::<V>.new()));
+        g.older.push(m.older[at]);
+        g.used.push(0u32);
+        g.moved.push(0u32);
+        g.to_arr[at] = g.arrs.len() as% u32;
+        g.again.push(g.to_arr[at] - 1u32);
+    }
+    let to: u32 = g.to_arr[at] - 1u32;
+    if g.used[to as usize] < n {
+        g.used[to as usize] = n;
+        g.again.push(to);
+    }
+    return to;
+}
+
+fn move_value(m: &mut Machine, g: &mut Move, v: V) -> V {
+    let i: usize = v.b as usize;
+    if v.k == CTOR || v.k == PAP {
+        let n: usize = count_of(v);
+        if n == 0usize {
+            return v;
+        }
+        let off: usize = off_of(v);
+        if g.to_obj[off] == 0u32 {
+            g.to_obj[off] = (g.objs.len() + 1usize) as% u32;
+            g.objs.extend_from_slice(&m.objs.as_slice()[off..off + n]);
+        }
+        return val(v.k, v.a, pack((g.to_obj[off] - 1u32) as usize, n, (v.b & 0xFFFFu64) as% u32));
+    }
+    if v.k == CLO {
+        return val(CLO, v.a, move_link(m, g, v.b as% u32) as u64);
+    }
+    if v.k == THUNK {
+        return val(THUNK, 0u32, move_thunk(m, g, v.b as% u32) as u64);
+    }
+    if v.k == ARR {
+        return val(ARR, v.a, move_array(m, g, i, v.a) as u64);
+    }
+    if v.k == STR || v.k == BYTES {
+        if g.to_text[i] == 0u32 {
+            g.texts.push(mem.replace(&mut m.texts[i], vec.Vec::<u8>.new()));
+            g.to_text[i] = g.texts.len() as% u32;
+        }
+        return val(v.k, v.a, (g.to_text[i] - 1u32) as u64);
+    }
+    if (v.k == NAT || v.k == FIN || v.k == BV || v.k == INT) && is_big(v) {
+        if g.to_big[i] == 0u32 {
+            g.bigs.push(mem.replace(&mut m.bigs[i], bignat.bn_zero()));
+            g.to_big[i] = g.bigs.len() as% u32;
+        }
+        return val(v.k, v.a, (g.to_big[i] - 1u32) as u64);
+    }
+    return v;
+}
+
+fn move_all(m: &mut Machine, g: &mut Move, vs: &mut vec.Vec<V>) {
+    for i in 0usize..vs.len() {
+        vs[i] = move_value(m, g, vs[i]);
+    }
+}
+
+// Keeps what the machine can still reach
+fn collect(m: &mut Machine) {
+    let mut g = Move.{
+        objs: vec.Vec::<V>.new(), links: vec.Vec::<Link>.new(), thunks: vec.Vec::<Thunk>.new(), arrs: vec.Vec::<vec.Vec<V>>.new(),
+        older: vec.Vec::<Older>.new(), texts: vec.Vec::<vec.Vec<u8>>.new(), bigs: vec.Vec::<bignat.BigNat>.new(), to_obj: table(m.objs.len()),
+        to_link: table(m.links.len()), to_thunk: table(m.thunks.len()), to_arr: table(m.arrs.len()), to_text: table(m.texts.len()),
+        to_big: table(m.bigs.len()), used: vec.Vec::<u32>.new(), moved: vec.Vec::<u32>.new(), again: vec.Vec::<u32>.new(),
+    };
+    let mut stack = mem.replace(&mut m.stack, vec.Vec::<V>.new());
+    let mut refs = mem.replace(&mut m.refs, vec.Vec::<V>.new());
+    let mut closed = mem.replace(&mut m.closed, vec.Vec::<V>.new());
+    let _ = move_array(m, &mut g, 0usize, 0u32);
+    move_all(m, &mut g, &mut stack);
+    move_all(m, &mut g, &mut refs);
+    move_all(m, &mut g, &mut closed);
+    let mut one = vec.Vec::<V>.new();
+    one.push(m.yes);
+    one.push(m.no);
+    let term: bool = m.next == N_DOWN || m.next == N_DEEP;
+    one.push(if term then val(ERASED, 0u32, 0u64) else m.v);
+    move_all(m, &mut g, &mut one);
+    if term {
+        m.env = move_link(m, &mut g, m.env);
+    }
+    for i in 0usize..m.heads.len() {
+        let v: V = m.heads[i].v;
+        let to = move_value(m, &mut g, v);
+        m.heads[i].v = to;
+    }
+    for i in 0usize..m.frames.len() {
+        let f: Frame = m.frames[i];
+        if f.op == F_ARGS || f.op == F_LET {
+            m.frames[i].env = move_link(m, &mut g, f.env);
+        } else if f.op == F_THUNK {
+            m.frames[i].x = move_thunk(m, &mut g, f.x);
+        }
+    }
+    let mut at_obj: usize = 0usize;
+    let mut at_link: usize = 0usize;
+    let mut at_thunk: usize = 0usize;
+    loop {
+        if at_link < g.links.len() {
+            let l: Link = g.links[at_link];
+            let to = Link.{ v: move_value(m, &mut g, l.v), up: move_link(m, &mut g, l.up) };
+            g.links[at_link] = to;
+            at_link = at_link + 1usize;
+        } else if at_obj < g.objs.len() {
+            let v: V = g.objs[at_obj];
+            let to = move_value(m, &mut g, v);
+            g.objs[at_obj] = to;
+            at_obj = at_obj + 1usize;
+        } else if at_thunk < g.thunks.len() {
+            let t: Thunk = g.thunks[at_thunk];
+            let to = if t.e == NONE then Thunk.{ e: NONE, env: 0u32, v: move_value(m, &mut g, t.v) }
+                else Thunk.{ e: t.e, env: move_link(m, &mut g, t.env), v: t.v };
+            g.thunks[at_thunk] = to;
+            at_thunk = at_thunk + 1usize;
+        } else {
+            let Option.Some(a) = g.again.pop() else {
+                break;
+            };
+            let i: usize = a as usize;
+            let o: Older = g.older[i];
+            if o.newer != NONE && g.moved[i] == 0u32 {
+                // Its entries are with the newer one
+                g.moved[i] = 1u32;
+                let v = move_value(m, &mut g, o.v);
+                let newer: u32 = move_array(m, &mut g, o.newer as usize, o.after);
+                g.older[i] = Older.{ v: v, i: o.i, len: o.len, after: o.after, newer: newer };
+            } else if o.newer == NONE {
+                while g.moved[i] < g.used[i] {
+                    let k: usize = g.moved[i] as usize;
+                    let v: V = g.arrs[i][k];
+                    let to = move_value(m, &mut g, v);
+                    g.arrs[i][k] = to;
+                    g.moved[i] = g.moved[i] + 1u32;
+                }
+            }
+        }
+    }
+    // What stands behind the last entry in use may belong to values that are gone
+    for i in 0usize..g.arrs.len() {
+        if g.older[i].newer == NONE {
+            g.arrs[i].truncate(g.used[i] as usize);
+        }
+    }
+    let Move.{ objs, links, thunks, arrs, older, texts, bigs, to_obj: _, to_link: _, to_thunk: _, to_arr: _, to_text: _, to_big: _, used: _, moved: _, again: _ } = g;
+    m.objs = objs;
+    m.links = links;
+    m.thunks = thunks;
+    m.arrs = arrs;
+    m.older = older;
+    m.texts = texts;
+    m.bigs = bigs;
+    m.stack = stack;
+    m.refs = refs;
+    m.closed = closed;
+    m.yes = one[0usize];
+    m.no = one[1usize];
+    if !term {
+        m.v = one[2usize];
+    }
+    // All that is left now stays until the next time
+    for i in 0usize..m.frames.len() {
+        let mut f: Frame = m.frames[i];
+        note_sizes(m, &mut f);
+        f.low = NONE;
+        f.low_arr = NONE;
+        m.frames[i] = f;
+    }
+    m.low = NONE;
+    m.low_arr = NONE;
+    m.bulk = 0usize;
+    m.limit = FIRST_LIMIT + in_use(m) * 2usize;
+}
+
+// Roughly, in entries of 16 bytes
+fn in_use(m: &Machine) -> usize {
+    return m.objs.len() + m.links.len() + m.thunks.len() * 2usize + m.arrs.len() * 3usize + m.texts.len() * 2usize + m.bigs.len() * 3usize + m.bulk / 16usize;
+}
+
+const FIRST_LIMIT: usize = 0x400000usize;
+const LAST_LIMIT: usize = 0x18000000usize;
+
+// Runs until the frames above `base` are done; the value is in `m.v`
+fn run(m: &mut Machine, env: &mut arena_ast.Env, base: usize) {
+    let mut ticks: u32 = 0u32;
+    while !m.failed && m.exit.is_none() {
+        if m.next == N_DOWN || m.next == N_DEEP {
+            down(m, env);
+        } else if m.next == N_APPLY {
+            let args: usize = m.args as usize;
+            let f: V = m.v;
+            apply(m, env, f, args);
+        } else if m.frames.len() == base {
+            return;
+        } else {
+            up(m, env);
+        }
+        ticks = ticks +% 1u32;
+        if (ticks & 1023u32) == 0u32 && in_use(m) > m.limit {
+            collect(m);
+            if m.limit > LAST_LIMIT {
+                fail(m, &[b"the program needs too much memory"]);
+            }
+        }
+    }
+}
+
+// ---- Built-in functions at work ----
+
+fn arg(m: &Machine, args: usize, i: usize) -> V {
+    return m.stack[args + i];
+}
+
+fn small(v: V) -> bool {
+    return !is_big(v);
+}
+
+fn mk_decision(m: &Machine, b: bool) -> V {
+    return if b then m.yes else m.no;
+}
+
+fn mask(w: u32) -> u64 {
+    return if w >= 64u32 then 0xFFFFFFFFFFFFFFFFu64 else (1u64 <<% (w as u64)) -% 1u64;
+}
+
+// The lowest `w` bits
+fn low_bits(m: &mut Machine, kind: u32, v: V, w: u64) -> V {
+    if small(v) && (w >= 64u64 || v.b <= mask(w as% u32)) {
+        return val(kind, 0u32, v.b);
+    }
+    if small(v) {
+        return val(kind, 0u32, v.b & mask(w as% u32));
+    }
+    let mut n = num(m, v);
+    if (bignat.bn_bitlen(&n) as u64) <= w {
+        return val(kind, v.a, v.b);
+    }
+    let words: usize = (w / 32u64) as usize;
+    n.limbs.truncate(words + 1usize);
+    if words < n.limbs.len() {
+        n.limbs[words] = n.limbs[words] & (mask((w % 32u64) as% u32) as% u32);
+    }
+    bignat.bn_norm(&mut n);
+    return mk_nat(m, kind, n);
+}
+
+const TOO_BIG: &[u8] = b"the program makes a number of more than 2^27 bits";
+
+fn power(m: &mut Machine, a: V, b: V) -> V {
+    let zero = val(ERASED, 0u32, 0u64);
+    if small(b) && b.b == 0u64 {
+        return val(NAT, 0u32, 1u64);
+    }
+    if small(a) && a.b < 2u64 {
+        return a;
+    }
+    let mut base = num(m, a);
+    if !small(b) || b.b > 0x8000000u64 || (bignat.bn_bitlen(&base) as u64) * b.b > 0x10000000u64 {
+        fail(m, &[TOO_BIG]);
+        return zero;
+    }
+    if small(a) && a.b == 2u64 {
+        let p = bignat.bn_shl(&bignat.bn_from_u64(1u64), b.b as usize);
+        return mk_nat(m, NAT, p);
+    }
+    let mut e: u64 = b.b;
+    let mut r = bignat.bn_from_u64(1u64);
+    loop {
+        if (e & 1u64) != 0u64 {
+            r = bignat.bn_mul(&r, &base);
+        }
+        e = e >>% 1u64;
+        if e == 0u64 {
+            break;
+        }
+        base = bignat.bn_mul(&base, &base);
+    }
+    return mk_nat(m, NAT, r);
+}
+
+fn compare(m: &Machine, a: V, b: V) -> i32 {
+    if small(a) && small(b) {
+        return if a.b < b.b then -1i32 else if a.b == b.b then 0i32 else 1i32;
+    }
+    return bignat.bn_cmp(&num(m, a), &num(m, b));
+}
+
+fn nat_op(m: &mut Machine, op: u32, a: V, b: V) -> V {
+    let zero = val(NAT, 0u32, 0u64);
+    if !need(m, a, NAT) || (op < 17u32 && !need(m, b, NAT)) {
+        return zero;
+    }
+    if op >= 12u32 && op < 17u32 {
+        let c: i32 = compare(m, a, b);
+        if op == 12u32 {
+            return mk_bool(m, c == 0i32);
+        }
+        if op == 13u32 {
+            return mk_bool(m, c <= 0i32);
+        }
+        return mk_decision(m, if op == 14u32 then c == 0i32 else if op == 15u32 then c <= 0i32 else c < 0i32);
+    }
+    if op == 5u32 {
+        return power(m, a, b);
+    }
+    if op == 18u32 {
+        let s = if small(a) then dec(a.b) else bignat.bn_to_dec(&num(m, a));
+        return mk_text(m, STR, s);
+    }
+    if op == 17u32 {
+        return val(NAT, 0u32, if small(a) then log2(a.b) else (bignat.bn_bitlen(&num(m, a)) - 1usize) as u64);
+    }
+    if op == 10u32 {
+        if small(a) && a.b == 0u64 {
+            return a;
+        }
+        if !small(b) || b.b > 0x8000000u64 {
+            fail(m, &[TOO_BIG]);
+            return zero;
+        }
+        if small(a) && b.b < 64u64 && (a.b >>% (63u64 - b.b)) < 2u64 {
+            return val(NAT, 0u32, a.b <<% b.b);
+        }
+        let r = bignat.bn_shl(&num(m, a), b.b as usize);
+        return mk_nat(m, NAT, r);
+    }
+    if op == 11u32 {
+        if !small(b) {
+            return zero;
+        }
+        if small(a) {
+            return val(NAT, 0u32, if b.b >= 64u64 then 0u64 else a.b >>% b.b);
+        }
+        let r = bignat.bn_shr(&num(m, a), b.b as usize);
+        return mk_nat(m, NAT, r);
+    }
+    if small(a) && (op == 19u32 || small(b)) {
+        let x: u64 = a.b;
+        let y: u64 = b.b;
+        if op == 0u32 && x +% y >= x {
+            return val(NAT, 0u32, x +% y);
+        }
+        if op == 1u32 {
+            return val(NAT, 0u32, if y > x then 0u64 else x - y);
+        }
+        if op == 2u32 && (x | y) < 0x100000000u64 {
+            return val(NAT, 0u32, x * y);
+        }
+        if op == 3u32 {
+            return val(NAT, 0u32, if y == 0u64 then 0u64 else x / y);
+        }
+        if op == 4u32 {
+            return val(NAT, 0u32, if y == 0u64 then x else x % y);
+        }
+        if op == 7u32 {
+            return val(NAT, 0u32, x & y);
+        }
+        if op == 8u32 {
+            return val(NAT, 0u32, x | y);
+        }
+        if op == 9u32 {
+            return val(NAT, 0u32, x ^ y);
+        }
+        if op == 19u32 {
+            return val(NAT, 0u32, if x == 0u64 then 0u64 else x - 1u64);
+        }
+    }
+    let x = num(m, a);
+    let y = if op == 19u32 then bignat.bn_from_u64(1u64) else num(m, b);
+    let mut r = bignat.bn_zero();
+    if op == 0u32 {
+        r = bignat.bn_add(&x, &y);
+    } else if op == 1u32 || op == 19u32 {
+        r = bignat.bn_sub_sat(&x, &y);
+    } else if op == 2u32 {
+        r = bignat.bn_mul(&x, &y);
+    } else if op == 3u32 || op == 4u32 {
+        if bignat.bn_is_zero(&y) {
+            r = if op == 3u32 then bignat.bn_zero() else x;
+        } else {
+            let (q, rest) = bignat.bn_div_rem(&x, &y);
+            r = if op == 3u32 then q else rest;
+        }
+    } else if op == 6u32 {
+        r = bignat.bn_gcd(&x, &y);
+    } else if op == 7u32 {
+        r = bignat.bn_bitand(&x, &y);
+    } else if op == 8u32 {
+        r = bignat.bn_bitor(&x, &y);
+    } else {
+        r = bignat.bn_bitxor(&x, &y);
+    }
+    return mk_nat(m, NAT, r);
+}
+
+fn dec(n: u64) -> vec.Vec<u8> {
+    let mut s = vec.Vec::<u8>.new();
+    bytes_util.push_u64_dec(&mut s, n);
+    return s;
+}
+
+fn log2(x0: u64) -> u64 {
+    let mut n: u64 = 0u64;
+    let mut x: u64 = x0;
+    while x > 1u64 {
+        x = x >>% 1u64;
+        n = n + 1u64;
+    }
+    return n;
+}
+
+fn uint_op(m: &mut Machine, op: u32, w: u32, a: V, b: V) -> V {
+    let zero = val(UINT, w, 0u64);
+    if op == 16u32 || op == 23u32 {
+        return if need(m, a, NAT) then val(UINT, w, low_bits(m, NAT, a, w as u64).b) else zero;
+    }
+    if !need(m, a, UINT) || (op < 13u32 && !need(m, b, UINT)) {
+        return zero;
+    }
+    let x: u64 = a.b;
+    let y: u64 = b.b;
+    if op == 10u32 {
+        return mk_decision(m, x == y);
+    }
+    if op == 11u32 {
+        return mk_decision(m, x <= y);
+    }
+    if op == 12u32 {
+        return mk_decision(m, x < y);
+    }
+    if op == 15u32 {
+        return val(NAT, 0u32, x);
+    }
+    if op >= 18u32 {
+        let to: [u32; 5] = [8u32, 16u32, 32u32, 64u32, 64u32];
+        let t: u32 = to[(op - 18u32) as usize];
+        return val(UINT, t, x & mask(t));
+    }
+    let shift: u64 = y % (w as u64);
+    let mut r: u64 = 0u64;
+    if op == 0u32 {
+        r = x +% y;
+    } else if op == 1u32 {
+        r = x -% y;
+    } else if op == 2u32 {
+        r = x *% y;
+    } else if op == 3u32 {
+        r = if y == 0u64 then 0u64 else x / y;
+    } else if op == 4u32 {
+        r = if y == 0u64 then x else x % y;
+    } else if op == 5u32 {
+        r = x & y;
+    } else if op == 6u32 {
+        r = x | y;
+    } else if op == 7u32 {
+        r = x ^ y;
+    } else if op == 8u32 {
+        r = x <<% shift;
+    } else if op == 9u32 {
+        r = x >>% shift;
+    } else if op == 13u32 {
+        r = ~x;
+    } else if op == 14u32 {
+        r = 0u64 -% x;
+    } else {
+        r = log2(x);
+    }
+    return val(UINT, w, r & mask(w));
+}
+
+fn int_op(m: &mut Machine, op: u32, a: V, b: V) -> V {
+    let zero = val(INT, 0u32, 0u64);
+    if op == 6u32 {
+        // subNatNat
+        if !need(m, a, NAT) || !need(m, b, NAT) {
+            return zero;
+        }
+        let neg: bool = compare(m, a, b) < 0i32;
+        let d = nat_op(m, 1u32, if neg then b else a, if neg then a else b);
+        return val(INT, (d.a <<% 1u32) | (if neg then 1u32 else 0u32), d.b);
+    }
+    if !need(m, a, INT) || (op != 3u32 && op != 4u32 && !need(m, b, INT)) {
+        return zero;
+    }
+    let sa: u32 = a.a & 1u32;
+    let x = val(NAT, a.a >>% 1u32, a.b);
+    if op == 4u32 {
+        return x;
+    }
+    if op == 3u32 {
+        return if a.b == 0u64 && small(a) then a else val(INT, a.a ^ 1u32, a.b);
+    }
+    let mut sb: u32 = b.a & 1u32;
+    let y = val(NAT, b.a >>% 1u32, b.b);
+    if op == 5u32 {
+        return mk_decision(m, sa == sb && compare(m, x, y) == 0i32);
+    }
+    let mut r = x;
+    let mut sign: u32 = sa;
+    if op == 2u32 {
+        r = nat_op(m, 2u32, x, y);
+        sign = sa ^ sb;
+    } else {
+        sb = if op == 1u32 then sb ^ 1u32 else sb;
+        if sa == sb {
+            r = nat_op(m, 0u32, x, y);
+        } else {
+            let less: bool = compare(m, x, y) < 0i32;
+            r = nat_op(m, 1u32, if less then y else x, if less then x else y);
+            sign = if less then sb else sa;
+        }
+    }
+    if r.a == 0u32 && r.b == 0u64 {
+        return zero;
+    }
+    return val(INT, sign | (r.a <<% 1u32), r.b);
+}
+
+// The number that an argument has as a position in a text or an array; what is larger than any stands for all of them
+fn position_of(v: V) -> usize {
+    return if v.k != NAT || is_big(v) || v.b > 0xFFFFFFFFFFFFu64 then 0xFFFFFFFFFFFFusize else v.b as usize;
+}
+
+fn text_op(m: &mut Machine, env: &mut arena_ast.Env, op: u32, args: usize) -> V {
+    let zero = val(ERASED, 0u32, 0u64);
+    let a: V = arg(m, args, 0usize);
+    if op == 305u32 {
+        let xs = list_items(m, a);
+        let mut s = vec.Vec::<u8>.new();
+        for i in 0usize..xs.len() {
+            if !need(m, xs[i], CHAR) {
+                return zero;
+            }
+            push_cp(&mut s, xs[i].b as% u32);
+        }
+        return mk_text(m, STR, s);
+    }
+    if op == 317u32 {
+        return mk_text(m, BYTES, vec.Vec::<u8>.new());
+    }
+    if op == 308u32 {
+        let b: V = arg(m, args, 1usize);
+        return if need(m, a, UINT) && need(m, b, UINT) then val(UINT, 64u32, bytes_util.lean_mix_hash64(a.b, b.b)) else zero;
+    }
+    let k: u32 = if op < 310u32 then STR else BYTES;
+    if !need(m, a, k) {
+        return zero;
+    }
+    if op == 300u32 || op == 313u32 {
+        let b: V = arg(m, args, 1usize);
+        if !need(m, b, k) {
+            return zero;
+        }
+        if a.a == 0u32 {
+            return b;
+        }
+        let more = bytes_util.clone_bytes(text_of(m, b));
+        return append(m, a, more.as_slice());
+    }
+    if op == 301u32 {
+        let b: V = arg(m, args, 1usize);
+        if !need(m, b, CHAR) {
+            return zero;
+        }
+        let mut more = vec.Vec::<u8>.new();
+        push_cp(&mut more, b.b as% u32);
+        return append(m, a, more.as_slice());
+    }
+    if op == 312u32 {
+        let b: V = arg(m, args, 1usize);
+        if !need(m, b, UINT) {
+            return zero;
+        }
+        let one: [u8; 1] = [b.b as% u8];
+        return append(m, a, &one);
+    }
+    if op == 302u32 {
+        let s: &[u8] = text_of(m, a);
+        let mut n: u64 = 0u64;
+        for i in 0usize..s.len() {
+            if (s[i] & 0xC0u8) != 0x80u8 {
+                n = n + 1u64;
+            }
+        }
+        return val(NAT, 0u32, n);
+    }
+    if op == 303u32 {
+        let b: V = arg(m, args, 1usize);
+        return if need(m, b, STR) then mk_decision(m, bytes_util.bytes_eq(text_of(m, a), text_of(m, b))) else zero;
+    }
+    if op == 304u32 {
+        let mut xs = vec.Vec::<V>.new();
+        let s: &[u8] = text_of(m, a);
+        let mut i: usize = 0usize;
+        while i < s.len() {
+            let Option.Some((c, n)) = char_at(s, i) else {
+                break;
+            };
+            xs.push(val(CHAR, 0u32, c as u64));
+            i = i + n;
+        }
+        if i < s.len() {
+            fail(m, &[b"internal error: a string that is not UTF-8"]);
+        }
+        return mk_list(m, env, xs.as_slice());
+    }
+    if op == 307u32 {
+        return val(UINT, 64u32, bytes_util.lean_string_hash64(text_of(m, a)));
+    }
+    if op == 309u32 {
+        // The character that starts at the position, else `default`, which is `'A'`
+        let p: V = arg(m, args, 1usize);
+        let at: usize = position_of(field(m, env, p, 0usize));
+        let c: u32 = match char_at(text_of(m, a), at) {
+            Option.Some((cp, _)) => cp,
+            Option.None => 65u32,
+        };
+        return val(CHAR, 0u32, c as u64);
+    }
+    if op == 310u32 {
+        return mk_bool(m, is_utf8(text_of(m, a)));
+    }
+    if op == 311u32 {
+        return val(NAT, 0u32, a.a as u64);
+    }
+    let i: usize = position_of(arg(m, args, 1usize));
+    if op == 316u32 {
+        let stop: usize = position_of(arg(m, args, 2usize));
+        let s: &[u8] = text_of(m, a);
+        let hi: usize = if stop < s.len() then stop else s.len();
+        let piece = bytes_util.clone_bytes(if i < hi then &s[i..hi] else b"");
+        return mk_text(m, BYTES, piece);
+    }
+    // `get` and `get!`
+    if i < a.a as usize {
+        return val(UINT, 8u32, m.texts[a.b as usize][i] as u64);
+    }
+    if op == 314u32 {
+        return val(UINT, 8u32, 0u64);
+    }
+    fail(m, &[b"internal error: an index out of bounds"]);
+    return zero;
+}
+
+// Standard error, at once
+fn say(s: &[u8]) {
+    let _ = io.write_all(2i32, s);
+}
+
+fn array_op(m: &mut Machine, op: u32, args: usize) -> V {
+    let zero = val(ERASED, 0u32, 0u64);
+    if op == 404u32 {
+        return mk_array(m, vec.Vec::<V>.new());
+    }
+    if op == 406u32 {
+        let n: usize = position_of(arg(m, args, 1usize));
+        let x: V = arg(m, args, 2usize);
+        if n > 0x10000000usize {
+            fail(m, &[b"the program needs too much memory"]);
+            return zero;
+        }
+        let mut xs = vec.Vec::<V>.new();
+        xs.resize(n, x);
+        m.bulk = m.bulk + n * 16usize;
+        return mk_array(m, xs);
+    }
+    let a: V = arg(m, args, if op == 407u32 then 2usize else 1usize);
+    if !need(m, a, ARR) {
+        return zero;
+    }
+    settle(m, a);
+    let n: usize = a.a as usize;
+    if op == 400u32 {
+        return val(NAT, 0u32, n as u64);
+    }
+    if op == 401u32 {
+        let x: V = arg(m, args, 2usize);
+        return array_push(m, a, x);
+    }
+    if op == 405u32 {
+        return if n == 0usize then a else array_change(m, a, n - 1usize, Option.None);
+    }
+    let i: usize = position_of(arg(m, args, if op == 407u32 then 3usize else 2usize));
+    if i < n {
+        if op == 403u32 {
+            let x: V = arg(m, args, 3usize);
+            return array_change(m, a, i, Option.Some(x));
+        }
+        return m.arrs[a.b as usize][i];
+    }
+    if op == 407u32 {
+        say(b"Error: index out of bounds\n");
+        let inst: V = arg(m, args, 1usize);
+        return if inst.k == CTOR && count_of(inst) == 1usize then m.objs[off_of(inst)] else zero;
+    }
+    fail(m, &[b"internal error: an index out of bounds"]);
+    return zero;
+}
+
+// ---- Input and output ----
+
+fn ctor(m: &mut Machine, env: &mut arena_ast.Env, name: &[u8], idx: u32, fields: &[V]) -> V {
+    let nm: u32 = arena_ast.parse_dotted_name(env, name);
+    return mk_obj(m, nm, idx, fields);
+}
+
+// What an action of `BaseIO` gives back
+fn done(m: &mut Machine, env: &mut arena_ast.Env, v: V) -> V {
+    let f: [V; 2] = [v, val(ERASED, 0u32, 0u64)];
+    return ctor(m, env, b"ST.Out.mk", 0u32, &f);
+}
+
+// What an action of `IO` gives back
+fn io_ok(m: &mut Machine, env: &mut arena_ast.Env, v: V) -> V {
+    let f: [V; 2] = [v, val(ERASED, 0u32, 0u64)];
+    return ctor(m, env, b"EST.Out.ok", 0u32, &f);
+}
+
+fn unit(env: &mut arena_ast.Env) -> V {
+    return val(CTOR, arena_ast.parse_dotted_name(env, b"PUnit.unit"), 0u64);
+}
+
+fn option(m: &mut Machine, env: &mut arena_ast.Env, v: Option<V>) -> V {
+    match v {
+        Option.Some(x) => {
+            let f: [V; 1] = [x];
+            return ctor(m, env, b"Option.some", 1u32, &f);
+        }
+        Option.None => { return val(CTOR, arena_ast.parse_dotted_name(env, b"Option.none"), 0u64); }
+    }
+}
+
+fn error_kind(e: io.Error) -> u32 {
+    return match e {
+        io.Error.NotFound => 1u32,
+        io.Error.PermissionDenied => 2u32,
+        io.Error.IsDirectory => 3u32,
+        _ => 0u32,
+    };
+}
+
+// The error of a system call on a file, as Lean makes it. An error that is not in this list ends the program.
+fn io_error(m: &mut Machine, env: &mut arena_ast.Env, e: io.Error, path: V) -> V {
+    let mut what: &[u8] = b"";
+    let mut code: u64 = 0u64;
+    let mut name: &[u8] = b"IO.Error.noFileOrDirectory";
+    let mut idx: u32 = 11u32;
+    let mut file = path;
+    let kind: u32 = error_kind(e);
+    if kind == 1u32 {
+        what = b"no such file or directory";
+        code = 2u64;
+    } else if kind == 2u32 {
+        what = b"permission denied";
+        code = 13u64;
+        name = b"IO.Error.permissionDenied";
+        idx = 13u32;
+        file = option(m, env, Option.Some(path));
+    } else if kind == 3u32 {
+        what = b"is a directory";
+        code = 21u64;
+        name = b"IO.Error.inappropriateType";
+        idx = 15u32;
+        file = option(m, env, Option.None);
+    } else {
+        fail(m, &[b"a file of the program could not be read or written"]);
+    }
+    let text = mk_text(m, STR, bytes_util.clone_bytes(what));
+    let f: [V; 3] = [file, val(UINT, 32u32, code), text];
+    let which: u32 = idx_of(env, name, idx);
+    let err = ctor(m, env, name, which, &f);
+    let g: [V; 2] = [err, val(ERASED, 0u32, 0u64)];
+    return ctor(m, env, b"EST.Out.error", 1u32, &g);
+}
+
+// The index of a constructor, from its declaration
+fn idx_of(env: &mut arena_ast.Env, name: &[u8], other: u32) -> u32 {
+    let nm: u32 = arena_ast.parse_dotted_name(env, name);
+    return match olean_io.env_ensure_decl(env, nm) {
+        Option.Some(d) => env.decls[d as usize].cidx,
+        Option.None => other,
+    };
+}
+
+fn write_out(f: &File) -> Result<(), io.Error> {
+    return match string.String.from_utf8(bytes_util.clone_bytes(f.path.as_slice())) {
+        Result.Ok(p) => io.write_file(p.as_str(), f.data.as_slice()),
+        Result.Err(_) => Result.Err(io.Error.InvalidInput),
+    };
+}
+
+// Files are written when the program looks at files again, and at its end
+fn flush_files(m: &mut Machine) {
+    for i in 0usize..m.files.len() {
+        if m.files[i].writes && m.files[i].at != m.files[i].data.len() {
+            m.files[i].at = m.files[i].data.len();
+            if write_out(&m.files[i]).is_err() {
+                fail(m, &[b"a file of the program could not be written"]);
+            }
+        }
+    }
+}
+
+// The bytes of a stream for reading
+fn input(m: &mut Machine, h: V) -> Option<usize> {
+    if !need(m, h, HANDLE) {
+        return Option.None;
+    }
+    if h.b == 0u64 {
+        if !m.stdin_read {
+            m.stdin_read = true;
+            match io.read_all(0i32) {
+                Result.Ok(s) => { m.files[0usize].data = s; }
+                Result.Err(_) => { fail(m, &[b"the standard input could not be read"]); }
+            }
+        }
+        return Option.Some(0usize);
+    }
+    if h.b >= 3u64 && !m.files[(h.b - 2u64) as usize].writes {
+        return Option.Some((h.b - 2u64) as usize);
+    }
+    fail(m, &[b"barline cannot read from this stream"]);
+    return Option.None;
+}
+
+fn io_op(m: &mut Machine, env: &mut arena_ast.Env, op: u32, args: usize) -> V {
+    let zero = val(ERASED, 0u32, 0u64);
+    if op <= 602u32 {
+        // The six functions of a stream, each waiting for the rest of its arguments
+        let h = val(HANDLE, 0u32, (op - 600u32) as u64);
+        let names: [&[u8]; 6] = [b"IO.FS.Handle.flush", b"IO.FS.Handle.read", b"IO.FS.Handle.write", b"IO.FS.Handle.getLine", b"IO.FS.Handle.putStr",
+            b"IO.FS.Handle.isTty"];
+        let mut f = vec.Vec::<V>.new();
+        for i in 0usize..6usize {
+            let nm: u32 = arena_ast.parse_dotted_name(env, names[i]);
+            let hi: usize = head(m, env, nm);
+            m.objs.push(h);
+            f.push(val(PAP, hi as% u32, pack(m.objs.len() - 1usize, 1usize, 0u32)));
+        }
+        let s = ctor(m, env, b"IO.FS.Stream.mk", 0u32, f.as_slice());
+        return done(m, env, s);
+    }
+    let a: V = arg(m, args, 0usize);
+    let u = unit(env);
+    if op == 603u32 {
+        let b: V = arg(m, args, 1usize);
+        if !need(m, a, HANDLE) || (b.k != STR && !need(m, b, BYTES)) {
+            return zero;
+        }
+        let s = bytes_util.clone_bytes(text_of(m, b));
+        if a.b == 1u64 {
+            m.out.extend_from_slice(s.as_slice());
+        } else if a.b == 2u64 {
+            say(s.as_slice());
+        } else if a.b >= 3u64 && m.files[(a.b - 2u64) as usize].writes {
+            m.files[(a.b - 2u64) as usize].data.extend_from_slice(s.as_slice());
+        } else {
+            fail(m, &[b"barline cannot write to this stream"]);
+        }
+        return io_ok(m, env, u);
+    }
+    if op == 604u32 {
+        flush_files(m);
+        return io_ok(m, env, u);
+    }
+    if op == 605u32 || op == 606u32 {
+        let Option.Some(i) = input(m, a) else {
+            return zero;
+        };
+        let at: usize = m.files[i].at;
+        let len: usize = m.files[i].data.len();
+        let mut stop: usize = at;
+        if op == 605u32 {
+            while stop < len && (stop == at || m.files[i].data[stop - 1usize] != 10u8) {
+                stop = stop + 1usize;
+            }
+        } else {
+            let n: u64 = arg(m, args, 1usize).b;
+            stop = if n < (len - at) as u64 then at + (n as usize) else len;
+        }
+        let s = bytes_util.clone_bytes(&m.files[i].data.as_slice()[at..stop]);
+        m.files[i].at = stop;
+        if op == 605u32 && !is_utf8(s.as_slice()) {
+            fail(m, &[b"the program reads a line that is not UTF-8"]);
+        }
+        let t = mk_text(m, if op == 605u32 then STR else BYTES, s);
+        return io_ok(m, env, t);
+    }
+    if op == 607u32 || op == 609u32 || op == 615u32 || op == 616u32 {
+        flush_files(m);
+        // A `FilePath` is a structure around its text
+        let p = field(m, env, a, 0usize);
+        if !need(m, p, STR) {
+            return zero;
+        }
+        let path = bytes_util.clone_bytes(text_of(m, p));
+        if op >= 615u32 {
+            let there: bool = match io.kind_bytes(path.as_slice()) {
+                Result.Ok(k) => op == 615u32 || k == io.Kind.Dir,
+                Result.Err(_) => false,
+            };
+            let r = mk_bool(m, there);
+            return done(m, env, r);
+        }
+        // The modes: read, write, writeNew, readWrite, append
+        let (mode, _) = if op == 609u32 then (0u32, 0usize) else shape(arg(m, args, 1usize));
+        if mode == 2u32 || mode == 3u32 {
+            fail(m, &[b"barline opens files for reading, for writing and to append to them only"]);
+            return zero;
+        }
+        let mut data = vec.Vec::<u8>.new();
+        if mode != 1u32 {
+            match io.read_file_bytes(path.as_slice()) {
+                Result.Ok(s) => { data = s; }
+                Result.Err(e) => {
+                    if mode == 0u32 || error_kind(e) != 1u32 {
+                        return io_error(m, env, e, p);
+                    }
+                }
+            }
+        }
+        if op == 609u32 {
+            let t = mk_text(m, BYTES, data);
+            return io_ok(m, env, t);
+        }
+        let len: usize = data.len();
+        let f = File.{ path: path, data: data, at: if mode == 0u32 then 0usize else len, writes: mode != 0u32 };
+        if f.writes {
+            match write_out(&f) {
+                Result.Ok(_) => {}
+                Result.Err(e) => { return io_error(m, env, e, p); }
+            }
+        }
+        m.files.push(f);
+        let h = val(HANDLE, 0u32, (m.files.len() + 1usize) as u64);
+        return io_ok(m, env, h);
+    }
+    if op == 610u32 {
+        let code: V = arg(m, args, 1usize);
+        if need(m, code, UINT) {
+            m.exit = Option.Some(code.b as% i32);
+        }
+        return zero;
+    }
+    if op == 611u32 {
+        if !need(m, a, STR) {
+            return zero;
+        }
+        let found: Option<string.String> = match string.String.from_utf8(bytes_util.clone_bytes(text_of(m, a))) {
+            Result.Ok(name) => os_env.var(name.as_str()),
+            Result.Err(_) => Option.None,
+        };
+        match found {
+            Option.Some(s) => {
+                let t = mk_text(m, STR, bytes_util.clone_bytes(mem.str_bytes(s.as_str())));
+                let r = option(m, env, Option.Some(t));
+                return done(m, env, r);
+            }
+            Option.None => {
+                let r = option(m, env, Option.None);
+                return done(m, env, r);
+            }
+        }
+    }
+    if op == 612u32 || op == 613u32 {
+        let t: u64 = time.now_ns();
+        return done(m, env, val(NAT, 0u32, if op == 612u32 then t / 1000000u64 else t));
+    }
+    if op == 614u32 {
+        let no = mk_bool(m, false);
+        return done(m, env, no);
+    }
+    // References: two types, then the reference or its first value
+    let r: V = arg(m, args, 2usize);
+    if op == 620u32 {
+        m.refs.push(r);
+        let new = val(REF, 0u32, (m.refs.len() - 1usize) as u64);
+        return done(m, env, new);
+    }
+    if !need(m, r, REF) {
+        return zero;
+    }
+    let was: V = m.refs[r.b as usize];
+    if op == 622u32 || op == 623u32 {
+        m.refs[r.b as usize] = arg(m, args, 3usize);
+        // Nothing that this value refers to may be dropped
+        m.low = 0u32;
+        m.low_arr = 0u32;
+    }
+    return done(m, env, if op == 622u32 then u else was);
+}
+
+// The function that stands for the recursive calls of a fixed point of `f`
+fn fix_call(m: &mut Machine, env: &arena_ast.Env, code: u32, f: V) -> V {
+    let _ = env;
+    let off: usize = m.objs.len();
+    m.objs.push(f);
+    return val(PAP, code - B_FIX_CALL, pack(off, 1usize, 0u32));
+}
+
+// The result is the DEAD that `need` met, if that was the fault
+fn go_dead(m: &mut Machine, args: usize) {
+    let d = alive(m, val(ERASED, 0u32, 0u64));
+    m.stack.truncate(args);
+    give(m, d);
+}
+
+fn run_builtin(m: &mut Machine, env: &mut arena_ast.Env, h: Head, args: usize, n: usize) {
+    let arity: usize = h.arity as usize;
+    let code: u32 = h.x & 0xFFFFu32;
+    let zero = val(ERASED, 0u32, 0u64);
+    if code >= 500u32 && code < 600u32 {
+        // These go on with a function and new arguments; `more` goes below the arguments that are left over
+        let mut f: V = zero;
+        let mut more = vec.Vec::<V>.new();
+        if code == 500u32 || code == 501u32 {
+            let c: V = arg(m, args, 2usize);
+            let d = if c.k == CTOR then field(m, env, c, 0usize) else c;
+            if !need(m, d, CTOR) {
+                go_dead(m, args);
+                return;
+            }
+            f = arg(m, args, if shape(d).0 == 1u32 then 3usize else 4usize);
+            if code == 501u32 {
+                more.push(zero);
+            }
+        } else if code == 502u32 || code == 503u32 || code == 515u32 || code == 504u32 {
+            let c: V = arg(m, args, if code == 504u32 then 1usize else 0usize);
+            if !need(m, c, CTOR) {
+                go_dead(m, args);
+                return;
+            }
+            let is: bool = shape(c).0 == 1u32;
+            if code == 515u32 {
+                f = mk_bool(m, !is);
+            } else if code == 504u32 {
+                f = arg(m, args, if is then 2usize else 3usize);
+            } else {
+                f = if is == (code == 502u32) then arg(m, args, 1usize) else c;
+            }
+        } else if code == 505u32 || code == 506u32 || code == 507u32 || code == 508u32 || code == 509u32 {
+            let at: usize = if code == 505u32 || code == 508u32 then 4usize else 3usize;
+            f = arg(m, args, at);
+            more.push(arg(m, args, at + 1usize));
+            if code == 509u32 {
+                more.push(zero);
+            }
+            more.push(fix_call(m, env, if code == 509u32 then B_ACC_CALL else B_FIX_CALL, f));
+        } else if code == B_FIX_CALL || code == B_ACC_CALL {
+            f = arg(m, args, 0usize);
+            more.push(arg(m, args, 1usize));
+            if code == B_ACC_CALL {
+                more.push(zero);
+            }
+            more.push(fix_call(m, env, code, f));
+        } else if code == 510u32 {
+            let s: V = arg(m, args, 2usize);
+            if !need(m, s, STR) {
+                go_dead(m, args);
+                return;
+            }
+            let mut line = bytes_util.clone_bytes(text_of(m, s));
+            line.push(10u8);
+            say(line.as_slice());
+            let inst: V = arg(m, args, 1usize);
+            f = field(m, env, inst, 0usize);
+        } else if code == 511u32 {
+            let s: V = arg(m, args, 1usize);
+            if !need(m, s, STR) {
+                go_dead(m, args);
+                return;
+            }
+            let mut line = bytes_util.clone_bytes(text_of(m, s));
+            line.push(10u8);
+            say(line.as_slice());
+            f = arg(m, args, 2usize);
+            more.push(unit(env));
+        } else if code == 512u32 {
+            f = arg(m, args, 2usize);
+        } else if code == 513u32 {
+            f = arg(m, args, 3usize);
+            more.push(arg(m, args, 5usize));
+        } else if code == 516u32 {
+            // `repeatM f a` is `repeatM.body f (repeatM f) a`. Lean compiles it so, and the loop needs no stack.
+            let body: usize = head_named(m, env, b"repeatM.body");
+            let me: usize = head_named(m, env, b"repeatM");
+            let off: usize = m.objs.len();
+            for i in 0usize..6usize {
+                let x: V = arg(m, args, i);
+                m.objs.push(x);
+                if i != 4usize {
+                    more.push(x);
+                }
+            }
+            f = val(PAP, body as% u32, 0u64);
+            more.push(val(PAP, me as% u32, pack(off, 6usize, 0u32)));
+            more.push(arg(m, args, 6usize));
+        } else {
+            // System.Platform.getNumBits
+            let w: [V; 2] = [val(NAT, 0u32, 64u64), zero];
+            f = ctor(m, env, b"Subtype.mk", 0u32, &w);
+        }
+        for i in arity..n {
+            more.push(arg(m, args, i));
+        }
+        m.stack.truncate(args);
+        m.stack.extend_from_slice(more.as_slice());
+        give_to(m, f, args);
+        return;
+    }
+    let a: V = arg(m, args, 0usize);
+    let b: V = if arity > 1usize then arg(m, args, 1usize) else zero;
+    let mut r: V = zero;
+    if code < B_UINT {
+        r = nat_op(m, code, a, b);
+    } else if code < B_INT {
+        r = uint_op(m, code - B_UINT, h.x >>% 16u32, a, b);
+    } else if code < 280u32 {
+        r = int_op(m, code - B_INT, a, b);
+    } else if code == 280u32 {
+        if need(m, a, NAT) && need(m, b, NAT) {
+            r = low_bits(m, BV, b, if is_big(a) then 0xFFFFFFFFFFFFFFFFu64 else a.b);
+        }
+    } else if code == 281u32 {
+        r = if need(m, b, BV) then val(NAT, b.a, b.b) else zero;
+    } else if code < 400u32 {
+        r = text_op(m, env, code, args);
+    } else if code < 500u32 {
+        r = array_op(m, code, args);
+    } else {
+        r = io_op(m, env, code, args);
+    }
+    r = alive(m, r);
+    for i in arity..n {
+        let x: V = arg(m, args, i);
+        m.stack[args + i - arity] = x;
+    }
+    m.stack.truncate(args + n - arity);
+    give_to(m, r, args);
+}
+
+// ---- Entry points ----
+
+fn machine(env: &mut arena_ast.Env) -> Machine {
+    let e = val(ERASED, 0u32, 0u64);
+    let mut m = Machine.{
+        stack: vec.Vec::<V>.new(), calls: vec.Vec::<Call>.new(), call_of: vec.Vec::<u32>.new(), terms: vec.Vec::<u32>.new(), frames: vec.Vec::<Frame>.new(), objs: vec.Vec::<V>.new(),
+        links: vec.Vec::<Link>.new(), thunks: vec.Vec::<Thunk>.new(), arrs: vec.Vec::<vec.Vec<V>>.new(), older: vec.Vec::<Older>.new(),
+        texts: vec.Vec::<vec.Vec<u8>>.new(), bigs: vec.Vec::<bignat.BigNat>.new(), refs: vec.Vec::<V>.new(), files: vec.Vec::<File>.new(),
+        stdin_read: false, heads: vec.Vec::<Head>.new(), head_of: vec.Vec::<u32>.new(), closed_at: vec.Vec::<u32>.new(),
+        closed: vec.Vec::<V>.new(), props: vec.Vec::<u8>.new(), silent: vec.Vec::<u8>.new(), low: NONE, low_arr: NONE,
+        bulk: 0usize, limit: FIRST_LIMIT, next: N_UP, args: 0u32, e: 0u32, env: NONE, v: e, dead: e, err: vec.Vec::<u8>.new(), failed: false, exit: Option.None,
+        out: vec.Vec::<u8>.new(), n_true: arena_ast.parse_dotted_name(env, b"Bool.true"), n_false: arena_ast.parse_dotted_name(env, b"Bool.false"),
+        n_pair: arena_ast.parse_dotted_name(env, b"PProd.mk"), yes: e, no: e,
+    };
+    // An empty array, and the standard input as file 0
+    let _ = mk_array(&mut m, vec.Vec::<V>.new());
+    m.files.push(File.{ path: vec.Vec::<u8>.new(), data: vec.Vec::<u8>.new(), at: 0usize, writes: false });
+    let intro: u32 = arena_ast.parse_dotted_name(env, b"Decidable.intro");
+    let yes: [V; 2] = [mk_bool(&m, true), e];
+    let no: [V; 2] = [mk_bool(&m, false), e];
+    m.yes = mk_obj(&mut m, intro, 0u32, &yes);
+    m.no = mk_obj(&mut m, intro, 0u32, &no);
+    // The heads of `fix_call`
+    let calls: [u32; 2] = [B_FIX_CALL, B_ACC_CALL];
+    for i in 0usize..calls.len() {
+        m.heads.push(Head.{ kind: H_BUILTIN, name: 0u32, arity: 3u32, lazy: 0u64, skip: 0u64, x: calls[i], decl: 0u32, params: 0u32, known: false, v: e });
+    }
+    return m;
+}
+
+// The value of `f` applied to `more`
+fn value_of(m: &mut Machine, env: &mut arena_ast.Env, f: V, more: &[V]) -> V {
+    let base: usize = m.frames.len();
+    let args: usize = m.stack.len();
+    m.stack.extend_from_slice(more);
+    give_to(m, f, args);
+    run(m, env, base);
+    return m.v;
+}
+
+fn value_of_term(m: &mut Machine, env: &mut arena_ast.Env, e: u32) -> V {
+    let base: usize = m.frames.len();
+    enter(m, e, NONE);
+    run(m, env, base);
+    return m.v;
+}
+
+fn error_text(m: &Machine) -> vec.Vec<u8> {
+    return bytes_util.clone_bytes(m.err.as_slice());
+}
+
+// The text of a value: of a string itself, of a number its digits. Other values need a function that shows them, which the
+// caller puts around the term (`repr`, `toString`).
+fn shown(m: &mut Machine, env: &arena_ast.Env, v: V) -> Result<vec.Vec<u8>, vec.Vec<u8>> {
+    if m.failed {
+        return Result.Err(error_text(m));
+    }
+    if v.k == DEAD {
+        return Result.Err(dead_text(m, env, v));
+    }
+    if v.k == STR {
+        return Result.Ok(bytes_util.clone_bytes(text_of(m, v)));
+    }
+    if v.k == NAT || v.k == FIN || v.k == BV || v.k == UINT || v.k == INT {
+        let mut s = vec.Vec::<u8>.new();
+        if v.k == INT && (v.a & 1u32) != 0u32 {
+            s.push(45u8);
+        }
+        s.extend_from_slice(bignat.bn_to_dec(&num(m, v)).as_slice());
+        return Result.Ok(s);
+    }
+    if v.k == CTOR && (v.a == m.n_true || v.a == m.n_false) {
+        return Result.Ok(bytes_util.clone_bytes(if v.a == m.n_true then b"true" else b"false"));
+    }
+    return Result.Err(bytes_util.clone_bytes(b"the value is neither a string nor a number"));
+}
+
+// The value of a closed term, as text
+pub fn eval_text(env: &mut arena_ast.Env, e: u32) -> Result<vec.Vec<u8>, vec.Vec<u8>> {
+    let mut m = machine(env);
+    let v = value_of_term(&mut m, env, e);
+    return shown(&mut m, env, v);
+}
+
+// What an action ended with
+enum End {
+    Value(V),
+    Exit(i32),
+    // The text of the exception
+    Thrown(vec.Vec<u8>),
+    Failed(vec.Vec<u8>),
+}
+
+fn perform(m: &mut Machine, env: &mut arena_ast.Env, action: V, args: &[V]) -> End {
+    let mut all = vec.Vec::<V>.from_slice(args);
+    // The state of the world
+    all.push(val(ERASED, 0u32, 0u64));
+    let r = value_of(m, env, action, all.as_slice());
+    if !m.failed {
+        flush_files(m);
+    }
+    if m.failed {
+        return End.Failed(error_text(m));
+    }
+    match m.exit {
+        Option.Some(code) => { return End.Exit(code); }
+        Option.None => {}
+    }
+    if r.k == DEAD {
+        return End.Failed(dead_text(m, env, r));
+    }
+    if r.k != CTOR || count_of(r) != 2usize {
+        return End.Failed(bytes_util.clone_bytes(b"this is not an action of `IO`"));
+    }
+    let x = field(m, env, r, 0usize);
+    if shape(r).0 == 0u32 {
+        return End.Value(x);
+    }
+    let show: u32 = arena_ast.parse_dotted_name(env, b"IO.Error.toString");
+    let hi: usize = head(m, env, show);
+    let t = value_of(m, env, val(PAP, hi as% u32, 0u64), &[x]);
+    return match shown(m, env, t) {
+        Result.Ok(s) => End.Thrown(s),
+        Result.Err(e) => End.Failed(e),
+    };
+}
+
+// Runs a closed term of type `IO α`; what it prints is added to `out`. The result is the text of its value if that is a
+// string or a number, else empty.
+pub fn run_action(env: &mut arena_ast.Env, e: u32, out: &mut vec.Vec<u8>) -> Result<vec.Vec<u8>, vec.Vec<u8>> {
+    let mut m = machine(env);
+    let action = value_of_term(&mut m, env, e);
+    let end = if m.failed then End.Failed(error_text(&m)) else perform(&mut m, env, action, vec.Vec::<V>.new().as_slice());
+    out.extend_from_slice(m.out.as_slice());
+    match end {
+        End.Value(v) => {
+            if v.k == DEAD {
+                return Result.Err(dead_text(&m, env, v));
+            }
+            return match shown(&mut m, env, v) {
+                Result.Ok(s) => Result.Ok(s),
+                Result.Err(_) => Result.Ok(vec.Vec::<u8>.new()),
+            };
+        }
+        End.Exit(_) => { return Result.Err(bytes_util.clone_bytes(b"the action ended the program")); }
+        End.Thrown(s) => { return Result.Err(s); }
+        End.Failed(s) => { return Result.Err(s); }
+    }
+}
+
+// Runs `main` with the arguments of the command line; the exit code, or the text for the standard error
+pub fn run_main(env: &mut arena_ast.Env, main_name: u32, cli_args: &[vec.Vec<u8>], out: &mut vec.Vec<u8>) -> Result<i32, vec.Vec<u8>> {
+    let Option.Some(di) = olean_io.env_ensure_decl(env, main_name) else {
+        return Result.Err(bytes_util.clone_bytes(b"main declaration not found"));
+    };
+    let ty: u32 = arena_ast.ex_consume_mdata(env, env.decls[di as usize].ty);
+    let mut m = machine(env);
+    let mut args = vec.Vec::<V>.new();
+    if arena_ast.node(env, ty).kind == arena_ast.EK_FORALL {
+        let mut texts = vec.Vec::<V>.new();
+        for i in 0usize..cli_args.len() {
+            texts.push(mk_text(&mut m, STR, bytes_util.clone_bytes(cli_args[i].as_slice())));
+        }
+        args.push(mk_list(&mut m, env, texts.as_slice()));
+    }
+    let hi: usize = head(&mut m, env, main_name);
+    let end = perform(&mut m, env, val(PAP, hi as% u32, 0u64), args.as_slice());
+    out.extend_from_slice(m.out.as_slice());
+    match end {
+        // A `main` of type `IO Unit` ends with 0
+        End.Value(v) => { return if v.k == DEAD then Result.Err(dead_text(&m, env, v)) else Result.Ok(if v.k == UINT then v.b as% i32 else 0i32); }
+        End.Exit(code) => { return Result.Ok(code); }
+        End.Thrown(s) => {
+            let mut t = bytes_util.clone_bytes(b"uncaught exception: ");
+            t.extend_from_slice(s.as_slice());
+            return Result.Err(t);
+        }
+        End.Failed(s) => { return Result.Err(s); }
+    }
+}

@@ -1,0 +1,575 @@
+// Index of an export: its expressions as small records, and where its other lines are.
+// More than nine of ten lines of a file from `lean4export` are expressions of a few fixed forms.
+// Several threads read them, each a part of the file; the result is read-only from then on.
+// `Index.usual` is false for a file in any other form. The caller then reads it line by line, so
+// nothing here has to report an error: a line that looks odd just makes the file unusual.
+
+import std.thread;
+import std.vec;
+import arena_ast;
+
+// An expression: a tag in the upper 4 bits of `a`, and
+//   T_APP: function in the rest of `a`, argument in `b`;  all others but T_LINE: index in `wide` in `b`
+pub struct Term {
+    a: u32,
+    b: u32,
+}
+impl Copy for Term {}
+
+struct Wide {
+    name: u32,
+    // Binder kind of T_LAM and T_FORALL, 1 for a T_LET without dependency, field number of T_PROJ
+    info: u32,
+    parts: [u32; 3],
+}
+impl Copy for Wide {}
+
+const T_LINE: u32 = 0u32;
+const T_APP: u32 = 1u32;
+const T_LAM: u32 = 2u32;
+const T_FORALL: u32 = 3u32;
+const T_LET: u32 = 4u32;
+const T_PROJ: u32 = 5u32;
+const TAG_SHIFT: u32 = 28u32;
+const ID_MASK: u32 = 0x0FFFFFFFu32;
+
+// A line that is not in `terms`, or is there as T_LINE
+pub struct Line {
+    // In `Index.text`
+    pub start: usize,
+    // Number of expressions before it
+    pub known: u32,
+    // The number of its own expression, or NONE_ID
+    pub expr: u32,
+}
+impl Copy for Line {}
+
+pub struct Index {
+    pub usual: bool,
+    pub terms: vec.Vec<Term>,
+    wide: vec.Vec<Wide>,
+    pub lines: vec.Vec<Line>,
+    // The text of `lines`, each with its line end
+    pub text: vec.Vec<u8>,
+}
+
+// What one thread finds in its part of the file
+struct Part {
+    start: usize,
+    end: usize,
+    usual: bool,
+    terms: vec.Vec<Term>,
+    wide: vec.Vec<Wide>,
+    lines: vec.Vec<Line>,
+    text: vec.Vec<u8>,
+    // Numbers of the first expression and the first name here, NONE_ID without any
+    first_expr: u32,
+    first_name: u32,
+    // The number after the last name, and one more than the largest name used before the first one
+    next_name: u32,
+    names_before: u32,
+}
+
+fn eat(s: &[u8], at: &mut usize, want: &[u8]) -> bool {
+    let n: usize = want.len();
+    if s.len() - *at < n {
+        return false;
+    }
+    for i in 0usize..n {
+        if s[*at + i] != want[i] {
+            return false;
+        }
+    }
+    *at = *at + n;
+    return true;
+}
+
+// A number without leading zeros, small enough for a record
+fn number(s: &[u8], at: &mut usize) -> Option<u32> {
+    let first: usize = *at;
+    let mut i: usize = first;
+    let mut v: u32 = 0u32;
+    while i < s.len() && s[i] >= 48u8 && s[i] <= 57u8 {
+        if i - first >= 9usize {
+            return Option.None;
+        }
+        v = v * 10u32 + ((s[i] - 48u8) as u32);
+        i = i + 1usize;
+    }
+    if i == first || (s[first] == 48u8 && i - first > 1usize) || v >= ID_MASK {
+        return Option.None;
+    }
+    *at = i;
+    return Option.Some(v);
+}
+
+// {"app":{"arg":N,"fn":N},"ie":N}
+fn read_app(s: &[u8]) -> Option<(u32, u32, u32)> {
+    let mut at: usize = 0usize;
+    if !eat(s, &mut at, b"{\"app\":{\"arg\":") {
+        return Option.None;
+    }
+    let arg: u32 = number(s, &mut at)?;
+    if !eat(s, &mut at, b",\"fn\":") {
+        return Option.None;
+    }
+    let f: u32 = number(s, &mut at)?;
+    if !eat(s, &mut at, b"},\"ie\":") {
+        return Option.None;
+    }
+    let id: u32 = number(s, &mut at)?;
+    if !eat(s, &mut at, b"}") || at != s.len() {
+        return Option.None;
+    }
+    return Option.Some((id, f, arg));
+}
+
+fn read_binder_info(s: &[u8], at: &mut usize) -> Option<u32> {
+    if eat(s, at, b"default\"") { return Option.Some(arena_ast.BI_DEFAULT); }
+    if eat(s, at, b"implicit\"") { return Option.Some(arena_ast.BI_IMPLICIT); }
+    if eat(s, at, b"strictImplicit\"") { return Option.Some(arena_ast.BI_STRICT_IMPLICIT); }
+    if eat(s, at, b"instImplicit\"") { return Option.Some(arena_ast.BI_INST_IMPLICIT); }
+    return Option.None;
+}
+
+// "binderInfo":"K","body":N,"name":N,"type":N}
+fn read_binder(s: &[u8], at: &mut usize) -> Option<Wide> {
+    if !eat(s, at, b"\"binderInfo\":\"") {
+        return Option.None;
+    }
+    let info: u32 = read_binder_info(s, at)?;
+    if !eat(s, at, b",\"body\":") {
+        return Option.None;
+    }
+    let body: u32 = number(s, at)?;
+    if !eat(s, at, b",\"name\":") {
+        return Option.None;
+    }
+    let name: u32 = number(s, at)?;
+    if !eat(s, at, b",\"type\":") {
+        return Option.None;
+    }
+    let ty: u32 = number(s, at)?;
+    if !eat(s, at, b"}") {
+        return Option.None;
+    }
+    return Option.Some(Wide.{ name: name, info: info, parts: [ty, body, 0u32] });
+}
+
+// "body":N,"name":N,"nondep":B,"type":N,"value":N}
+fn read_let(s: &[u8], at: &mut usize) -> Option<Wide> {
+    if !eat(s, at, b"\"body\":") {
+        return Option.None;
+    }
+    let body: u32 = number(s, at)?;
+    if !eat(s, at, b",\"name\":") {
+        return Option.None;
+    }
+    let name: u32 = number(s, at)?;
+    if !eat(s, at, b",\"nondep\":") {
+        return Option.None;
+    }
+    let nondep: bool = eat(s, at, b"true");
+    if !nondep && !eat(s, at, b"false") {
+        return Option.None;
+    }
+    if !eat(s, at, b",\"type\":") {
+        return Option.None;
+    }
+    let ty: u32 = number(s, at)?;
+    if !eat(s, at, b",\"value\":") {
+        return Option.None;
+    }
+    let value: u32 = number(s, at)?;
+    if !eat(s, at, b"}") {
+        return Option.None;
+    }
+    return Option.Some(Wide.{ name: name, info: if nondep then 1u32 else 0u32, parts: [ty, value, body] });
+}
+
+// "idx":N,"struct":N,"typeName":N}
+fn read_proj(s: &[u8], at: &mut usize) -> Option<Wide> {
+    if !eat(s, at, b"\"idx\":") {
+        return Option.None;
+    }
+    let idx: u32 = number(s, at)?;
+    if !eat(s, at, b",\"struct\":") {
+        return Option.None;
+    }
+    let of: u32 = number(s, at)?;
+    if !eat(s, at, b",\"typeName\":") {
+        return Option.None;
+    }
+    let name: u32 = number(s, at)?;
+    if !eat(s, at, b"}") {
+        return Option.None;
+    }
+    return Option.Some(Wide.{ name: name, info: idx, parts: [of, 0u32, 0u32] });
+}
+
+// `forallE`, `lam`, `letE` and `proj`: number, tag and record
+fn read_wide(s: &[u8]) -> Option<(u32, u32, Wide)> {
+    let mut at: usize = 0usize;
+    if eat(s, &mut at, b"{\"forallE\":{") {
+        let w: Wide = read_binder(s, &mut at)?;
+        if !eat(s, &mut at, b",\"ie\":") {
+            return Option.None;
+        }
+        let id: u32 = number(s, &mut at)?;
+        if !eat(s, &mut at, b"}") || at != s.len() {
+            return Option.None;
+        }
+        return Option.Some((id, T_FORALL, w));
+    }
+    if !eat(s, &mut at, b"{\"ie\":") {
+        return Option.None;
+    }
+    let id: u32 = number(s, &mut at)?;
+    let mut tag: u32 = T_LINE;
+    let mut w = Wide.{ name: 0u32, info: 0u32, parts: [0u32, 0u32, 0u32] };
+    if eat(s, &mut at, b",\"lam\":{") {
+        tag = T_LAM;
+        w = read_binder(s, &mut at)?;
+    } else if eat(s, &mut at, b",\"letE\":{") {
+        tag = T_LET;
+        w = read_let(s, &mut at)?;
+    } else if eat(s, &mut at, b",\"proj\":{") {
+        tag = T_PROJ;
+        w = read_proj(s, &mut at)?;
+    } else {
+        return Option.None;
+    }
+    if !eat(s, &mut at, b"}") || at != s.len() {
+        return Option.None;
+    }
+    return Option.Some((id, tag, w));
+}
+
+// The number of the expression of a line in another form: {"ie":N,.. or {"bvar":.. / {"const":.. at
+// the end. The caller compares it with what it reads there itself.
+fn line_expr(s: &[u8]) -> Option<u32> {
+    let mut at: usize = 0usize;
+    if eat(s, &mut at, b"{\"ie\":") {
+        return number(s, &mut at);
+    }
+    if !eat(s, &mut at, b"{\"bvar\":") && !eat(s, &mut at, b"{\"const\":") {
+        return Option.None;
+    }
+    if s[s.len() - 1usize] != 125u8 {
+        return Option.None;
+    }
+    at = s.len() - 1usize;
+    while s[at - 1usize] >= 48u8 && s[at - 1usize] <= 57u8 {
+        at = at - 1usize;
+    }
+    if s[at - 1usize] != 58u8 {
+        return Option.None;
+    }
+    return number(s, &mut at);
+}
+
+fn line_name(s: &[u8]) -> Option<u32> {
+    let mut at: usize = 0usize;
+    if !eat(s, &mut at, b"{\"in\":") {
+        return Option.None;
+    }
+    return number(s, &mut at);
+}
+
+// The next expression of the part has the number `id`: they must come one after the other
+fn take_expr(p: &mut Part, id: u32) -> bool {
+    if p.first_expr == arena_ast.NONE_ID {
+        p.first_expr = id;
+    }
+    return id == p.first_expr + (p.terms.len() as% u32);
+}
+
+fn read_line(p: &mut Part, s: &[u8]) -> bool {
+    match read_app(s) {
+        Option.Some((id, f, arg)) => {
+            if !take_expr(p, id) || f >= id || arg >= id {
+                return false;
+            }
+            p.terms.push(Term.{ a: (T_APP <<% TAG_SHIFT) | f, b: arg });
+            return true;
+        }
+        Option.None => {}
+    }
+    match read_wide(s) {
+        Option.Some((id, tag, w)) => { return take_wide(p, id, tag, w); }
+        Option.None => {}
+    }
+    // Both relative to the part for now
+    let start: usize = p.text.len();
+    p.text.extend_from_slice(s);
+    p.text.push(10u8);
+    let known: u32 = p.terms.len() as% u32;
+    match line_expr(s) {
+        Option.Some(id) => {
+            if !take_expr(p, id) {
+                return false;
+            }
+            p.terms.push(Term.{ a: T_LINE <<% TAG_SHIFT, b: 0u32 });
+            p.lines.push(Line.{ start: start, known: known, expr: id });
+            return true;
+        }
+        Option.None => {}
+    }
+    match line_name(s) {
+        Option.Some(id) => {
+            if p.first_name == arena_ast.NONE_ID {
+                p.first_name = id;
+            } else if id != p.next_name {
+                return false;
+            }
+            p.next_name = id + 1u32;
+        }
+        Option.None => {}
+    }
+    p.lines.push(Line.{ start: start, known: known, expr: arena_ast.NONE_ID });
+    return true;
+}
+
+fn take_wide(p: &mut Part, id: u32, tag: u32, w: Wide) -> bool {
+    let last: usize = if tag == T_LET then 3usize else if tag == T_PROJ then 1usize else 2usize;
+    if !take_expr(p, id) {
+        return false;
+    }
+    for i in 0usize..last {
+        if w.parts[i] >= id {
+            return false;
+        }
+    }
+    if p.first_name == arena_ast.NONE_ID {
+        p.names_before = p.names_before.max(w.name + 1u32);
+    } else if w.name >= p.next_name {
+        return false;
+    }
+    p.terms.push(Term.{ a: tag <<% TAG_SHIFT, b: p.wide.len() as% u32 });
+    p.wide.push(w);
+    return true;
+}
+
+fn read_part(data: &[u8], p: &mut Part) {
+    let mut at: usize = p.start;
+    while at < p.end {
+        let end: usize = match (&data[at..p.end]).find_byte(10u8) {
+            Option.Some(k) => at + k,
+            Option.None => p.end,
+        };
+        if end > at && !read_line(p, &data[at..end]) {
+            p.usual = false;
+            return;
+        }
+        at = end + 1usize;
+    }
+}
+
+fn index_new() -> Index {
+    return Index.{
+        usual: false,
+        terms: vec.Vec::<Term>.new(),
+        wide: vec.Vec::<Wide>.new(),
+        lines: vec.Vec::<Line>.new(),
+        text: vec.Vec::<u8>.new(),
+    };
+}
+
+// Of a file in the usual form the index has everything, and `whole` is emptied to give its memory back
+pub fn index_file(whole: &mut vec.Vec<u8>, jobs: usize) -> Index {
+    let mut parts = read_parts(whole.as_slice(), jobs);
+    let usual: bool = parts_fit(parts.as_slice());
+    if usual {
+        *whole = vec.Vec::<u8>.new();
+    }
+    return if usual then join_parts(&mut parts) else index_new();
+}
+
+fn read_parts(data: &[u8], jobs: usize) -> vec.Vec<Part> {
+    let mut parts = vec.Vec::<Part>.new();
+    let want: usize = if jobs > 1usize then jobs * 4usize else 1usize;
+    let mut start: usize = 0usize;
+    for i in 0usize..want {
+        // Up to the end of the line in which the i-th piece ends
+        let mut end: usize = data.len();
+        let near: usize = (data.len() / want) * (i + 1usize);
+        if i + 1usize < want && near < data.len() {
+            end = near.max(start);
+            end = match (&data[end..data.len()]).find_byte(10u8) {
+                Option.Some(k) => end + k + 1usize,
+                Option.None => data.len(),
+            };
+        }
+        parts.push(Part.{
+            start: start, end: end, usual: true,
+            terms: vec.Vec::<Term>.new(), wide: vec.Vec::<Wide>.new(), lines: vec.Vec::<Line>.new(), text: vec.Vec::<u8>.new(),
+            first_expr: arena_ast.NONE_ID, first_name: arena_ast.NONE_ID, next_name: 0u32, names_before: 0u32,
+        });
+        start = end;
+    }
+    if jobs > 1usize {
+        thread.par_for_mut(parts.as_mut_slice(), fn(_i: usize, p: &mut Part) { read_part(data, p); });
+    } else {
+        read_part(data, &mut parts[0usize]);
+    }
+    return parts;
+}
+
+// Whether the numbers go on from part to part without a gap. Name 0 is the anonymous one.
+fn parts_fit(parts: &[Part]) -> bool {
+    let mut n_terms: usize = 0usize;
+    let mut n_names: u32 = 1u32;
+    for i in 0usize..parts.len() {
+        let p = &parts[i];
+        if !p.usual
+            || (p.first_expr != arena_ast.NONE_ID && p.first_expr as usize != n_terms)
+            || (p.first_name != arena_ast.NONE_ID && p.first_name != n_names)
+            || p.names_before > n_names {
+            return false;
+        }
+        if p.first_name != arena_ast.NONE_ID {
+            n_names = p.next_name;
+        }
+        n_terms = n_terms + p.terms.len();
+    }
+    return n_terms < ID_MASK as usize;
+}
+
+// The parts one after the other. Each is emptied when it has been taken over.
+fn join_parts(parts: &mut vec.Vec<Part>) -> Index {
+    let mut ix = index_new();
+    let mut n_terms: usize = 0usize;
+    let mut n_wide: usize = 0usize;
+    let mut n_lines: usize = 0usize;
+    let mut n_text: usize = 0usize;
+    for i in 0usize..parts.len() {
+        n_terms = n_terms + parts[i].terms.len();
+        n_wide = n_wide + parts[i].wide.len();
+        n_lines = n_lines + parts[i].lines.len();
+        n_text = n_text + parts[i].text.len();
+    }
+    ix.terms.reserve(n_terms);
+    ix.wide.reserve(n_wide);
+    ix.lines.reserve(n_lines);
+    ix.text.reserve(n_text);
+    for i in 0usize..parts.len() {
+        let p = &mut parts[i];
+        let text_before: usize = ix.text.len();
+        let terms_before: u32 = ix.terms.len() as% u32;
+        let wide_before: u32 = ix.wide.len() as% u32;
+        for k in 0usize..p.terms.len() {
+            let mut t: Term = p.terms[k];
+            let tag: u32 = t.a >>% TAG_SHIFT;
+            if tag != T_APP && tag != T_LINE {
+                t.b = t.b + wide_before;
+            }
+            ix.terms.push(t);
+        }
+        ix.wide.extend_from_slice(p.wide.as_slice());
+        for k in 0usize..p.lines.len() {
+            let mut l: Line = p.lines[k];
+            l.known = l.known + terms_before;
+            l.start = l.start + text_before;
+            ix.lines.push(l);
+        }
+        ix.text.extend_from_slice(p.text.as_slice());
+        p.terms = vec.Vec::<Term>.new();
+        p.wide = vec.Vec::<Wide>.new();
+        p.lines = vec.Vec::<Line>.new();
+        p.text = vec.Vec::<u8>.new();
+    }
+    ix.usual = true;
+    return ix;
+}
+
+// How many parts expression `id` has, and which: none for one that has a line of its own
+pub fn parts_of(ix: &Index, id: u32) -> (usize, [u32; 3]) {
+    let t: Term = ix.terms[id as usize];
+    let tag: u32 = t.a >>% TAG_SHIFT;
+    if tag == T_APP {
+        return (2usize, [t.a & ID_MASK, t.b, 0u32]);
+    }
+    if tag == T_LINE {
+        return (0usize, [0u32, 0u32, 0u32]);
+    }
+    let n: usize = if tag == T_LET then 3usize else if tag == T_PROJ then 1usize else 2usize;
+    return (n, ix.wide[t.b as usize].parts);
+}
+
+// Expression `id` in the environment, from its parts there
+pub fn make_term(env: &mut arena_ast.Env, ix: &Index, names: &[u32], id: u32, made: &[u32; 3]) -> Option<u32> {
+    let t: Term = ix.terms[id as usize];
+    let tag: u32 = t.a >>% TAG_SHIFT;
+    if tag == T_APP {
+        return Option.Some(arena_ast.ex_app(env, made[0usize], made[1usize]));
+    }
+    if tag == T_LINE {
+        return Option.None;
+    }
+    let w: Wide = ix.wide[t.b as usize];
+    if w.name as usize >= names.len() || names[w.name as usize] == arena_ast.NONE_ID {
+        return Option.None;
+    }
+    let name: u32 = names[w.name as usize];
+    if tag == T_LAM {
+        return Option.Some(arena_ast.ex_lam(env, name, w.info, made[0usize], made[1usize]));
+    }
+    if tag == T_FORALL {
+        return Option.Some(arena_ast.ex_forall(env, name, w.info, made[0usize], made[1usize]));
+    }
+    if tag == T_LET {
+        return Option.Some(arena_ast.ex_let(env, name, made[0usize], made[1usize], made[2usize], w.info == 1u32));
+    }
+    return Option.Some(arena_ast.ex_proj(env, name, w.info, made[0usize]));
+}
+
+// From numbers of the file to expressions, for one check: open addressing, at most half full
+pub struct IdMap {
+    slots: vec.Vec<u64>,
+    used: vec.Vec<u32>,
+}
+
+const EMPTY: u64 = 0xFFFFFFFFFFFFFFFFu64;
+
+pub fn id_map_new() -> IdMap {
+    return IdMap.{ slots: vec.Vec::<u64>.filled(1024usize, EMPTY), used: vec.Vec::<u32>.new() };
+}
+
+fn id_map_at(slots: &[u64], id: u32) -> usize {
+    let mask: usize = slots.len() - 1usize;
+    let mut at: usize = (id *% 0x9e3779b1u32) as usize & mask;
+    while slots[at] != EMPTY && (slots[at] >>% 32u64) != id as u64 {
+        at = (at + 1usize) & mask;
+    }
+    return at;
+}
+
+pub fn id_map_get(m: &IdMap, id: u32) -> Option<u32> {
+    let v: u64 = m.slots[id_map_at(m.slots.as_slice(), id)];
+    return if v == EMPTY then Option.None else Option.Some(v as% u32);
+}
+
+pub fn id_map_set(m: &mut IdMap, id: u32, e: u32) {
+    if (m.used.len() + 1usize) * 2usize > m.slots.len() {
+        let mut slots = vec.Vec::<u64>.filled(m.slots.len() * 2usize, EMPTY);
+        for i in 0usize..m.used.len() {
+            let v: u64 = m.slots[m.used[i] as usize];
+            let at: usize = id_map_at(slots.as_slice(), (v >>% 32u64) as% u32);
+            slots[at] = v;
+            m.used[i] = at as% u32;
+        }
+        m.slots = slots;
+    }
+    let at: usize = id_map_at(m.slots.as_slice(), id);
+    if m.slots[at] == EMPTY {
+        m.used.push(at as% u32);
+    }
+    m.slots[at] = ((id as u64) <<% 32u64) | (e as u64);
+}
+
+pub fn id_map_clear(m: &mut IdMap) {
+    for i in 0usize..m.used.len() {
+        m.slots[m.used[i] as usize] = EMPTY;
+    }
+    m.used.truncate(0usize);
+}

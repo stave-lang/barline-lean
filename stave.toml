@@ -1,0 +1,7 @@
+name = "barline_lean"
+version = "0.1.0"
+kind = "bin"
+
+# The kernel recurses as deep as proofs nest: `x - 2048` alone unfolds 2048 levels
+[run]
+stack = "512MiB"

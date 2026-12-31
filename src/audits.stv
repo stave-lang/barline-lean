@@ -1,0 +1,2801 @@
+// The audits that tools for Stave run over finished proofs.
+//
+// Each of them is a Lean file whose `run_cmd` holds a program. barline has no interpreter for such programs. It knows
+// four by heart (`src/audits/*.lean`) and does by itself what they do: `find_program` compares a file with them line by
+// line, and only comments, blank lines, the imports, the lists of names and the number of theorems may differ. Any
+// other `run_cmd` is an error (`eval_meta.execute_run_cmd`): an audit that somebody made stricter must not pass because
+// a weaker one ran in its place.
+
+import std.io;
+import std.path;
+import std.vec;
+import arena_ast;
+import axioms;
+import bignat;
+import bytes_util;
+import delab;
+import eval_meta;
+import frontend;
+import lkernel;
+import olean_io;
+import tactics;
+import unify_elab;
+
+static AXIOMS: &[u8] = embed_bytes("audits/axioms.lean");
+static AXIOMS_PROVED: &[u8] = embed_bytes("audits/axioms_proved.lean");
+static CLAIMS: &[u8] = embed_bytes("audits/claims.lean");
+static LINKS: &[u8] = embed_bytes("audits/links.lean");
+
+pub const AUDIT_AXIOMS: u32 = 0u32;
+pub const AUDIT_CLAIMS: u32 = 1u32;
+pub const AUDIT_LINKS: u32 = 2u32;
+
+// ``x (`full`: a constant that must exist) or `x
+struct RawName {
+    text: vec.Vec<u8>,
+    full: bool,
+    line: u32,
+    col: u32,
+}
+
+struct NameList {
+    def: vec.Vec<u8>,
+    names: vec.Vec<RawName>,
+}
+
+pub struct Program {
+    pub kind: u32,
+    lists: vec.Vec<NameList>,
+    min_theorems: bignat.BigNat,
+    // Line of the `run_cmd`: Lean reports there
+    run_line: u32,
+    // What is left to compile: the imports, and for the audit of the axioms its lists. Lines keep their numbers.
+    pub rest: vec.Vec<u8>,
+}
+
+// ===========================================================================
+// 1. Is the file one of the known programs?
+// ===========================================================================
+
+struct Line {
+    text: vec.Vec<u8>,
+    no: u32,
+}
+
+fn is_command_start(s: &[u8]) -> bool {
+    return bytes_util.bytes_starts_with(s, b"def ") || bytes_util.bytes_starts_with(s, b"partial def ")
+        || bytes_util.bytes_starts_with(s, b"unsafe def ") || bytes_util.bytes_starts_with(s, b"structure ");
+}
+
+// The lines of a file without comments, blank lines and blanks at the end. What is taken out becomes blanks, so that
+// the columns stay: they mean something in a `do` block. A documentation comment may only stand before a definition;
+// elsewhere a mark takes its place, which no known program has. Text inside of strings is never touched, and what this
+// function reads wrongly (a raw string, `'"'`) stays in the lines and differs from every known program.
+fn code_lines(src: &[u8]) -> vec.Vec<Line> {
+    let mut out = vec.Vec::<Line>.new();
+    let mut cur = vec.Vec::<u8>.new();
+    let mut no: u32 = 1u32;
+    let mut i: usize = 0usize;
+    let mut in_str: bool = false;
+    let mut doc_open: bool = false;
+    while i <= src.len() {
+        if i == src.len() || src[i] == 10u8 {
+            let mut end: usize = cur.len();
+            while end > 0usize && (cur[end - 1usize] == 32u8 || cur[end - 1usize] == 13u8) {
+                end = end - 1usize;
+            }
+            cur.truncate(end);
+            if cur.len() > 0usize {
+                if doc_open && !is_command_start(cur.as_slice()) {
+                    out.push(Line.{ text: bytes_util.clone_bytes(b"/--"), no: no });
+                }
+                doc_open = false;
+                out.push(Line.{ text: cur, no: no });
+                cur = vec.Vec::<u8>.new();
+            }
+            no = no + 1u32;
+            i = i + 1usize;
+            continue;
+        }
+        let c: u8 = src[i];
+        let c2: u8 = if i + 1usize < src.len() then src[i + 1usize] else 0u8;
+        if in_str {
+            cur.push(c);
+            if c == 92u8 && c2 != 0u8 && c2 != 10u8 {
+                cur.push(c2);
+                i = i + 1usize;
+            } else if c == 34u8 {
+                in_str = false;
+            }
+            i = i + 1usize;
+            continue;
+        }
+        if c == 34u8 {
+            in_str = true;
+            cur.push(c);
+            i = i + 1usize;
+            continue;
+        }
+        if c == 45u8 && c2 == 45u8 {
+            while i < src.len() && src[i] != 10u8 {
+                i = i + 1usize;
+            }
+            continue;
+        }
+        if c == 47u8 && c2 == 45u8 {
+            let c3: u8 = if i + 2usize < src.len() then src[i + 2usize] else 0u8;
+            let c4: u8 = if i + 3usize < src.len() then src[i + 3usize] else 0u8;
+            // `/--` and `/-!` are commands or parts of commands, `/--/` is not
+            if (c3 == 45u8 && c4 != 47u8) || c3 == 33u8 {
+                if cur.len() > 0usize || doc_open {
+                    cur.extend_from_slice(b"/--");
+                }
+                doc_open = true;
+            }
+            let mut depth: u32 = 1u32;
+            cur.extend_from_slice(b"  ");
+            i = i + 2usize;
+            while i < src.len() && depth > 0u32 {
+                if src[i] == 45u8 && i + 1usize < src.len() && src[i + 1usize] == 47u8 {
+                    depth = depth - 1u32;
+                    cur.extend_from_slice(b"  ");
+                    i = i + 2usize;
+                } else if src[i] == 47u8 && i + 1usize < src.len() && src[i + 1usize] == 45u8 {
+                    depth = depth + 1u32;
+                    cur.extend_from_slice(b"  ");
+                    i = i + 2usize;
+                } else if src[i] == 10u8 {
+                    // Code before a comment of several lines stays a line of its own
+                    let mut end: usize = cur.len();
+                    while end > 0usize && cur[end - 1usize] == 32u8 {
+                        end = end - 1usize;
+                    }
+                    cur.truncate(end);
+                    if cur.len() > 0usize {
+                        out.push(Line.{ text: cur, no: no });
+                        cur = vec.Vec::<u8>.new();
+                    }
+                    no = no + 1u32;
+                    i = i + 1usize;
+                } else {
+                    // One blank for each character, not for each byte
+                    if (src[i] & 0xC0u8) != 0x80u8 {
+                        cur.push(32u8);
+                    }
+                    i = i + 1usize;
+                }
+            }
+            if depth > 0u32 {
+                cur.extend_from_slice(b"/-");
+            }
+            continue;
+        }
+        cur.push(c);
+        i = i + 1usize;
+    }
+    return out;
+}
+
+fn is_letter_like(c: u32) -> bool {
+    return (c >= 0x3B1u32 && c <= 0x3C9u32 && c != 0x3BBu32) || (c >= 0x391u32 && c <= 0x3A9u32 && c != 0x3A0u32 && c != 0x3A3u32)
+        || (c >= 0x3CAu32 && c <= 0x3FBu32) || (c >= 0x1F00u32 && c <= 0x1FFEu32) || (c >= 0x2100u32 && c <= 0x214Fu32);
+}
+
+fn is_subscript(c: u32) -> bool {
+    return (c >= 0x2080u32 && c <= 0x2089u32) || (c >= 0x2090u32 && c <= 0x209Cu32) || (c >= 0x1D62u32 && c <= 0x1D6Au32);
+}
+
+// Length of the identifier at `at`, its parts joined by dots; 0 if there is none
+fn ident_len(s: &[u8], at: usize) -> usize {
+    let mut i: usize = at;
+    loop {
+        let start: usize = i;
+        while i < s.len() {
+            let c: u8 = s[i];
+            let mut cp: u32 = c as u32;
+            let mut n: usize = 1usize;
+            if c >= 0xC0u8 {
+                n = if c >= 0xF0u8 then 4usize else if c >= 0xE0u8 then 3usize else 2usize;
+                if i + n > s.len() {
+                    return 0usize;
+                }
+                cp = (c as u32) & (if n == 4usize then 7u32 else if n == 3usize then 15u32 else 31u32);
+                for k in 1usize..n {
+                    cp = (cp <<% 6u32) | ((s[i + k] as u32) & 63u32);
+                }
+            }
+            let letter: bool = (cp >= 65u32 && cp <= 90u32) || (cp >= 97u32 && cp <= 122u32) || cp == 95u32 || is_letter_like(cp);
+            let more: bool = (cp >= 48u32 && cp <= 57u32) || cp == 39u32 || cp == 33u32 || cp == 63u32 || is_subscript(cp);
+            if !letter && !(more && i > start) {
+                break;
+            }
+            i = i + n;
+        }
+        if i == start {
+            return 0usize;
+        }
+        if i + 1usize < s.len() && s[i] == 46u8 {
+            i = i + 1usize;
+            continue;
+        }
+        return i - at;
+    }
+}
+
+struct Cursor {
+    // Index of the line, and the place in it
+    line: usize,
+    at: usize,
+}
+
+fn skip_blanks(ls: &[Line], c: &mut Cursor) {
+    while c.line < ls.len() {
+        if c.at >= ls[c.line].text.len() {
+            c.line = c.line + 1usize;
+            c.at = 0usize;
+            continue;
+        }
+        if ls[c.line].text[c.at] != 32u8 {
+            return;
+        }
+        c.at = c.at + 1usize;
+    }
+}
+
+// The names up to `]`, which must end its line
+fn read_names(ls: &[Line], c: &mut Cursor) -> Option<vec.Vec<RawName>> {
+    let mut out = vec.Vec::<RawName>.new();
+    loop {
+        skip_blanks(ls, c);
+        if c.line >= ls.len() {
+            return Option.None;
+        }
+        let t: &[u8] = ls[c.line].text.as_slice();
+        if t[c.at] == 93u8 {
+            if c.at + 1usize != t.len() {
+                return Option.None;
+            }
+            c.line = c.line + 1usize;
+            c.at = 0usize;
+            return Option.Some(out);
+        }
+        if t[c.at] != 96u8 {
+            return Option.None;
+        }
+        let col: usize = c.at;
+        let full: bool = c.at + 1usize < t.len() && t[c.at + 1usize] == 96u8;
+        let start: usize = c.at + (if full then 2usize else 1usize);
+        let n: usize = ident_len(t, start);
+        if n == 0usize {
+            return Option.None;
+        }
+        out.push(RawName.{
+            text: bytes_util.clone_bytes(&t[start..start + n]),
+            full: full,
+            line: ls[c.line].no,
+            col: col as% u32,
+        });
+        c.at = start + n;
+        skip_blanks(ls, c);
+        if c.line >= ls.len() {
+            return Option.None;
+        }
+        let sep: u8 = ls[c.line].text[c.at];
+        if sep == 44u8 {
+            c.at = c.at + 1usize;
+        } else if sep != 93u8 {
+            return Option.None;
+        }
+    }
+}
+
+fn is_import(s: &[u8]) -> bool {
+    if !bytes_util.bytes_starts_with(s, b"import ") {
+        return false;
+    }
+    let n: usize = ident_len(s, 7usize);
+    return n > 0usize && 7usize + n == s.len();
+}
+
+fn find_text(s: &[u8], pat: &[u8]) -> Option<usize> {
+    let mut i: usize = 0usize;
+    while i + pat.len() <= s.len() {
+        if bytes_util.bytes_starts_with(&s[i..s.len()], pat) {
+            return Option.Some(i);
+        }
+        i = i + 1usize;
+    }
+    return Option.None;
+}
+
+struct Match {
+    program: Option<Program>,
+    // How many lines are as in the known program, and the first that is not
+    same: usize,
+    line: u32,
+}
+
+fn differs(ls: &[Line], at: usize) -> Match {
+    let last: u32 = if ls.len() == 0usize then 1u32 else ls[ls.len() - 1usize].no;
+    return Match.{ program: Option.None, same: at, line: if at < ls.len() then ls[at].no else last };
+}
+
+fn match_program(kind: u32, known: &[u8], ls: &[Line]) -> Match {
+    let ks = code_lines(known);
+    let mut lists = vec.Vec::<NameList>.new();
+    let mut min_theorems = bignat.bn_zero();
+    let mut run_line: u32 = 0u32;
+    let mut keep = vec.Vec::<(u32, u32)>.new();
+    // The imports come first. Those of the known program must be there; the others are the proofs to look at.
+    let mut c = Cursor.{ line: 0usize, at: 0usize };
+    while c.line < ls.len() && is_import(ls[c.line].text.as_slice()) {
+        keep.push((ls[c.line].no, ls[c.line].no));
+        c.line = c.line + 1usize;
+    }
+    let n_imports: usize = c.line;
+    let mut k: usize = 0usize;
+    while k < ks.len() {
+        let want: &[u8] = ks[k].text.as_slice();
+        if is_import(want) || bytes_util.bytes_eq(want, b"__IMPORTS__") {
+            if is_import(want) && (kind != AUDIT_AXIOMS || bytes_util.bytes_eq(want, b"import Lean.Elab.Command")) {
+                let mut there: bool = false;
+                for i in 0usize..n_imports {
+                    if bytes_util.bytes_eq(ls[i].text.as_slice(), want) {
+                        there = true;
+                    }
+                }
+                if !there {
+                    return differs(ls, 0usize);
+                }
+            }
+            k = k + 1usize;
+            continue;
+        }
+        if c.line >= ls.len() {
+            return differs(ls, c.line);
+        }
+        let have: &[u8] = ls[c.line].text.as_slice();
+        let from_line: u32 = ls[c.line].no;
+        let at_line: usize = c.line;
+        // Only definitions: the fields of `structure Seen` are lists too, and their start values are part of the program
+        let list_at = if bytes_util.bytes_starts_with(want, b"def ") then find_text(want, b" : List Name := [") else Option.None;
+        match list_at {
+            Option.Some(p) => {
+                let head: usize = p + 17usize;
+                if !bytes_util.bytes_starts_with(have, &want[0usize..head]) {
+                    return differs(ls, c.line);
+                }
+                c.at = head;
+                let Option.Some(names) = read_names(ls, &mut c) else {
+                    return differs(ls, at_line);
+                };
+                lists.push(NameList.{ def: bytes_util.clone_bytes(&want[4usize..p]), names: names });
+                keep.push((from_line, ls[c.line - 1usize].no));
+                // Over the names of the known program
+                while k < ks.len() && !bytes_util.bytes_ends_with(ks[k].text.as_slice(), b"]") {
+                    k = k + 1usize;
+                }
+                k = k + 1usize;
+                continue;
+            }
+            Option.None => {}
+        }
+        match find_text(want, b"__MIN_THEOREMS__") {
+            Option.Some(p) => {
+                if !bytes_util.bytes_starts_with(have, &want[0usize..p]) || have.len() == p {
+                    return differs(ls, c.line);
+                }
+                let mut v = bignat.bn_zero();
+                for i in p..have.len() {
+                    if have[i] < 48u8 || have[i] > 57u8 {
+                        return differs(ls, c.line);
+                    }
+                    v = bignat.bn_add(&bignat.bn_mul(&v, &bignat.bn_from_u64(10u64)), &bignat.bn_from_u64((have[i] - 48u8) as u64));
+                }
+                min_theorems = v;
+                keep.push((from_line, from_line));
+                c.line = c.line + 1usize;
+                k = k + 1usize;
+                continue;
+            }
+            Option.None => {}
+        }
+        if !bytes_util.bytes_eq(have, want) {
+            return differs(ls, c.line);
+        }
+        if bytes_util.bytes_starts_with(want, b"run_cmd") {
+            run_line = from_line;
+        }
+        if bytes_util.bytes_starts_with(want, b"open ") || bytes_util.bytes_starts_with(want, b"namespace ") || bytes_util.bytes_starts_with(want, b"end ") {
+            keep.push((from_line, from_line));
+        }
+        c.line = c.line + 1usize;
+        k = k + 1usize;
+    }
+    if c.line < ls.len() {
+        return differs(ls, c.line);
+    }
+    // The file with nothing but the lines to keep; the audits that only print need no more than the imports
+    let mut rest = vec.Vec::<u8>.new();
+    let mut no: u32 = 1u32;
+    let mut j: usize = 0usize;
+    for i in 0usize..ls.len() {
+        while j < keep.len() && keep[j].1 < ls[i].no {
+            j = j + 1usize;
+        }
+        if j < keep.len() && keep[j].0 <= ls[i].no && (kind == AUDIT_AXIOMS || j < n_imports) {
+            while no < ls[i].no {
+                rest.push(10u8);
+                no = no + 1u32;
+            }
+            rest.extend_from_slice(ls[i].text.as_slice());
+        }
+    }
+    rest.push(10u8);
+    return Match.{
+        program: Option.Some(Program.{ kind: kind, lists: lists, min_theorems: min_theorems, run_line: run_line, rest: rest }),
+        same: ls.len(),
+        line: 0u32,
+    };
+}
+
+// The program of a file with a `run_cmd`. An error says where the file leaves the known program that is closest.
+pub fn find_program(src: &[u8]) -> Result<Program, (u32, vec.Vec<u8>)> {
+    let ls = code_lines(src);
+    let known: [(u32, &[u8], &[u8]); 4] = [
+        (AUDIT_AXIOMS, AXIOMS, b"the audit of the axioms"),
+        (AUDIT_AXIOMS, AXIOMS_PROVED, b"the audit of the axioms"),
+        (AUDIT_CLAIMS, CLAIMS, b"the audit of the claims"),
+        (AUDIT_LINKS, LINKS, b"the audit of the links"),
+    ];
+    let mut best: usize = 0usize;
+    let mut best_line: u32 = 0u32;
+    let mut best_of: usize = 0usize;
+    for i in 0usize..known.len() {
+        let m = match_program(known[i].0, known[i].1, ls.as_slice());
+        let Match.{ program, same, line } = m;
+        match program {
+            Option.Some(p) => { return Result.Ok(p); }
+            Option.None => {}
+        }
+        if same > best {
+            best = same;
+            best_line = line;
+            best_of = i;
+        }
+    }
+    let mut msg = bytes_util.clone_bytes(eval_meta.RUN_CMD_REFUSED);
+    // Imports and `open Lean` say nothing
+    let mut head: usize = 0usize;
+    while head < ls.len() && !bytes_util.bytes_starts_with(ls[head].text.as_slice(), b"namespace ") {
+        head = head + 1usize;
+    }
+    if best > head {
+        msg.extend_from_slice(b". The file begins like ");
+        msg.extend_from_slice(known[best_of].2);
+        msg.extend_from_slice(b", but line ");
+        bytes_util.push_u32_dec(&mut msg, best_line);
+        msg.extend_from_slice(b" differs from it");
+    }
+    return Result.Err((run_cmd_line(ls.as_slice()), msg));
+}
+
+fn run_cmd_line(ls: &[Line]) -> u32 {
+    for i in 0usize..ls.len() {
+        if starts_run_cmd(ls[i].text.as_slice()) {
+            return ls[i].no;
+        }
+    }
+    return 1u32;
+}
+
+fn starts_run_cmd(s: &[u8]) -> bool {
+    return bytes_util.bytes_starts_with(s, b"run_cmd") && (s.len() == 7usize || s[7usize] == 32u8);
+}
+
+pub fn has_run_cmd(src: &[u8]) -> bool {
+    let ls = code_lines(src);
+    for i in 0usize..ls.len() {
+        if starts_run_cmd(ls[i].text.as_slice()) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// ===========================================================================
+// 2. The environment as the programs see it
+// ===========================================================================
+
+const NONE: u32 = arena_ast.NONE_ID;
+
+struct Audit {
+    file: vec.Vec<u8>,
+    line: u32,
+    // Modules in the order of `header.moduleNames`: a module stands after its imports
+    order: vec.Vec<u32>,
+}
+
+fn is_name(env: &arena_ast.Env, nm: u32, s: &[u8]) -> bool {
+    return bytes_util.bytes_eq(arena_ast.name_to_string(env, nm).as_slice(), s);
+}
+
+rec fn visit_module(env: &arena_ast.Env, m: u32, done: &mut vec.Vec<bool>, out: &mut vec.Vec<u32>) {
+    if (m as usize) >= done.len() || done[m as usize] {
+        return;
+    }
+    done[m as usize] = true;
+    for i in 0usize..env.modules[m as usize].imports.len() {
+        visit_module(env, env.modules[m as usize].imports[i], done, out);
+    }
+    out.push(m);
+}
+
+fn module_order(env: &arena_ast.Env, imports: &[u32]) -> vec.Vec<u32> {
+    let mut out = vec.Vec::<u32>.new();
+    let mut done = vec.Vec::<bool>.filled(env.modules.len(), false);
+    for i in 0usize..imports.len() {
+        match arena_ast.env_find_module(env, imports[i]) {
+            Option.Some(m) => { visit_module(env, m, &mut done, &mut out); }
+            Option.None => {}
+        }
+    }
+    return out;
+}
+
+// `open Lean`, and in the other two programs `open Lean Meta Elab Command Term`
+static OPENED: [&[u8]; 5] = [b"Lean.", b"Lean.Meta.", b"Lean.Elab.", b"Lean.Elab.Command.", b"Lean.Elab.Term."];
+
+// The names of a list. ``x is looked up as Lean does it: in the namespaces around and as it is, then in the opened ones.
+fn resolve(env: &mut arena_ast.Env, p: &Program, def: &[u8], file: &[u8], diags: &mut vec.Vec<eval_meta.DiagMsg>) -> Option<vec.Vec<u32>> {
+    let mut out = vec.Vec::<u32>.new();
+    for i in 0usize..p.lists.len() {
+        if !bytes_util.bytes_eq(p.lists[i].def.as_slice(), def) {
+            continue;
+        }
+        for j in 0usize..p.lists[i].names.len() {
+            let raw = &p.lists[i].names[j];
+            let nm: u32 = arena_ast.parse_dotted_name(env, raw.text.as_slice());
+            if !raw.full {
+                out.push(nm);
+                continue;
+            }
+            let mut found = vec.Vec::<u32>.new();
+            let mut full = bytes_util.clone_bytes(if p.kind == AUDIT_AXIOMS then b"Axioms." else if p.kind == AUDIT_CLAIMS then b"PddClaims." else b"SeLinks.");
+            full.extend_from_slice(raw.text.as_slice());
+            let own: u32 = arena_ast.parse_dotted_name(env, full.as_slice());
+            if axioms.find(env, own).is_some() {
+                found.push(own);
+            } else {
+                if axioms.find(env, nm).is_some() {
+                    found.push(nm);
+                }
+                for k in 0usize..OPENED.len() {
+                    if p.kind == AUDIT_AXIOMS && k > 0usize {
+                        break;
+                    }
+                    let mut o = bytes_util.clone_bytes(OPENED[k]);
+                    o.extend_from_slice(raw.text.as_slice());
+                    let on: u32 = arena_ast.parse_dotted_name(env, o.as_slice());
+                    if axioms.find(env, on).is_some() {
+                        found.push(on);
+                    }
+                }
+            }
+            if found.len() != 1usize {
+                let mut m = bytes_util.clone_bytes(if found.len() == 0usize then b"Unknown constant `" else b"ambiguous identifier `");
+                m.extend_from_slice(raw.text.as_slice());
+                m.push(96u8);
+                diags.push(eval_meta.mk_diag(file, raw.line, raw.col + 2u32, 2u32, m));
+                return Option.None;
+            }
+            out.push(found[0usize]);
+        }
+        return Option.Some(out);
+    }
+    return Option.Some(out);
+}
+
+// Lean's `Name.isInternalDetail`
+fn is_internal_detail(env: &arena_ast.Env, nm: u32) -> bool {
+    if nm == 0u32 {
+        return false;
+    }
+    if env.names[nm as usize].kind == arena_ast.NK_NUM {
+        return true;
+    }
+    let s: &[u8] = env.strings[env.names[nm as usize].str_idx as usize].as_slice();
+    if s.len() > 0usize && s[0usize] == 95u8 {
+        return true;
+    }
+    let starts: [&[u8]; 4] = [b"eq_", b"match_", b"proof_", b"omega_"];
+    for i in 0usize..starts.len() {
+        if bytes_util.bytes_starts_with(s, starts[i]) {
+            let mut only: bool = true;
+            for j in starts[i].len()..s.len() {
+                if s[j] != 95u8 && (s[j] < 48u8 || s[j] > 57u8) {
+                    only = false;
+                }
+            }
+            if only {
+                return true;
+            }
+        }
+    }
+    let mut cur: u32 = env.names[nm as usize].parent;
+    while cur != 0u32 {
+        if env.names[cur as usize].kind == arena_ast.NK_NUM {
+            return true;
+        }
+        let t: &[u8] = env.strings[env.names[cur as usize].str_idx as usize].as_slice();
+        if t.len() > 0usize && t[0usize] == 95u8 {
+            return true;
+        }
+        cur = env.names[cur as usize].parent;
+    }
+    return false;
+}
+
+// Lean's `isProjectionFn`: `S.f` with `f` a field of the structure `S`, defined as that projection
+fn is_projection_fn(env: &mut arena_ast.Env, nm: u32) -> bool {
+    let s: u32 = env.names[nm as usize].parent;
+    if s == 0u32 {
+        return false;
+    }
+    let Option.Some(si) = axioms.find(env, s) else {
+        return false;
+    };
+    if env.decls[si].kind != arena_ast.DK_IND || env.decls[si].ctors.len() != 1usize {
+        return false;
+    }
+    let Option.Some(di) = axioms.find(env, nm) else {
+        return false;
+    };
+    let mut v: u32 = env.decls[di].value;
+    if v == NONE {
+        return false;
+    }
+    while arena_ast.node(env, v).kind == arena_ast.EK_LAM {
+        v = arena_ast.node(env, v).c;
+    }
+    if arena_ast.node(env, v).kind != arena_ast.EK_PROJ || arena_ast.node(env, v).a != s
+        || arena_ast.node(env, arena_ast.node(env, v).c).kind != arena_ast.EK_BVAR {
+        return false;
+    }
+    let idx: u32 = arena_ast.node(env, v).b;
+    let ctor: u32 = env.decls[si].ctors[0usize];
+    let np: u32 = env.decls[si].num_params;
+    let Option.Some(ci) = axioms.find(env, ctor) else {
+        return false;
+    };
+    let mut ty: u32 = env.decls[ci].ty;
+    let mut i: u32 = 0u32;
+    while arena_ast.node(env, ty).kind == arena_ast.EK_FORALL {
+        if i == np + idx {
+            return bytes_util.bytes_eq(
+                arena_ast.name_last_str(env, arena_ast.node(env, ty).a).as_slice(),
+                arena_ast.name_last_str(env, nm).as_slice(),
+            );
+        }
+        ty = arena_ast.node(env, ty).c;
+        i = i + 1u32;
+    }
+    return false;
+}
+
+fn mentions(env: &mut arena_ast.Env, e: u32, names: &[u32]) -> bool {
+    let mut cs = vec.Vec::<u32>.new();
+    axioms.consts_of(env, e, &mut cs);
+    for i in 0usize..cs.len() {
+        if axioms.has(names, cs[i]) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// The theorems of a module in the order of its file
+fn theorems_of(env: &mut arena_ast.Env, m: u32) -> vec.Vec<u32> {
+    olean_io.env_materialize_module(env, m);
+    // Also what only its private part has: a file with `module` does not export its private theorems
+    let names = olean_io.module_all_const_names(env, m as usize);
+    let mut out = vec.Vec::<u32>.new();
+    // The reader may list a constant again when it is looked at for the first time
+    let mut seen = vec.Vec::<bool>.filled(env.names.len(), false);
+    for i in 0usize..names.len() {
+        if seen[names[i] as usize] {
+            continue;
+        }
+        seen[names[i] as usize] = true;
+        match axioms.find(env, names[i]) {
+            Option.Some(di) => {
+                if env.decls[di].kind == arena_ast.DK_THM {
+                    out.push(names[i]);
+                }
+            }
+            Option.None => {}
+        }
+    }
+    return out;
+}
+
+// ===========================================================================
+// 3. `Axioms.lean`
+// ===========================================================================
+
+struct Seen {
+    // By name
+    names: vec.Vec<bool>,
+    // The newest first in Lean; here last
+    axioms: vec.Vec<u32>,
+    hidden: vec.Vec<u32>,
+}
+
+// `info.getUsedConstantsAsSet`: type and value, else the constructors, the constant itself, or the types of a recursor
+fn used_constants(env: &mut arena_ast.Env, di: usize) -> vec.Vec<u32> {
+    let mut out = vec.Vec::<u32>.new();
+    let k: u32 = env.decls[di].kind;
+    let ty: u32 = env.decls[di].ty;
+    let val: u32 = env.decls[di].value;
+    axioms.consts_of(env, ty, &mut out);
+    if k == arena_ast.DK_DEF || k == arena_ast.DK_THM || k == arena_ast.DK_OPAQUE {
+        axioms.consts_of(env, val, &mut out);
+    } else if k == arena_ast.DK_IND {
+        out.extend_from_slice(env.decls[di].ctors.as_slice());
+    } else if k == arena_ast.DK_CTOR {
+        out.push(env.decls[di].name);
+    } else if k == arena_ast.DK_REC {
+        out.extend_from_slice(env.decls[di].all_names.as_slice());
+    }
+    axioms.sort_set(env, &mut out, true);
+    return out;
+}
+
+fn root_of_module(env: &arena_ast.Env, di: usize) -> u32 {
+    let mi: u32 = env.decl_mod_idx[di];
+    if mi == NONE || (mi as usize) >= env.modules.len() {
+        return 0u32;
+    }
+    return arena_ast.name_root(env, env.modules[mi as usize].name);
+}
+
+fn follow(env: &mut arena_ast.Env, start: &[u32], libraries: &[u32]) -> Seen {
+    let mut s = Seen.{ names: vec.Vec::<bool>.new(), axioms: vec.Vec::<u32>.new(), hidden: vec.Vec::<u32>.new() };
+    let mut fuel: u32 = 10_000_000u32;
+    let mut stack = vec.Vec::<u32>.new();
+    let mut i: usize = start.len();
+    while i > 0usize {
+        i = i - 1usize;
+        stack.push(start[i]);
+    }
+    loop {
+        if fuel == 0u32 {
+            s.hidden.push(arena_ast.name_str(env, 0u32, b"fuel"));
+            return s;
+        }
+        let Option.Some(c) = stack.pop() else {
+            return s;
+        };
+        fuel = fuel - 1u32;
+        while s.names.len() <= (c as usize) {
+            s.names.push(false);
+        }
+        if s.names[c as usize] {
+            continue;
+        }
+        s.names[c as usize] = true;
+        let Option.Some(di) = axioms.find(env, c) else {
+            s.hidden.push(c);
+            continue;
+        };
+        let k: u32 = env.decls[di].kind;
+        if k == arena_ast.DK_AXIOM {
+            s.axioms.push(c);
+        } else if k == arena_ast.DK_OPAQUE && axioms.has(libraries, root_of_module(env, di)) {
+            s.hidden.push(c);
+        }
+        let more = used_constants(env, di);
+        let mut j: usize = more.len();
+        while j > 0usize {
+            j = j - 1usize;
+            stack.push(more[j]);
+        }
+    }
+}
+
+fn is_theorem(env: &mut arena_ast.Env, c: u32) -> bool {
+    return match axioms.find(env, c) {
+        Option.Some(di) => env.decls[di].kind == arena_ast.DK_THM,
+        Option.None => false,
+    };
+}
+
+fn is_written(env: &mut arena_ast.Env, c: u32) -> bool {
+    if is_internal_detail(env, c) || is_projection_fn(env, c) {
+        return false;
+    }
+    let Option.Some(di) = axioms.find(env, c) else {
+        return false;
+    };
+    return di < env.decl_ranges.len() && env.decl_ranges[di].has_range;
+}
+
+fn names_newest_first(env: &arena_ast.Env, xs: &[u32]) -> vec.Vec<vec.Vec<u8>> {
+    let mut out = vec.Vec::<vec.Vec<u8>>.new();
+    let mut i: usize = xs.len();
+    while i > 0usize {
+        i = i - 1usize;
+        out.push(axioms.name_text(env, xs[i]));
+    }
+    return out;
+}
+
+fn run_axioms(env: &mut arena_ast.Env, a: &Audit, p: &Program, diags: &mut vec.Vec<eval_meta.DiagMsg>) -> bool {
+    let Option.Some(allowed) = resolve(env, p, b"allowed", a.file.as_slice(), diags) else {
+        return false;
+    };
+    let Option.Some(libraries) = resolve(env, p, b"libraries", a.file.as_slice(), diags) else {
+        return false;
+    };
+    let Option.Some(proved) = resolve(env, p, b"proved", a.file.as_slice(), diags) else {
+        return false;
+    };
+    let mut l = axioms.Layout.{ text: vec.Vec::<u8>.new(), col: 0usize };
+    let mut all = vec.Vec::<u32>.new();
+    let mut count = vec.Vec::<u64>.filled(libraries.len(), 0u64);
+    for i in 0usize..a.order.len() {
+        let mn: u32 = env.modules[a.order[i] as usize].name;
+        let root: u32 = arena_ast.name_root(env, mn);
+        if !axioms.has(libraries.as_slice(), root) {
+            continue;
+        }
+        let ts = theorems_of(env, a.order[i]);
+        for j in 0usize..ts.len() {
+            all.push(ts[j]);
+            if is_written(env, ts[j]) {
+                for k in 0usize..libraries.len() {
+                    if libraries[k] == root {
+                        count[k] = count[k] + 1u64;
+                    }
+                }
+            }
+        }
+    }
+    for i in 0usize..proved.len() {
+        if !is_theorem(env, proved[i]) {
+            let nm = axioms.name_text(env, proved[i]);
+            axioms.put(&mut l, nm.as_slice());
+            axioms.put(&mut l, b" is not a theorem");
+            diags.push(eval_meta.mk_diag(a.file.as_slice(), a.line, 0u32, 2u32, axioms.text_of(l)));
+            return false;
+        }
+    }
+    let mut start = vec.Vec::<u32>.new();
+    let mut i: usize = all.len();
+    while i > 0usize {
+        i = i - 1usize;
+        start.push(all[i]);
+    }
+    let s = follow(env, start.as_slice(), libraries.as_slice());
+    let mut bad = vec.Vec::<u32>.new();
+    for j in 0usize..s.axioms.len() {
+        if !axioms.has(allowed.as_slice(), s.axioms[j]) {
+            bad.push(s.axioms[j]);
+        }
+    }
+    if bad.len() > 0usize || s.hidden.len() > 0usize {
+        let which: &[u32] = if bad.len() > 0usize then bad.as_slice() else s.hidden.as_slice();
+        axioms.put(&mut l, if bad.len() > 0usize then b"axioms outside the allowed three: " else b"theorems rest on opaque definitions: ");
+        axioms.put_list(&mut l, names_newest_first(env, which).as_slice(), 0usize);
+        diags.push(eval_meta.mk_diag(a.file.as_slice(), a.line, 0u32, 2u32, axioms.text_of(l)));
+        return false;
+    }
+    let mut total: u64 = 0u64;
+    for k in 0usize..libraries.len() {
+        total = total + count[k];
+    }
+    if bignat.bn_cmp(&bignat.bn_from_u64(total), &p.min_theorems) < 0i32 {
+        axioms.put(&mut l, b"only ");
+        bytes_util.push_u64_dec(&mut l.text, total);
+        axioms.put(&mut l, b" theorems were read (minimum floor: ");
+        axioms.put(&mut l, bignat.bn_to_dec(&p.min_theorems).as_slice());
+        axioms.put(&mut l, b")");
+        diags.push(eval_meta.mk_diag(a.file.as_slice(), a.line, 0u32, 2u32, axioms.text_of(l)));
+        return false;
+    }
+    let mut pairs = vec.Vec::<vec.Vec<u8>>.new();
+    for k in 0usize..libraries.len() {
+        let mut t = bytes_util.clone_bytes(b"(");
+        t.extend_from_slice(axioms.name_text(env, libraries[k]).as_slice());
+        t.extend_from_slice(b", ");
+        bytes_util.push_u64_dec(&mut t, count[k]);
+        t.push(41u8);
+        pairs.push(t);
+    }
+    let mut middle = bytes_util.clone_bytes(b", ");
+    bytes_util.push_u64_dec(&mut middle, total);
+    middle.extend_from_slice(b" in all, axioms ");
+    let axs = names_newest_first(env, s.axioms.as_slice());
+    // Up to the first comma of the next list, where a new line can start
+    let next: usize = middle.len() + 2usize + (if axs.len() > 0usize then axioms.columns(axs[0usize].as_slice()) else 0usize);
+    axioms.put_list(&mut l, pairs.as_slice(), next);
+    axioms.put(&mut l, middle.as_slice());
+    axioms.put_list(&mut l, axs.as_slice(), 0usize);
+    diags.push(eval_meta.mk_diag(a.file.as_slice(), a.line, 0u32, 0u32, axioms.text_of(l)));
+    return true;
+}
+
+// ===========================================================================
+// 4. What `Claims.lean` and `Links.lean` share
+// ===========================================================================
+
+fn const_of(env: &arena_ast.Env, e: u32) -> u32 {
+    let h: u32 = arena_ast.ex_get_app_fn(env, e);
+    return if arena_ast.node(env, h).kind == arena_ast.EK_CONST then arena_ast.node(env, h).a else NONE;
+}
+
+// `e.isAppOfArity c n`: the arguments, if it is
+fn app_of(env: &arena_ast.Env, e: u32, c: &[u8], n: usize) -> Option<vec.Vec<u32>> {
+    let (h, args) = arena_ast.ex_get_app_args(env, e);
+    if args.len() != n || arena_ast.node(env, h).kind != arena_ast.EK_CONST || !is_name(env, arena_ast.node(env, h).a, c) {
+        return Option.None;
+    }
+    return Option.Some(args);
+}
+
+// The definition of a constant with its arguments put in, if it may be unfolded: any definition with `all`, else an
+// abbreviation that is no projection to a field
+fn unfold(env: &mut arena_ast.Env, e: u32, all: bool) -> Option<u32> {
+    let (h, args) = arena_ast.ex_get_app_args(env, e);
+    if arena_ast.node(env, h).kind != arena_ast.EK_CONST {
+        return Option.None;
+    }
+    let c: u32 = arena_ast.node(env, h).a;
+    let Option.Some(di) = axioms.find(env, c) else {
+        return Option.None;
+    };
+    if env.decls[di].kind != arena_ast.DK_DEF || (!all && env.decls[di].hint_kind != arena_ast.HINT_ABBREV) {
+        return Option.None;
+    }
+    let val: u32 = env.decls[di].value;
+    if !all {
+        let mut b: u32 = val;
+        while arena_ast.node(env, b).kind == arena_ast.EK_LAM {
+            b = arena_ast.node(env, b).c;
+        }
+        if arena_ast.node(env, b).kind == arena_ast.EK_PROJ && arena_ast.node(env, arena_ast.node(env, b).c).kind == arena_ast.EK_BVAR {
+            return Option.None;
+        }
+    }
+    let ps = lkernel.clone_u32_vec(env.decls[di].lparams.as_slice());
+    let ls = arena_ast.ex_get_levels(env, h);
+    let body: u32 = lkernel.inst_level_params(env, val, ps.as_slice(), ls.as_slice());
+    let applied: u32 = arena_ast.ex_mk_apps(env, body, args.as_slice());
+    return Option.Some(delab.beta_head(env, applied));
+}
+
+// `whnfR`: definitions are not unfolded, abbreviations are
+fn whnf_r(env: &mut arena_ast.Env, e0: u32) -> u32 {
+    let mut e: u32 = e0;
+    for _ in 0u32..100_000u32 {
+        e = arena_ast.ex_consume_mdata(env, e);
+        let nd: arena_ast.ExprNode = *arena_ast.node(env, e);
+        if nd.kind == arena_ast.EK_LET {
+            e = lkernel.inst1(env, nd.d, nd.c);
+            continue;
+        }
+        if nd.kind != arena_ast.EK_APP && nd.kind != arena_ast.EK_CONST && nd.kind != arena_ast.EK_PROJ {
+            return e;
+        }
+        let h: u32 = arena_ast.ex_get_app_fn(env, e);
+        let hk: u32 = arena_ast.node(env, h).kind;
+        if hk == arena_ast.EK_MDATA {
+            let (_, args) = arena_ast.ex_get_app_args(env, e);
+            let f: u32 = arena_ast.ex_consume_mdata(env, h);
+            e = arena_ast.ex_mk_apps(env, f, args.as_slice());
+            continue;
+        }
+        if hk == arena_ast.EK_LAM {
+            e = delab.beta_head(env, e);
+            continue;
+        }
+        if hk == arena_ast.EK_CONST {
+            match unfold(env, e, false) {
+                Option.Some(u) => {
+                    e = u;
+                    continue;
+                }
+                Option.None => {}
+            }
+        }
+        let mut is_rec: bool = false;
+        if hk == arena_ast.EK_CONST {
+            let c: u32 = arena_ast.node(env, h).a;
+            match axioms.find(env, c) {
+                Option.Some(di) => { is_rec = env.decls[di].kind == arena_ast.DK_REC; }
+                Option.None => {}
+            }
+        }
+        if hk == arena_ast.EK_PROJ || is_rec {
+            let w0: u32 = lkernel.whnf_core(env, e, 0u32);
+            let w: u32 = quiet(env, w0, e);
+            if w != e {
+                e = w;
+                continue;
+            }
+        }
+        return e;
+    }
+    return e;
+}
+
+// The result of a call of the kernel, or `other` if it ended in an error
+fn quiet(env: &mut arena_ast.Env, r: u32, other: u32) -> u32 {
+    if env.has_err {
+        env.has_err = false;
+        env.err_msg.clear();
+        return other;
+    }
+    return r;
+}
+
+fn whnf(env: &mut arena_ast.Env, e: u32) -> u32 {
+    let r: u32 = lkernel.whnf(env, e, 0u32);
+    return quiet(env, r, e);
+}
+
+fn type_of(env: &mut arena_ast.Env, e: u32) -> Option<u32> {
+    let r: u32 = lkernel.infer_type(env, e, true, 0u32);
+    let t: u32 = quiet(env, r, NONE);
+    return if t == NONE then Option.None else Option.Some(t);
+}
+
+fn is_prop(env: &mut arena_ast.Env, ty: u32) -> bool {
+    let Option.Some(t) = type_of(env, ty) else {
+        return false;
+    };
+    let s: u32 = whnf(env, t);
+    return arena_ast.node(env, s).kind == arena_ast.EK_SORT && arena_ast.lv_is_always_zero(env, arena_ast.node(env, s).a);
+}
+
+fn fvar_type(env: &arena_ast.Env, x: u32) -> u32 {
+    return env.fvar_types[arena_ast.node(env, x).a as usize];
+}
+
+// One place where a theorem speaks about a run: the variables and hypotheses before it, and the statement
+struct Place {
+    hyps: vec.Vec<u32>,
+    e: u32,
+}
+
+// The programs' `walk`, which looks into `∃` only in `Claims.lean`
+rec fn walk(env: &mut arena_ast.Env, hyps: &[u32], e0: u32, results: &[u32], into_exists: bool, out: &mut vec.Vec<Place>) {
+    let e: u32 = whnf_r(env, e0);
+    if arena_ast.node(env, e).kind == arena_ast.EK_FORALL {
+        let mut more = lkernel.clone_u32_vec(hyps);
+        let body: u32 = telescope(env, e, arena_ast.EK_FORALL, &mut more);
+        walk(env, more.as_slice(), body, results, into_exists, out);
+        return;
+    }
+    match app_of(env, e, b"And", 2usize) {
+        Option.Some(ps) => {
+            walk(env, hyps, ps[0usize], results, into_exists, out);
+            walk(env, hyps, ps[1usize], results, into_exists, out);
+            return;
+        }
+        Option.None => {}
+    }
+    if into_exists {
+        match app_of(env, e, b"Exists", 2usize) {
+            Option.Some(ps) => {
+                let mut own = vec.Vec::<u32>.new();
+                let body: u32 = telescope(env, ps[1usize], arena_ast.EK_LAM, &mut own);
+                walk(env, hyps, body, results, into_exists, out);
+                return;
+            }
+            Option.None => {}
+        }
+    }
+    let c: u32 = const_of(env, e);
+    if c != NONE && axioms.has(results, c) {
+        out.push(Place.{ hyps: lkernel.clone_u32_vec(hyps), e: e });
+    }
+}
+
+// Puts variables in for all leading binders of one kind
+fn telescope(env: &mut arena_ast.Env, e: u32, kind: u32, vars: &mut vec.Vec<u32>) -> u32 {
+    let mut cur: u32 = e;
+    while arena_ast.node(env, cur).kind == kind {
+        let nd: arena_ast.ExprNode = *arena_ast.node(env, cur);
+        let fv: u32 = arena_ast.env_mk_fvar(env, nd.a, nd.binder_info, nd.b, NONE);
+        vars.push(fv);
+        cur = lkernel.inst1(env, nd.c, fv);
+    }
+    return cur;
+}
+
+// `forallTelescopeReducing (← inferType post) fun xs _ => .. post.beta xs`
+fn open_post(env: &mut arena_ast.Env, post: u32, vars: &mut vec.Vec<u32>) -> Option<u32> {
+    let mut ty: u32 = type_of(env, post)?;
+    loop {
+        if arena_ast.node(env, ty).kind != arena_ast.EK_FORALL {
+            let w: u32 = whnf(env, ty);
+            if arena_ast.node(env, w).kind != arena_ast.EK_FORALL {
+                break;
+            }
+            ty = w;
+        }
+        ty = telescope(env, ty, arena_ast.EK_FORALL, vars);
+    }
+    let p: u32 = arena_ast.ex_consume_mdata(env, post);
+    let applied: u32 = arena_ast.ex_mk_apps(env, p, vars.as_slice());
+    return Option.Some(delab.beta_head(env, applied));
+}
+
+// The name of the module that a constant is from
+fn home_of(env: &mut arena_ast.Env, c: u32) -> Option<u32> {
+    let di: usize = axioms.find(env, c)?;
+    let mi: u32 = env.decl_mod_idx[di];
+    if mi == NONE || (mi as usize) >= env.modules.len() || env.modules[mi as usize].name == 0u32 {
+        return Option.None;
+    }
+    return Option.Some(env.modules[mi as usize].name);
+}
+
+fn nat_value(env: &mut arena_ast.Env, e: u32) -> Option<vec.Vec<u8>> {
+    let w: u32 = whnf(env, e);
+    if arena_ast.node(env, w).kind == arena_ast.EK_LIT_NAT {
+        return Option.Some(bignat.bn_to_dec(&env.bignats[arena_ast.node(env, w).a as usize]));
+    }
+    if const_of(env, w) == env.n_nat_zero {
+        return Option.Some(bytes_util.clone_bytes(b"0"));
+    }
+    return Option.None;
+}
+
+fn const0(env: &mut arena_ast.Env, s: &[u8]) -> u32 {
+    let nm: u32 = arena_ast.parse_dotted_name(env, s);
+    let none: [u32; 0] = [];
+    return arena_ast.ex_const(env, nm, &none);
+}
+
+// `((M.head? f).map (·.path)).getD "?"`, computed by the kernel
+fn path_of(env: &mut arena_ast.Env, m: u32, f: u32) -> Option<vec.Vec<u8>> {
+    let hd: u32 = const0(env, b"Ir.Module.head?");
+    let args: [u32; 2] = [m, f];
+    let app: u32 = arena_ast.ex_mk_apps(env, hd, &args);
+    let w: u32 = whnf(env, app);
+    if app_of(env, w, b"Option.none", 1usize).is_some() {
+        return Option.Some(bytes_util.clone_bytes(b"?"));
+    }
+    let some = app_of(env, w, b"Option.some", 2usize)?;
+    let pc: u32 = const0(env, b"Ir.Head.path");
+    let pa: u32 = arena_ast.ex_app(env, pc, some[1usize]);
+    let t: u32 = whnf(env, pa);
+    if arena_ast.node(env, t).kind != arena_ast.EK_LIT_STR {
+        return Option.None;
+    }
+    return Option.Some(bytes_util.clone_bytes(env.strings[arena_ast.node(env, t).a as usize].as_slice()));
+}
+
+// The programs' `oneLine`: blanks and new lines become one blank
+fn one_line(s: &[u8]) -> vec.Vec<u8> {
+    let mut out = vec.Vec::<u8>.new();
+    let mut gap: bool = false;
+    for i in 0usize..s.len() {
+        let c: u8 = s[i];
+        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 {
+            gap = true;
+            continue;
+        }
+        if gap && out.len() > 0usize {
+            out.push(32u8);
+        }
+        gap = false;
+        out.push(c);
+    }
+    return out;
+}
+
+fn field(out: &mut vec.Vec<u8>, s: &[u8]) {
+    out.push(9u8);
+    out.extend_from_slice(s);
+}
+
+fn cannot(a: &Audit, th: &[u8], what: &[u8], diags: &mut vec.Vec<eval_meta.DiagMsg>) {
+    let mut m = bytes_util.clone_bytes(b"barline cannot work out ");
+    m.extend_from_slice(what);
+    m.extend_from_slice(b" that the theorem '");
+    m.extend_from_slice(th);
+    m.extend_from_slice(b"' speaks of");
+    diags.push(eval_meta.mk_diag(a.file.as_slice(), a.line, 0u32, 2u32, m));
+}
+
+// ===========================================================================
+// 5. `Links.lean`
+// ===========================================================================
+
+fn decoded(env: &arena_ast.Env, e: u32, encodings: &[u32]) -> u32 {
+    let mut cur: u32 = arena_ast.ex_consume_mdata(env, e);
+    while arena_ast.node(env, cur).kind == arena_ast.EK_APP {
+        let c: u32 = const_of(env, cur);
+        if c == NONE || !axioms.has(encodings, c) {
+            return cur;
+        }
+        cur = arena_ast.ex_consume_mdata(env, arena_ast.node(env, cur).b);
+    }
+    return cur;
+}
+
+fn elements(env: &mut arena_ast.Env, e0: u32, encodings: &[u32]) -> Option<vec.Vec<u32>> {
+    let mut out = vec.Vec::<u32>.new();
+    let mut e: u32 = e0;
+    loop {
+        e = whnf_r(env, e);
+        if app_of(env, e, b"List.nil", 1usize).is_some() {
+            return Option.Some(out);
+        }
+        let ps = app_of(env, e, b"List.cons", 3usize)?;
+        out.push(decoded(env, ps[1usize], encodings));
+        e = ps[2usize];
+    }
+}
+
+rec fn conjuncts(env: &mut arena_ast.Env, e0: u32, out: &mut vec.Vec<u32>) {
+    let e: u32 = whnf_r(env, e0);
+    match app_of(env, e, b"And", 2usize) {
+        Option.Some(ps) => {
+            conjuncts(env, ps[0usize], out);
+            conjuncts(env, ps[1usize], out);
+            return;
+        }
+        Option.None => {}
+    }
+    out.push(e);
+}
+
+fn distinct_from(env: &arena_ast.Env, hyps: &[u32], xs: &[u32]) -> bool {
+    for i in 0usize..xs.len() {
+        if arena_ast.node(env, xs[i]).kind != arena_ast.EK_FVAR || !axioms.has(hyps, xs[i]) || axioms.has(&xs[0usize..i], xs[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn model_of(env: &mut arena_ast.Env, args: &[u32], v: u32, said: u32, encodings: &[u32]) -> Option<u32> {
+    let eq: u32 = arena_ast.ex_consume_mdata(env, said);
+    let ps = app_of(env, eq, b"Eq", 3usize)?;
+    if ps[1usize] != v && ps[2usize] != v {
+        return Option.None;
+    }
+    let r0: u32 = whnf_r(env, if ps[1usize] == v then ps[2usize] else ps[1usize]);
+    let some = app_of(env, r0, b"Option.some", 2usize)?;
+    let r: u32 = decoded(env, some[1usize], encodings);
+    let (h, rargs) = arena_ast.ex_get_app_args(env, r);
+    if arena_ast.node(env, h).kind != arena_ast.EK_CONST || rargs.len() != args.len() {
+        return Option.None;
+    }
+    for i in 0usize..args.len() {
+        if rargs[i] != args[i] {
+            return Option.None;
+        }
+    }
+    return Option.Some(arena_ast.node(env, h).a);
+}
+
+fn run_links(env: &mut arena_ast.Env, a: &Audit, p: &Program, out: &mut vec.Vec<u8>, diags: &mut vec.Vec<eval_meta.DiagMsg>) -> bool {
+    let Option.Some(modules) = resolve(env, p, b"modules", a.file.as_slice(), diags) else {
+        return false;
+    };
+    let Option.Some(results) = resolve(env, p, b"results", a.file.as_slice(), diags) else {
+        return false;
+    };
+    let Option.Some(encodings) = resolve(env, p, b"encodings", a.file.as_slice(), diags) else {
+        return false;
+    };
+    for i in 0usize..a.order.len() {
+        if !axioms.has(modules.as_slice(), env.modules[a.order[i] as usize].name) {
+            continue;
+        }
+        let ts = theorems_of(env, a.order[i]);
+        for j in 0usize..ts.len() {
+            let Option.Some(di) = axioms.find(env, ts[j]) else {
+                continue;
+            };
+            let ty: u32 = env.decls[di].ty;
+            if !mentions(env, ty, results.as_slice()) {
+                continue;
+            }
+            let th = axioms.name_text(env, ts[j]);
+            let mut places = vec.Vec::<Place>.new();
+            let none: [u32; 0] = [];
+            walk(env, &none, ty, results.as_slice(), false, &mut places);
+            for k in 0usize..places.len() {
+                if !link_line(env, a, th.as_slice(), &places[k], encodings.as_slice(), out, diags) {
+                    return false;
+                }
+            }
+        }
+    }
+    out.extend_from_slice(b"se-done\n");
+    return true;
+}
+
+fn link_line(
+    env: &mut arena_ast.Env,
+    a: &Audit,
+    th: &[u8],
+    pl: &Place,
+    encodings: &[u32],
+    out: &mut vec.Vec<u8>,
+    diags: &mut vec.Vec<eval_meta.DiagMsg>,
+) -> bool {
+    let (_, xs) = arena_ast.ex_get_app_args(env, pl.e);
+    if xs.len() != 6usize || arena_ast.ex_has_fvar(env, xs[1usize]) || arena_ast.ex_has_fvar(env, xs[2usize]) {
+        return true;
+    }
+    if arena_ast.node(env, xs[1usize]).kind != arena_ast.EK_CONST {
+        return true;
+    }
+    let model: u32 = arena_ast.node(env, xs[1usize]).a;
+    let Option.Some(home) = home_of(env, model) else {
+        return true;
+    };
+    let Option.Some(args) = elements(env, xs[3usize], encodings) else {
+        return true;
+    };
+    let mut distinct = lkernel.clone_u32_vec(args.as_slice());
+    distinct.push(xs[0usize]);
+    distinct.push(xs[4usize]);
+    if !distinct_from(env, pl.hyps.as_slice(), distinct.as_slice()) {
+        return true;
+    }
+    let Option.Some(id) = nat_value(env, xs[2usize]) else {
+        cannot(a, th, b"the number of the function", diags);
+        return false;
+    };
+    let mut given = vec.Vec::<u8>.new();
+    let mut first: bool = true;
+    for i in 0usize..pl.hyps.len() {
+        let ty: u32 = fvar_type(env, pl.hyps[i]);
+        if !is_prop(env, ty) {
+            continue;
+        }
+        if !first {
+            given.extend_from_slice(b" and ");
+        }
+        first = false;
+        let t = delab.show_expr(env, ty, pl.hyps.as_slice());
+        given.extend_from_slice(one_line(t.as_slice()).as_slice());
+    }
+    let mut vars = vec.Vec::<u32>.new();
+    let Option.Some(said) = open_post(env, xs[5usize], &mut vars) else {
+        cannot(a, th, b"the type of the result", diags);
+        return false;
+    };
+    if vars.len() == 0usize {
+        return true;
+    }
+    let mut cs = vec.Vec::<u32>.new();
+    conjuncts(env, said, &mut cs);
+    for i in 0usize..cs.len() {
+        match model_of(env, args.as_slice(), vars[0usize], cs[i], encodings) {
+            Option.Some(f) => {
+                out.extend_from_slice(b"se-link");
+                field(out, th);
+                field(out, axioms.name_text(env, home).as_slice());
+                field(out, id.as_slice());
+                field(out, axioms.name_text(env, f).as_slice());
+                field(out, given.as_slice());
+                out.push(10u8);
+            }
+            Option.None => {}
+        }
+    }
+    return true;
+}
+
+// ===========================================================================
+// 6. `Claims.lean`
+// ===========================================================================
+
+fn fixed_arg(env: &mut arena_ast.Env, e0: u32, all: bool) -> bool {
+    let mut e: u32 = e0;
+    loop {
+        e = if all then whnf(env, e) else whnf_r(env, e);
+        match app_of(env, e, b"List.cons", 3usize) {
+            Option.Some(ps) => {
+                if !arena_ast.ex_has_fvar(env, ps[1usize]) {
+                    return true;
+                }
+                e = ps[2usize];
+                continue;
+            }
+            Option.None => {}
+        }
+        return if const_of(env, e) == env.n_list_nil then false else !arena_ast.ex_has_fvar(env, e);
+    }
+}
+
+fn run_claims(env: &mut arena_ast.Env, a: &Audit, p: &Program, out: &mut vec.Vec<u8>, diags: &mut vec.Vec<eval_meta.DiagMsg>) -> bool {
+    let Option.Some(modules) = resolve(env, p, b"modules", a.file.as_slice(), diags) else {
+        return false;
+    };
+    let Option.Some(allowed) = resolve(env, p, b"allowed", a.file.as_slice(), diags) else {
+        return false;
+    };
+    let Option.Some(results) = resolve(env, p, b"results", a.file.as_slice(), diags) else {
+        return false;
+    };
+    let mut jd = Judge.{ elab: unify_elab.elab_ctx_new(), closed: vec.Vec::<(u32, bool)>.new(), nested: false };
+    let mut runs = lkernel.clone_u32_vec(results.as_slice());
+    runs.push(arena_ast.parse_dotted_name(env, b"Ir.Code.Must"));
+    let mut mods = vec.Vec::<vec.Vec<u32>>.new();
+    let mut all = vec.Vec::<u32>.new();
+    for i in 0usize..a.order.len() {
+        let mut ts = vec.Vec::<u32>.new();
+        if axioms.has(modules.as_slice(), env.modules[a.order[i] as usize].name) {
+            ts = theorems_of(env, a.order[i]);
+        }
+        all.extend_from_slice(ts.as_slice());
+        mods.push(ts);
+    }
+    // Most often no theorem uses another axiom, and one walk over all of them shows it
+    let any_bad: bool = outside(env, all.as_slice(), allowed.as_slice()).len() > 0usize;
+    for i in 0usize..a.order.len() {
+        let mod_name = axioms.name_text(env, env.modules[a.order[i] as usize].name);
+        for j in 0usize..mods[i].len() {
+            let t: u32 = mods[i][j];
+            let Option.Some(di) = axioms.find(env, t) else {
+                continue;
+            };
+            let ty: u32 = env.decls[di].ty;
+            let th = axioms.name_text(env, t);
+            let mut bad = vec.Vec::<u32>.new();
+            if any_bad {
+                let one: [u32; 1] = [t];
+                bad = outside(env, &one, allowed.as_slice());
+            }
+            for k in 0usize..bad.len() {
+                out.extend_from_slice(b"pdd-axiom");
+                field(out, th.as_slice());
+                field(out, axioms.name_text(env, bad[k]).as_slice());
+                out.push(10u8);
+            }
+            if !mentions(env, ty, runs.as_slice()) {
+                continue;
+            }
+            let none: [u32; 0] = [];
+            let mut places = vec.Vec::<Place>.new();
+            walk(env, &none, ty, results.as_slice(), true, &mut places);
+            for k in 0usize..places.len() {
+                let (_, xs) = arena_ast.ex_get_app_args(env, places[k].e);
+                if xs.len() != 6usize || arena_ast.ex_has_fvar(env, xs[1usize]) || arena_ast.ex_has_fvar(env, xs[2usize])
+                    || arena_ast.node(env, xs[1usize]).kind != arena_ast.EK_CONST {
+                    continue;
+                }
+                let model: u32 = arena_ast.node(env, xs[1usize]).a;
+                let Option.Some(home) = home_of(env, model) else {
+                    continue;
+                };
+                let Option.Some(path) = path_of(env, xs[1usize], xs[2usize]) else {
+                    cannot(a, th.as_slice(), b"the path of the function", diags);
+                    return false;
+                };
+                let Option.Some(id) = nat_value(env, xs[2usize]) else {
+                    cannot(a, th.as_slice(), b"the number of the function", diags);
+                    return false;
+                };
+                let verdict: &[u8] = if bad.len() > 0usize then b"rests on an axiom outside the allowed three"
+                    else judge(&mut jd, env, places[k].hyps.as_slice(), xs[3usize], xs[5usize], runs.as_slice());
+                out.extend_from_slice(b"pdd-claim");
+                field(out, mod_name.as_slice());
+                field(out, th.as_slice());
+                field(out, axioms.name_text(env, home).as_slice());
+                field(out, id.as_slice());
+                field(out, path.as_slice());
+                field(out, verdict);
+                let said = delab.show_expr(env, ty, &none);
+                field(out, one_line(said.as_slice()).as_slice());
+                out.push(10u8);
+            }
+        }
+    }
+    out.extend_from_slice(b"pdd-done\t");
+    bytes_util.push_u64_dec(out, all.len() as u64);
+    out.push(10u8);
+    return true;
+}
+
+fn outside(env: &mut arena_ast.Env, roots: &[u32], allowed: &[u32]) -> vec.Vec<u32> {
+    let axs = axioms.collect(env, roots);
+    let mut out = vec.Vec::<u32>.new();
+    for i in 0usize..axs.len() {
+        if !axioms.has(allowed, axs[i]) {
+            out.push(axs[i]);
+        }
+    }
+    return out;
+}
+
+// What stays between the claims
+struct Judge {
+    // It holds the tables of instances
+    elab: unify_elab.ElabCtx,
+    // Constants that `shut` was asked about
+    closed: vec.Vec<(u32, bool)>,
+    // While `shut` looks for values itself
+    nested: bool,
+}
+
+// The program asks Lean's tactics twice: do they prove the statement about the result for every result, and do they
+// prove `False` from the hypotheses? "No" lets the claim pass there. barline's tactics are weaker, so here a "no" must
+// be earned: by a result that makes the statement false, by values that make the hypotheses true, or by a proposition
+// that Lean's tactics cannot look into either (`shut`). What is neither proved nor refuted gets a verdict that says so,
+// and the skill does not count the function as proved.
+fn judge(jd: &mut Judge, env: &mut arena_ast.Env, hyps: &[u32], args: u32, post: u32, runs: &[u32]) -> &[u8] {
+    for i in 0usize..hyps.len() {
+        let ty: u32 = fvar_type(env, hyps[i]);
+        if mentions(env, ty, runs) {
+            return b"rests on an unproved claim about a run";
+        }
+    }
+    if fixed_arg(env, args, false) {
+        return b"holds only for fixed arguments";
+    }
+    // A definition marked `[reducible]` by hand is not seen as one here
+    if fixed_arg(env, args, true) {
+        return b"barline cannot tell whether it holds only for fixed arguments";
+    }
+    let mut vars = vec.Vec::<u32>.new();
+    let Option.Some(said) = open_post(env, post, &mut vars) else {
+        return b"barline cannot tell whether it says anything about the result";
+    };
+    if !can_fail(jd, env, said, vars.as_slice(), 0u32) && !shut_somewhere(jd, env, said, vars.as_slice(), 0u32) && !fails_somewhere(jd, env, hyps, said, vars.as_slice()) {
+        let mut goal: u32 = lkernel.abstract_fvars_at(env, said, vars.as_slice(), 0u32);
+        let mut i: usize = vars.len();
+        while i > 0usize {
+            i = i - 1usize;
+            let id: usize = arena_ast.node(env, vars[i]).a as usize;
+            let ty0: u32 = env.fvar_types[id];
+            let ty: u32 = lkernel.abstract_fvars_at(env, ty0, &vars.as_slice()[0usize..i], 0u32);
+            let nm: u32 = env.fvar_names[id];
+            goal = arena_ast.ex_forall(env, nm, 0u32, ty, goal);
+        }
+        if truth(jd, env, said, 0u32) == T_TRUE || proves(jd, env, hyps, goal, b"intros; first | trivial | rfl | exact \xe2\x9f\xa8_, rfl\xe2\x9f\xa9 | (simp; done)") {
+            return b"says nothing about the result";
+        }
+        return b"barline cannot tell whether it says anything about the result";
+    }
+    if !can_hold(jd, env, hyps) {
+        let falsum: u32 = const0(env, b"False");
+        if proves(jd, env, hyps, falsum, b"first | contradiction | omega | (simp_all; done)") {
+            return b"its hypotheses contradict each other";
+        }
+        return b"barline cannot tell whether its hypotheses contradict each other";
+    }
+    return b"ok";
+}
+
+// A tactic proof counts only when the kernel accepts it
+fn proves(jd: &mut Judge, env: &mut arena_ast.Env, hyps: &[u32], goal: u32, tac: &[u8]) -> bool {
+    unify_elab.elab_ctx_clear_mvars(&mut jd.elab);
+    for i in 0usize..hyps.len() {
+        let nm: u32 = env.fvar_names[arena_ast.node(env, hyps[i]).a as usize];
+        unify_elab.elab_ctx_push_local(&mut jd.elab, nm, hyps[i]);
+    }
+    let r = tactics.prove_by_tactic_src(&mut jd.elab, env, tac, goal);
+    let _ = quiet(env, 0u32, 0u32);
+    for _ in 0usize..hyps.len() {
+        unify_elab.elab_ctx_pop_local(&mut jd.elab);
+    }
+    let Result.Ok(pf) = r else {
+        return false;
+    };
+    let mut cs = vec.Vec::<u32>.new();
+    axioms.consts_of(env, pf, &mut cs);
+    let sorry_ax: u32 = arena_ast.parse_dotted_name(env, b"sorryAx");
+    if axioms.has(cs.as_slice(), sorry_ax) || !knows_only(env, pf, hyps) {
+        return false;
+    }
+    let ty0: u32 = lkernel.infer_type(env, pf, false, 0u32);
+    let ty: u32 = quiet(env, ty0, NONE);
+    if ty == NONE {
+        return false;
+    }
+    let same: bool = lkernel.is_def_eq(env, ty, goal, 0u32);
+    return quiet(env, 0u32, 1u32) == 0u32 && same;
+}
+
+// Whether all variables of `e` are among `xs`: a hole that the elaborator left is a variable too
+fn knows_only(env: &mut arena_ast.Env, e: u32, xs: &[u32]) -> bool {
+    if !arena_ast.ex_has_fvar(env, e) {
+        return true;
+    }
+    let closed: u32 = lkernel.abstract_fvars_at(env, e, xs, 0u32);
+    return !arena_ast.ex_has_fvar(env, closed);
+}
+
+// The variables of `e`
+fn vars_of(env: &arena_ast.Env, e: u32) -> vec.Vec<u32> {
+    let mut out = vec.Vec::<u32>.new();
+    let mut seen = vec.Vec::<u32>.new();
+    let mut stack = vec.Vec::<u32>.new();
+    stack.push(e);
+    loop {
+        let Option.Some(x) = stack.pop() else {
+            break;
+        };
+        if !arena_ast.ex_has_fvar(env, x) || axioms.has(seen.as_slice(), x) {
+            continue;
+        }
+        seen.push(x);
+        let nd: arena_ast.ExprNode = *arena_ast.node(env, x);
+        if nd.kind == arena_ast.EK_FVAR {
+            out.push(x);
+        } else if nd.kind == arena_ast.EK_APP {
+            stack.push(nd.a);
+            stack.push(nd.b);
+        } else if nd.kind == arena_ast.EK_LAM || nd.kind == arena_ast.EK_FORALL {
+            stack.push(nd.b);
+            stack.push(nd.c);
+        } else if nd.kind == arena_ast.EK_LET {
+            stack.push(nd.b);
+            stack.push(nd.c);
+            stack.push(nd.d);
+        } else if nd.kind == arena_ast.EK_MDATA {
+            stack.push(nd.a);
+        } else if nd.kind == arena_ast.EK_PROJ {
+            stack.push(nd.c);
+        }
+    }
+    return out;
+}
+
+// ---- Is a proposition true or false for every value of its variables? ----
+
+const T_TRUE: u32 = 0u32;
+const T_FALSE: u32 = 1u32;
+const T_UNKNOWN: u32 = 2u32;
+
+fn turn(t: u32) -> u32 {
+    return if t == T_TRUE then T_FALSE else if t == T_FALSE then T_TRUE else T_UNKNOWN;
+}
+
+rec fn truth(jd: &mut Judge, env: &mut arena_ast.Env, e0: u32, depth: u32) -> u32 {
+    if depth > 24u32 {
+        return T_UNKNOWN;
+    }
+    let e: u32 = whnf_r(env, e0);
+    let d: u32 = depth + 1u32;
+    let nd: arena_ast.ExprNode = *arena_ast.node(env, e);
+    if nd.kind == arena_ast.EK_FORALL {
+        let fv: u32 = arena_ast.env_mk_fvar(env, nd.a, nd.binder_info, nd.b, NONE);
+        let body: u32 = lkernel.inst1(env, nd.c, fv);
+        let b: u32 = truth(jd, env, body, d);
+        if b == T_TRUE {
+            return T_TRUE;
+        }
+        if is_prop(env, nd.b) {
+            let h: u32 = truth(jd, env, nd.b, d);
+            return if h == T_FALSE then T_TRUE else if h == T_TRUE && b == T_FALSE then T_FALSE else T_UNKNOWN;
+        }
+        let vals = values(jd, env, nd.b, &NO_NUMBERS, 0u32);
+        for i in 0usize..vals.len() {
+            let at: u32 = lkernel.inst1(env, nd.c, vals[i]);
+            if truth(jd, env, at, d) == T_FALSE {
+                return T_FALSE;
+            }
+        }
+        return T_UNKNOWN;
+    }
+    let c: u32 = const_of(env, e);
+    let (_, xs) = arena_ast.ex_get_app_args(env, e);
+    if c != NONE {
+        let full = arena_ast.name_to_string(env, c);
+        let n: &[u8] = full.as_slice();
+        if bytes_util.bytes_eq(n, b"True") {
+            return T_TRUE;
+        }
+        if bytes_util.bytes_eq(n, b"False") {
+            return T_FALSE;
+        }
+        if xs.len() == 2usize && (bytes_util.bytes_eq(n, b"And") || bytes_util.bytes_eq(n, b"Or") || bytes_util.bytes_eq(n, b"Iff")) {
+            let x: u32 = truth(jd, env, xs[0usize], d);
+            let y: u32 = truth(jd, env, xs[1usize], d);
+            if n[0usize] == 65u8 {
+                return if x == T_FALSE || y == T_FALSE then T_FALSE else if x == T_TRUE && y == T_TRUE then T_TRUE else T_UNKNOWN;
+            }
+            if n[0usize] == 79u8 {
+                return if x == T_TRUE || y == T_TRUE then T_TRUE else if x == T_FALSE && y == T_FALSE then T_FALSE else T_UNKNOWN;
+            }
+            return if x == T_UNKNOWN || y == T_UNKNOWN then T_UNKNOWN else if x == y then T_TRUE else T_FALSE;
+        }
+        if xs.len() == 1usize && bytes_util.bytes_eq(n, b"Not") {
+            let x: u32 = truth(jd, env, xs[0usize], d);
+            return turn(x);
+        }
+        if xs.len() == 2usize && bytes_util.bytes_eq(n, b"Exists") {
+            let fv: u32 = arena_ast.env_mk_fvar(env, 0u32, 0u32, xs[0usize], NONE);
+            let any: u32 = arena_ast.ex_app(env, xs[1usize], fv);
+            if truth(jd, env, any, d) == T_FALSE {
+                return T_FALSE;
+            }
+            let vals = values(jd, env, xs[0usize], &NO_NUMBERS, 0u32);
+            for i in 0usize..vals.len() {
+                let at: u32 = arena_ast.ex_app(env, xs[1usize], vals[i]);
+                if truth(jd, env, at, d) == T_TRUE {
+                    return T_TRUE;
+                }
+            }
+            return T_UNKNOWN;
+        }
+        if xs.len() == 3usize && (c == env.n_eq || bytes_util.bytes_eq(n, b"Ne")) {
+            let r: u32 = equal(env, xs[1usize], xs[2usize], d);
+            if r != T_UNKNOWN {
+                return if c == env.n_eq then r else turn(r);
+            }
+        }
+    }
+    let mut fields = vec.Vec::<u32>.new();
+    if prop_fields(env, e, &mut fields) {
+        let mut all: u32 = T_TRUE;
+        for i in 0usize..fields.len() {
+            let f: u32 = truth(jd, env, fields[i], d);
+            if f == T_FALSE {
+                return T_FALSE;
+            }
+            if f == T_UNKNOWN {
+                all = T_UNKNOWN;
+            }
+        }
+        return all;
+    }
+    let r: u32 = decide(jd, env, e);
+    if r != T_UNKNOWN {
+        return r;
+    }
+    match unfold(env, e, true) {
+        Option.Some(u) => {
+            if u != e {
+                return truth(jd, env, u, d);
+            }
+        }
+        Option.None => {}
+    }
+    return T_UNKNOWN;
+}
+
+static NO_NUMBERS: [u32; 0] = [];
+
+// The fields of a structure that holds only proofs: it is true when all of them are
+fn prop_fields(env: &mut arena_ast.Env, e: u32, out: &mut vec.Vec<u32>) -> bool {
+    let (h, args) = arena_ast.ex_get_app_args(env, e);
+    if arena_ast.node(env, h).kind != arena_ast.EK_CONST {
+        return false;
+    }
+    let c: u32 = arena_ast.node(env, h).a;
+    let Option.Some(di) = axioms.find(env, c) else {
+        return false;
+    };
+    if env.decls[di].kind != arena_ast.DK_IND || env.decls[di].ctors.len() != 1usize || env.decls[di].num_indices != 0u32
+        || args.len() != (env.decls[di].num_params as usize) || env.decls[di].is_rec {
+        return false;
+    }
+    let cn: u32 = env.decls[di].ctors[0usize];
+    let ls = arena_ast.ex_get_levels(env, h);
+    let cc: u32 = arena_ast.ex_const(env, cn, ls.as_slice());
+    let head: u32 = arena_ast.ex_mk_apps(env, cc, args.as_slice());
+    let Option.Some(t0) = type_of(env, head) else {
+        return false;
+    };
+    let mut cty: u32 = t0;
+    while arena_ast.node(env, cty).kind == arena_ast.EK_FORALL {
+        let nd: arena_ast.ExprNode = *arena_ast.node(env, cty);
+        if !is_prop(env, nd.b) {
+            return false;
+        }
+        out.push(nd.b);
+        let fv: u32 = arena_ast.env_mk_fvar(env, nd.a, nd.binder_info, nd.b, NONE);
+        cty = lkernel.inst1(env, nd.c, fv);
+    }
+    return true;
+}
+
+// `of_decide_eq_true rfl` for a proposition that computes to true
+fn proof_of(jd: &mut Judge, env: &mut arena_ast.Env, p: u32) -> Option<u32> {
+    unify_elab.elab_ctx_clear_mvars(&mut jd.elab);
+    let r = unify_elab.synth_decidable(&mut jd.elab, env, p);
+    let _ = quiet(env, 0u32, 0u32);
+    let inst: u32 = r?;
+    let zero: u32 = arena_ast.lv_zero(env);
+    let one: u32 = arena_ast.lv_succ(env, zero);
+    let ls: [u32; 1] = [one];
+    let rn: u32 = arena_ast.parse_dotted_name(env, b"Eq.refl");
+    let rc: u32 = arena_ast.ex_const(env, rn, &ls);
+    let ra: [u32; 2] = [const0(env, b"Bool"), const0(env, b"Bool.true")];
+    let rfl: u32 = arena_ast.ex_mk_apps(env, rc, &ra);
+    let oc: u32 = const0(env, b"of_decide_eq_true");
+    let oa: [u32; 3] = [p, inst, rfl];
+    let pf: u32 = arena_ast.ex_mk_apps(env, oc, &oa);
+    let ty0: u32 = lkernel.infer_type(env, pf, false, 0u32);
+    return if quiet(env, ty0, NONE) == NONE then Option.None else Option.Some(pf);
+}
+
+// A value of a type whose constructors do not help: `default`, or `∅`
+fn instance_value(jd: &mut Judge, env: &mut arena_ast.Env, ty: u32) -> Option<u32> {
+    let sort: u32 = type_of(env, ty)?;
+    let s: u32 = whnf(env, sort);
+    if arena_ast.node(env, s).kind != arena_ast.EK_SORT {
+        return Option.None;
+    }
+    let l: u32 = arena_ast.node(env, s).a;
+    if env.levels[l as usize].kind != arena_ast.LK_SUCC {
+        return Option.None;
+    }
+    let below: u32 = env.levels[l as usize].a;
+    for i in 0usize..2usize {
+        // `Inhabited.{u + 1}` is for `Sort`, `EmptyCollection.{u}` for `Type u`
+        let ls: [u32; 1] = [if i == 0usize then l else below];
+        let cls: u32 = arena_ast.parse_dotted_name(env, if i == 0usize then b"Inhabited" else b"EmptyCollection");
+        let fnm: u32 = arena_ast.parse_dotted_name(env, if i == 0usize then b"Inhabited.default" else b"EmptyCollection.emptyCollection");
+        let cc: u32 = arena_ast.ex_const(env, cls, &ls);
+        let goal: u32 = arena_ast.ex_app(env, cc, ty);
+        unify_elab.elab_ctx_clear_mvars(&mut jd.elab);
+        let r = unify_elab.synth_typeclass(&mut jd.elab, env, goal);
+        let _ = quiet(env, 0u32, 0u32);
+        let Option.Some(inst) = r else {
+            continue;
+        };
+        let fc: u32 = arena_ast.ex_const(env, fnm, &ls);
+        let xs: [u32; 2] = [ty, inst];
+        let v: u32 = arena_ast.ex_mk_apps(env, fc, &xs);
+        let ty0: u32 = lkernel.infer_type(env, v, false, 0u32);
+        if quiet(env, ty0, NONE) != NONE {
+            return Option.Some(v);
+        }
+    }
+    return Option.None;
+}
+
+fn decide(jd: &mut Judge, env: &mut arena_ast.Env, p: u32) -> u32 {
+    unify_elab.elab_ctx_clear_mvars(&mut jd.elab);
+    let r = unify_elab.synth_decidable(&mut jd.elab, env, p);
+    let _ = quiet(env, 0u32, 0u32);
+    let Option.Some(inst) = r else {
+        return T_UNKNOWN;
+    };
+    let own = vars_of(env, p);
+    if !knows_only(env, inst, own.as_slice()) {
+        return T_UNKNOWN;
+    }
+    let f: u32 = const0(env, b"Decidable.decide");
+    let xs: [u32; 2] = [p, inst];
+    let app: u32 = arena_ast.ex_mk_apps(env, f, &xs);
+    // The instance comes from a search: it counts only if it fits
+    let ty0: u32 = lkernel.infer_type(env, app, false, 0u32);
+    if quiet(env, ty0, NONE) == NONE {
+        return T_UNKNOWN;
+    }
+    let w: u32 = whnf_within(env, app);
+    let c: u32 = const_of(env, w);
+    return if c == env.n_bool_true then T_TRUE else if c == env.n_bool_false then T_FALSE else T_UNKNOWN;
+}
+
+// Two values are the same if they compute to the same, and differ if their constructors or numbers do
+rec fn equal(env: &mut arena_ast.Env, a: u32, b: u32, depth: u32) -> u32 {
+    if depth > 24u32 {
+        return T_UNKNOWN;
+    }
+    if lkernel.is_def_eq_within(env, a, b, 200_000u64) {
+        return T_TRUE;
+    }
+    let x: u32 = whnf(env, a);
+    let y: u32 = whnf(env, b);
+    let kx: u32 = arena_ast.node(env, x).kind;
+    if kx == arena_ast.node(env, y).kind && (kx == arena_ast.EK_LIT_NAT || kx == arena_ast.EK_LIT_STR) {
+        return if x == y then T_TRUE else T_FALSE;
+    }
+    let cx: u32 = const_of(env, x);
+    let cy: u32 = const_of(env, y);
+    if cx == NONE || cy == NONE {
+        return T_UNKNOWN;
+    }
+    let Option.Some(dx) = axioms.find(env, cx) else {
+        return T_UNKNOWN;
+    };
+    let Option.Some(dy) = axioms.find(env, cy) else {
+        return T_UNKNOWN;
+    };
+    if env.decls[dx].kind != arena_ast.DK_CTOR || env.decls[dy].kind != arena_ast.DK_CTOR {
+        return T_UNKNOWN;
+    }
+    // Two proofs are equal, whatever they look like
+    let Option.Some(tx) = type_of(env, x) else {
+        return T_UNKNOWN;
+    };
+    if is_prop(env, tx) {
+        return T_TRUE;
+    }
+    if cx != cy {
+        return T_FALSE;
+    }
+    let (_, xa) = arena_ast.ex_get_app_args(env, x);
+    let (_, ya) = arena_ast.ex_get_app_args(env, y);
+    let np: usize = env.decls[dx].num_params as usize;
+    if xa.len() != ya.len() {
+        return T_UNKNOWN;
+    }
+    let mut r: u32 = T_TRUE;
+    for i in np..xa.len() {
+        let f: u32 = equal(env, xa[i], ya[i], depth + 1u32);
+        if f == T_FALSE {
+            return T_FALSE;
+        }
+        if f == T_UNKNOWN {
+            r = T_UNKNOWN;
+        }
+    }
+    return r;
+}
+
+// ---- Values to try ----
+
+fn nat_lit(env: &mut arena_ast.Env, n: u64) -> u32 {
+    let i: u32 = arena_ast.intern_u64_nat(env, n);
+    return arena_ast.ex_lit_nat(env, i);
+}
+
+const MAX_VALUES: usize = 24usize;
+
+// Some closed values of a type; `numbers` are literals that stand in the propositions to satisfy. Empty: none known.
+rec fn values(jd: &mut Judge, env: &mut arena_ast.Env, ty: u32, numbers: &[u32], depth: u32) -> vec.Vec<u32> {
+    let mut out = vec.Vec::<u32>.new();
+    if depth > 4u32 {
+        return out;
+    }
+    let mut t: u32 = whnf_r(env, ty);
+    let mut full = vec.Vec::<u8>.new();
+    for _ in 0u32..16u32 {
+        let c: u32 = const_of(env, t);
+        if c == NONE {
+            break;
+        }
+        full = arena_ast.name_to_string(env, c);
+        match unfold(env, t, true) {
+            Option.Some(u) => { t = whnf_r(env, u); }
+            Option.None => { break; }
+        }
+    }
+    let n: &[u8] = full.as_slice();
+    if arena_ast.node(env, t).kind == arena_ast.EK_SORT {
+        if arena_ast.lv_is_always_zero(env, arena_ast.node(env, t).a) {
+            out.push(const0(env, b"True"));
+            out.push(const0(env, b"False"));
+        }
+        return out;
+    }
+    if arena_ast.node(env, t).kind == arena_ast.EK_FORALL {
+        // Constant functions
+        let nd: arena_ast.ExprNode = *arena_ast.node(env, t);
+        if arena_ast.ex_loose_bvar_range(env, nd.c) == 0u32 {
+            let vs = values(jd, env, nd.c, numbers, depth + 1u32);
+            for i in 0usize..vs.len() {
+                out.push(arena_ast.ex_lam(env, nd.a, nd.binder_info, nd.b, vs[i]));
+            }
+        }
+        return out;
+    }
+    let (_, targs) = arena_ast.ex_get_app_args(env, t);
+    let mut nats = vec.Vec::<u32>.new();
+    nats.push(nat_lit(env, 0u64));
+    nats.extend_from_slice(numbers);
+    nats.push(nat_lit(env, 1u64));
+    nats.push(nat_lit(env, 2u64));
+    if bytes_util.bytes_eq(n, b"Nat") {
+        return nats;
+    }
+    if bytes_util.bytes_eq(n, b"Int") {
+        let pos: u32 = const0(env, b"Int.ofNat");
+        let neg: u32 = const0(env, b"Int.negSucc");
+        for i in 0usize..nats.len() {
+            out.push(arena_ast.ex_app(env, pos, nats[i]));
+            out.push(arena_ast.ex_app(env, neg, nats[i]));
+        }
+        return out;
+    }
+    let words: [&[u8]; 10] = [b"UInt8", b"UInt16", b"UInt32", b"UInt64", b"USize", b"Int8", b"Int16", b"Int32", b"Int64", b"ISize"];
+    for i in 0usize..words.len() {
+        if bytes_util.bytes_eq(n, words[i]) {
+            let mut f = bytes_util.clone_bytes(words[i]);
+            f.extend_from_slice(b".ofNat");
+            let fc: u32 = const0(env, f.as_slice());
+            for j in 0usize..nats.len() {
+                out.push(arena_ast.ex_app(env, fc, nats[j]));
+            }
+            return out;
+        }
+    }
+    if bytes_util.bytes_eq(n, b"BitVec") && targs.len() == 1usize {
+        let fc: u32 = const0(env, b"BitVec.ofNat");
+        for j in 0usize..nats.len() {
+            let xs: [u32; 2] = [targs[0usize], nats[j]];
+            out.push(arena_ast.ex_mk_apps(env, fc, &xs));
+        }
+        return out;
+    }
+    if bytes_util.bytes_eq(n, b"String") {
+        let e: u32 = arena_ast.intern_string(env, b"");
+        out.push(arena_ast.ex_lit_str(env, e));
+        let x: u32 = arena_ast.intern_string(env, b"a");
+        out.push(arena_ast.ex_lit_str(env, x));
+        return out;
+    }
+    if bytes_util.bytes_eq(n, b"Char") {
+        let fc: u32 = const0(env, b"Char.ofNat");
+        let a: u32 = nat_lit(env, 97u64);
+        out.push(arena_ast.ex_app(env, fc, a));
+        return out;
+    }
+    // Each constructor without a field that is a proof, with the first values of its fields
+    let c: u32 = const_of(env, t);
+    if c == NONE {
+        return out;
+    }
+    let Option.Some(di) = axioms.find(env, c) else {
+        return out;
+    };
+    if env.decls[di].kind != arena_ast.DK_IND || env.decls[di].num_indices != 0u32 || is_prop(env, t) {
+        return out;
+    }
+    let np: usize = env.decls[di].num_params as usize;
+    if targs.len() != np {
+        return out;
+    }
+    let ctors = lkernel.clone_u32_vec(env.decls[di].ctors.as_slice());
+    let is_list: bool = bytes_util.bytes_eq(n, b"List") && targs.len() == 1usize;
+    let ls = arena_ast.ex_get_levels(env, arena_ast.ex_get_app_fn(env, t));
+    for i in 0usize..ctors.len() {
+        let cc: u32 = arena_ast.ex_const(env, ctors[i], ls.as_slice());
+        let head: u32 = arena_ast.ex_mk_apps(env, cc, targs.as_slice());
+        let mut partial = vec.Vec::<u32>.new();
+        partial.push(head);
+        let mut ok: bool = true;
+        let Option.Some(t0) = type_of(env, head) else {
+            continue;
+        };
+        let mut cty: u32 = t0;
+        let mut first: bool = true;
+        while arena_ast.node(env, cty).kind == arena_ast.EK_FORALL {
+            let nd: arena_ast.ExprNode = *arena_ast.node(env, cty);
+            if is_prop(env, nd.b) {
+                // A proof, if there is one for the only value so far
+                let pf = if partial.len() == 1usize then proof_of(jd, env, nd.b) else Option.None;
+                match pf {
+                    Option.Some(q) => {
+                        partial[0usize] = arena_ast.ex_app(env, partial[0usize], q);
+                        cty = lkernel.inst1(env, nd.c, q);
+                    }
+                    Option.None => { ok = false; }
+                }
+                if !ok {
+                    break;
+                }
+                continue;
+            }
+            let fs = values(jd, env, nd.b, numbers, depth + 1u32);
+            if fs.len() == 0usize || (arena_ast.ex_loose_bvar_range(env, nd.c) > 0u32 && partial.len() > 1usize) {
+                ok = false;
+                break;
+            }
+            // As many values of each field as there is room for all of them together
+            let dependent: bool = arena_ast.ex_loose_bvar_range(env, nd.c) > 0u32;
+            let room: usize = if dependent then 1usize else if first then 8usize else MAX_VALUES / partial.len();
+            let take: usize = if fs.len() < room then fs.len() else if room > 1usize then room else 1usize;
+            let mut next = vec.Vec::<u32>.new();
+            for j in 0usize..take {
+                for k in 0usize..partial.len() {
+                    next.push(arena_ast.ex_app(env, partial[k], fs[j]));
+                }
+            }
+            partial = next;
+            first = false;
+            cty = lkernel.inst1(env, nd.c, fs[0usize]);
+        }
+        if ok {
+            for j in 0usize..partial.len() {
+                if out.len() < (if is_list then MAX_VALUES / 2usize else MAX_VALUES) {
+                    out.push(partial[j]);
+                }
+            }
+        }
+    }
+    if is_list && depth == 0u32 {
+        // Lists as long as the propositions say
+        let first = values(jd, env, targs[0usize], &NO_NUMBERS, depth + 1u32);
+        if first.len() > 0usize {
+            let rc: u32 = arena_ast.parse_dotted_name(env, b"List.replicate");
+            let f: u32 = arena_ast.ex_const(env, rc, ls.as_slice());
+            for i in 0usize..numbers.len() {
+                let v: u64 = bignat.bn_to_u64_opt(&env.bignats[arena_ast.node(env, numbers[i]).a as usize]).unwrap_or(1000u64);
+                if v <= 64u64 && out.len() < MAX_VALUES {
+                    let xs: [u32; 3] = [targs[0usize], numbers[i], first[0usize]];
+                    out.push(arena_ast.ex_mk_apps(env, f, &xs));
+                }
+            }
+        }
+    }
+    if out.len() == 0usize {
+        match instance_value(jd, env, t) {
+            Option.Some(v) => { out.push(v); }
+            Option.None => {}
+        }
+    }
+    return out;
+}
+
+// Whether some values of `xs` make `e` false whatever the other variables are
+rec fn can_fail(jd: &mut Judge, env: &mut arena_ast.Env, e0: u32, xs: &[u32], depth: u32) -> bool {
+    if depth > 24u32 {
+        return false;
+    }
+    let e: u32 = whnf_r(env, e0);
+    match app_of(env, e, b"And", 2usize) {
+        Option.Some(ps) => {
+            return can_fail(jd, env, ps[0usize], xs, depth + 1u32) || can_fail(jd, env, ps[1usize], xs, depth + 1u32);
+        }
+        Option.None => {}
+    }
+    // `x = t`: another value than `t`, if the type has two and `t` does not depend on `x`
+    match app_of(env, e, b"Eq", 3usize) {
+        Option.Some(ps) => {
+            for i in 0usize..xs.len() {
+                for side in 1usize..3usize {
+                    if ps[side] == xs[i] && !uses_var(env, ps[3usize - side], xs[i]) && has_two_values(jd, env, ps[0usize], 0u32) {
+                        return true;
+                    }
+                }
+            }
+        }
+        Option.None => {}
+    }
+    let t: u32 = truth(jd, env, e, 0u32);
+    if t != T_UNKNOWN {
+        return t == T_FALSE;
+    }
+    for i in 0usize..xs.len() {
+        let one: [u32; 1] = [xs[i]];
+        let open: u32 = lkernel.abstract_fvars_at(env, e, &one, 0u32);
+        if arena_ast.ex_loose_bvar_range(env, open) == 0u32 {
+            continue;
+        }
+        let ty: u32 = fvar_type(env, xs[i]);
+        let vs = values(jd, env, ty, &NO_NUMBERS, 0u32);
+        for j in 0usize..vs.len() {
+            let at: u32 = lkernel.inst1(env, open, vs[j]);
+            if truth(jd, env, at, 0u32) == T_FALSE {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// Whether a part of `e` about the result is a proposition that the program's tactics cannot prove
+rec fn shut_somewhere(jd: &mut Judge, env: &mut arena_ast.Env, e0: u32, xs: &[u32], depth: u32) -> bool {
+    let e: u32 = whnf_r(env, e0);
+    if depth < 24u32 {
+        match app_of(env, e, b"And", 2usize) {
+            Option.Some(ps) => {
+                return shut_somewhere(jd, env, ps[0usize], xs, depth + 1u32) || shut_somewhere(jd, env, ps[1usize], xs, depth + 1u32);
+            }
+            Option.None => {}
+        }
+    }
+    let mut on_result: bool = false;
+    for i in 0usize..xs.len() {
+        on_result = on_result || uses_var(env, e, xs[i]);
+    }
+    if !on_result || !shut(jd, env, e) {
+        return false;
+    }
+    // `trivial` and `rfl` look through definitions for these
+    let w: u32 = whnf_within(env, e);
+    let c: u32 = const_of(env, w);
+    let open: [&[u8]; 5] = [b"True", b"And", b"Eq", b"HEq", b"Iff"];
+    for i in 0usize..open.len() {
+        if c != NONE && is_name(env, c, open[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Whether `contradiction`, `omega` and `simp` see nothing in a proposition but its name and arguments: its head is a
+// definition or a structure of the project that no simp lemma, simproc or `@[refl]` lemma speaks of and that is not
+// reducible. An assumption like that, or many of them, never leads Lean's tactics to `False`.
+rec fn shut(jd: &mut Judge, env: &mut arena_ast.Env, e: u32) -> bool {
+    let c: u32 = const_of(env, e);
+    if c == NONE || !arena_ast.ex_has_fvar(env, e) {
+        return false;
+    }
+    let mut known: bool = false;
+    let mut closed: bool = false;
+    for i in 0usize..jd.closed.len() {
+        if jd.closed[i].0 == c {
+            known = true;
+            closed = jd.closed[i].1;
+        }
+    }
+    if !known {
+        closed = shut_const(env, c);
+        jd.closed.push((c, closed));
+    }
+    if !closed {
+        return false;
+    }
+    // `contradiction` takes an empty type or an indexed family apart, also behind definitions
+    let w: u32 = whnf_within(env, e);
+    let wc: u32 = const_of(env, w);
+    if wc == NONE {
+        return true;
+    }
+    let Option.Some(di) = axioms.find(env, wc) else {
+        return false;
+    };
+    if env.decls[di].kind != arena_ast.DK_IND || (env.decls[di].ctors.len() > 0usize && env.decls[di].num_indices == 0u32) {
+        return true;
+    }
+    // Taking it apart leads to `False` only if it is false for all values
+    if env.decls[di].ctors.len() == 0usize || jd.nested {
+        return false;
+    }
+    jd.nested = true;
+    let mut alone = vars_of(env, w);
+    alone.push(arena_ast.env_mk_fvar(env, 0u32, 0u32, w, NONE));
+    let r: bool = can_hold(jd, env, alone.as_slice());
+    jd.nested = false;
+    return r;
+}
+
+fn shut_const(env: &mut arena_ast.Env, c: u32) -> bool {
+    let Option.Some(di) = axioms.find(env, c) else {
+        return false;
+    };
+    let k: u32 = env.decls[di].kind;
+    if (k != arena_ast.DK_DEF && k != arena_ast.DK_IND) || (k == arena_ast.DK_DEF && env.decls[di].hint_kind == arena_ast.HINT_ABBREV) {
+        return false;
+    }
+    let mi: u32 = env.decl_mod_idx[di];
+    if mi == NONE || (mi as usize) >= env.modules.len() || env.modules[mi as usize].is_module {
+        return false;
+    }
+    let tables: [&[u8]; 4] = [b"Lean.Meta.simpExtension", b"Lean.Meta.Simp.simprocExtension", b"Lean.Meta.Rfl.reflExt", b"reducibilityCore"];
+    let mut hs = vec.Vec::<u64>.new();
+    for i in 0usize..tables.len() {
+        let t: u32 = arena_ast.parse_dotted_name(env, tables[i]);
+        hs.push(env.name_hash64[t as usize]);
+    }
+    // A lemma about `c` stands in the file of `c` or in one that was read after it
+    for f in 0usize..env.olean_buffers.len() {
+        if env.olean_mod_idx[f] >= mi && !env.modules[env.olean_mod_idx[f] as usize].is_module
+            && names_const(env.olean_buffers[f].as_slice(), env.olean_bases[f], hs.as_slice(), env.name_hash64[c as usize]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Whether the entries of some extensions in an `.olean` file contain a name, both given by their hashes
+fn names_const(buf: &[u8], base: u64, tables: &[u64], name: u64) -> bool {
+    if buf.len() < 104usize {
+        return false;
+    }
+    let root: u64 = bytes_util.read_u64_le(buf, 96usize);
+    let exts: u64 = object_field(buf, base, root, 4usize);
+    let n: usize = object_size(buf, base, exts);
+    let mut stack = vec.Vec::<u64>.new();
+    for i in 0usize..n {
+        let pair: u64 = object_field(buf, base, exts, i);
+        let nm: u64 = object_field(buf, base, pair, 0usize);
+        let h: u64 = object_name_hash(buf, base, nm);
+        for k in 0usize..tables.len() {
+            if tables[k] == h {
+                stack.push(object_field(buf, base, pair, 1usize));
+            }
+        }
+    }
+    let mut seen = vec.Vec::<bool>.filled(if stack.len() > 0usize then buf.len() / 8usize + 1usize else 0usize, false);
+    loop {
+        let Option.Some(p) = stack.pop() else {
+            break;
+        };
+        let m: usize = object_size(buf, base, p);
+        if m == 0usize {
+            continue;
+        }
+        let at: usize = ((p - base) / 8u64) as% usize;
+        if seen[at] {
+            continue;
+        }
+        seen[at] = true;
+        let h: u64 = object_name_hash(buf, base, p);
+        if h == name {
+            return true;
+        }
+        if h != 0u64 {
+            // `P.field` does not speak of `P`
+            continue;
+        }
+        for i in 0usize..m {
+            stack.push(object_field(buf, base, p, i));
+        }
+    }
+    return false;
+}
+
+// How many pointers an object holds: the fields of a constructor or the elements of an array; 0 for anything else
+fn object_size(buf: &[u8], base: u64, p: u64) -> usize {
+    let len: u64 = buf.len() as u64;
+    if (p & 7u64) != 0u64 || p < base || p - base >= len || len - (p - base) < 24u64 {
+        return 0usize;
+    }
+    let off: usize = (p - base) as% usize;
+    let tag: u8 = buf[off + 7usize];
+    let room: usize = (buf.len() - off - 8usize) / 8usize;
+    if tag <= 244u8 {
+        let n: usize = buf[off + 6usize] as usize;
+        return if n <= room then n else 0usize;
+    }
+    if tag != 246u8 {
+        return 0usize;
+    }
+    let n: u64 = bytes_util.read_u64_le(buf, off + 8usize);
+    return if n + 2u64 <= (room as u64) then n as% usize else 0usize;
+}
+
+// 1, the boxed zero, if there is no such field
+fn object_field(buf: &[u8], base: u64, p: u64, i: usize) -> u64 {
+    if i >= object_size(buf, base, p) {
+        return 1u64;
+    }
+    let off: usize = (p - base) as% usize;
+    let start: usize = if buf[off + 7usize] == 246u8 then off + 24usize else off + 8usize;
+    return bytes_util.read_u64_le(buf, start + i * 8usize);
+}
+
+// A name keeps its hash behind its two fields
+fn object_name_hash(buf: &[u8], base: u64, p: u64) -> u64 {
+    if object_size(buf, base, p) != 2usize {
+        return 0u64;
+    }
+    let off: usize = (p - base) as% usize;
+    if buf[off + 7usize] == 0u8 || buf[off + 7usize] > 2u8 || buf.len() - off < 32usize {
+        return 0u64;
+    }
+    return bytes_util.read_u64_le(buf, off + 24usize);
+}
+
+// The kernel's `whnf` with an end to its patience: then the expression itself
+fn whnf_within(env: &mut arena_ast.Env, e: u32) -> u32 {
+    let steps: u64 = env.steps;
+    let max_steps: u64 = env.max_steps;
+    env.steps = 0u64;
+    env.max_steps = 2_000_000u64;
+    let w: u32 = whnf(env, e);
+    env.steps = steps;
+    env.max_steps = max_steps;
+    return w;
+}
+
+// Whether values that make the hypotheses true make `e` false
+fn fails_somewhere(jd: &mut Judge, env: &mut arena_ast.Env, hyps: &[u32], e: u32, xs: &[u32]) -> bool {
+    let not: u32 = const0(env, b"Not");
+    let ne: u32 = arena_ast.ex_app(env, not, e);
+    let mut all = lkernel.clone_u32_vec(hyps);
+    all.extend_from_slice(xs);
+    all.push(arena_ast.env_mk_fvar(env, 0u32, 0u32, ne, NONE));
+    return can_hold(jd, env, all.as_slice());
+}
+
+fn uses_var(env: &mut arena_ast.Env, e: u32, x: u32) -> bool {
+    let one: [u32; 1] = [x];
+    return lkernel.abstract_fvars_at(env, e, &one, 0u32) != e;
+}
+
+// Whether a type with a value has another one
+rec fn has_two_values(jd: &mut Judge, env: &mut arena_ast.Env, ty: u32, depth: u32) -> bool {
+    let vs = values(jd, env, ty, &NO_NUMBERS, 0u32);
+    for i in 1usize..vs.len() {
+        if equal(env, vs[0usize], vs[i], 0u32) == T_FALSE {
+            return true;
+        }
+    }
+    if depth > 3u32 {
+        return false;
+    }
+    // A structure: the value that there is, with another value in a field that no later field depends on
+    let t: u32 = whnf(env, ty);
+    let (h, targs) = arena_ast.ex_get_app_args(env, t);
+    if arena_ast.node(env, h).kind != arena_ast.EK_CONST {
+        return false;
+    }
+    let c: u32 = arena_ast.node(env, h).a;
+    let Option.Some(di) = axioms.find(env, c) else {
+        return false;
+    };
+    if env.decls[di].kind != arena_ast.DK_IND || env.decls[di].ctors.len() != 1usize || env.decls[di].num_indices != 0u32
+        || targs.len() != (env.decls[di].num_params as usize) || is_prop(env, t) {
+        return false;
+    }
+    let cn: u32 = env.decls[di].ctors[0usize];
+    let ls = arena_ast.ex_get_levels(env, h);
+    let cc: u32 = arena_ast.ex_const(env, cn, ls.as_slice());
+    let head: u32 = arena_ast.ex_mk_apps(env, cc, targs.as_slice());
+    let Option.Some(t0) = type_of(env, head) else {
+        return false;
+    };
+    let mut cty: u32 = t0;
+    while arena_ast.node(env, cty).kind == arena_ast.EK_FORALL {
+        let nd: arena_ast.ExprNode = *arena_ast.node(env, cty);
+        if arena_ast.ex_loose_bvar_range(env, nd.c) == 0u32 && !is_prop(env, nd.b) && has_two_values(jd, env, nd.b, depth + 1u32) {
+            return true;
+        }
+        let fv: u32 = arena_ast.env_mk_fvar(env, nd.a, nd.binder_info, nd.b, NONE);
+        cty = lkernel.inst1(env, nd.c, fv);
+    }
+    return false;
+}
+
+// The numbers in a proposition, and those beside them
+fn numbers_in(env: &mut arena_ast.Env, e: u32, out: &mut vec.Vec<u32>) {
+    let mut stack = vec.Vec::<u32>.new();
+    let mut lits = vec.Vec::<u32>.new();
+    stack.push(e);
+    let _ = prop_fields(env, e, &mut stack);
+    let mut inner: u32 = e;
+    for _ in 0u32..4u32 {
+        match unfold(env, inner, true) {
+            Option.Some(u) => {
+                inner = u;
+                stack.push(u);
+            }
+            Option.None => { break; }
+        }
+    }
+    let mut left: u32 = 4000u32;
+    loop {
+        let Option.Some(x) = stack.pop() else {
+            break;
+        };
+        left = left - 1u32;
+        if left == 0u32 {
+            break;
+        }
+        let nd: arena_ast.ExprNode = *arena_ast.node(env, x);
+        if nd.kind == arena_ast.EK_LIT_NAT {
+            lits.push(x);
+        } else if nd.kind == arena_ast.EK_APP {
+            // `2 ^ 31`
+            if app_of(env, x, b"HPow.hPow", 6usize).is_some() && !arena_ast.ex_has_fvar(env, x) && arena_ast.ex_loose_bvar_range(env, x) == 0u32 {
+                let w: u32 = whnf(env, x);
+                if arena_ast.node(env, w).kind == arena_ast.EK_LIT_NAT {
+                    lits.push(w);
+                    continue;
+                }
+            }
+            stack.push(nd.a);
+            stack.push(nd.b);
+        } else if nd.kind == arena_ast.EK_LAM || nd.kind == arena_ast.EK_FORALL {
+            stack.push(nd.b);
+            stack.push(nd.c);
+        } else if nd.kind == arena_ast.EK_MDATA {
+            stack.push(nd.a);
+        } else if nd.kind == arena_ast.EK_PROJ {
+            stack.push(nd.c);
+        }
+    }
+    let one = bignat.bn_from_u64(1u64);
+    for i in 0usize..lits.len() {
+        let v = bignat.bn_clone(&env.bignats[arena_ast.node(env, lits[i]).a as usize]);
+        let near: [bignat.BigNat; 3] = [bignat.bn_clone(&v), bignat.bn_add(&v, &one), bignat.bn_sub_sat(&v, &one)];
+        for j in 0usize..near.len() {
+            let bi: u32 = arena_ast.intern_bignat(env, bignat.bn_clone(&near[j]));
+            let l: u32 = arena_ast.ex_lit_nat(env, bi);
+            if out.len() < MAX_VALUES && !axioms.has(out.as_slice(), l) {
+                out.push(l);
+            }
+        }
+    }
+}
+
+// Whether values for the variables are found that make every hypothesis true. A variable that no hypothesis names needs
+// none, unless its type has no constructor, or depends on values and may be empty for some (`Fin n`).
+rec fn can_hold(jd: &mut Judge, env: &mut arena_ast.Env, hyps: &[u32]) -> bool {
+    let mut hidden = vec.Vec::<u32>.new();
+    let mut props = vec.Vec::<u32>.new();
+    let mut vars = vec.Vec::<u32>.new();
+    let mut numbers = vec.Vec::<u32>.new();
+    for i in 0usize..hyps.len() {
+        let ty: u32 = fvar_type(env, hyps[i]);
+        if is_prop(env, ty) {
+            conjuncts(env, ty, &mut hidden);
+        } else {
+            vars.push(hyps[i]);
+        }
+    }
+    // Assumptions that are shut need no values, unless another one speaks of the same constant
+    for i in 0usize..hidden.len() {
+        let mut counts: bool = !shut(jd, env, hidden[i]);
+        if !counts {
+            let one: [u32; 1] = [const_of(env, hidden[i])];
+            for k in 0usize..hidden.len() {
+                counts = counts || (const_of(env, hidden[k]) != one[0usize] && mentions(env, hidden[k], &one));
+            }
+        }
+        if counts {
+            props.push(hidden[i]);
+            numbers_in(env, hidden[i], &mut numbers);
+        }
+    }
+    let mut named = vec.Vec::<u32>.new();
+    let mut types = vec.Vec::<u32>.new();
+    for i in 0usize..vars.len() {
+        let mut used: bool = may_be_empty(jd, env, vars[i]);
+        for j in 0usize..props.len() {
+            used = used || uses_var(env, props[j], vars[i]);
+        }
+        for j in (i + 1usize)..vars.len() {
+            let ty: u32 = fvar_type(env, vars[j]);
+            used = used || uses_var(env, ty, vars[i]);
+        }
+        if used {
+            named.push(vars[i]);
+            types.push(fvar_type(env, vars[i]));
+        }
+    }
+    if named.len() == 1usize {
+        // There is time for the numbers after each of them
+        for i in 0usize..numbers.len() {
+            let v = bignat.bn_clone(&env.bignats[arena_ast.node(env, numbers[i]).a as usize]);
+            for k in 1u64..12u64 {
+                let sum = bignat.bn_add(&v, &bignat.bn_from_u64(k));
+                let bi: u32 = arena_ast.intern_bignat(env, sum);
+                let l: u32 = arena_ast.ex_lit_nat(env, bi);
+                if !axioms.has(numbers.as_slice(), l) {
+                    numbers.push(l);
+                }
+            }
+        }
+    }
+    let mut tries: u32 = 3000u32;
+    return search(jd, env, props.as_slice(), named.as_slice(), types.as_slice(), numbers.as_slice(), &mut tries);
+}
+
+fn may_be_empty(jd: &mut Judge, env: &mut arena_ast.Env, x: u32) -> bool {
+    let ty0: u32 = fvar_type(env, x);
+    return empty_for_some(jd, env, ty0);
+}
+
+fn empty_for_some(jd: &mut Judge, env: &mut arena_ast.Env, ty0: u32) -> bool {
+    let ty: u32 = whnf_r(env, ty0);
+    let k: u32 = arena_ast.node(env, ty).kind;
+    if k == arena_ast.EK_SORT || k == arena_ast.EK_FORALL {
+        return false;
+    }
+    let (h, args) = arena_ast.ex_get_app_args(env, ty);
+    if arena_ast.node(env, h).kind == arena_ast.EK_CONST {
+        let c: u32 = arena_ast.node(env, h).a;
+        match axioms.find(env, c) {
+            Option.Some(di) => {
+                if env.decls[di].kind == arena_ast.DK_IND && env.decls[di].ctors.len() == 0usize {
+                    return true;
+                }
+            }
+            Option.None => {}
+        }
+    }
+    let mut on_value: bool = false;
+    for i in 0usize..args.len() {
+        match type_of(env, args[i]) {
+            Option.Some(t) => {
+                let s: u32 = whnf(env, t);
+                if arena_ast.node(env, s).kind != arena_ast.EK_SORT {
+                    on_value = true;
+                }
+            }
+            Option.None => { on_value = true; }
+        }
+    }
+    return on_value && values(jd, env, ty, &NO_NUMBERS, 0u32).len() == 0usize;
+}
+
+// Values for `vars`, one after the other; a proposition is looked at when its last variable has one
+rec fn search(jd: &mut Judge, env: &mut arena_ast.Env, props: &[u32], vars: &[u32], types: &[u32], numbers: &[u32], tries: &mut u32) -> bool {
+    let mut open = vec.Vec::<u32>.new();
+    for i in 0usize..props.len() {
+        let mut waits: bool = false;
+        for j in 0usize..vars.len() {
+            if uses_var(env, props[i], vars[j]) {
+                waits = true;
+                break;
+            }
+        }
+        if waits {
+            open.push(props[i]);
+            continue;
+        }
+        if *tries == 0u32 {
+            return false;
+        }
+        *tries = *tries - 1u32;
+        if truth(jd, env, props[i], 0u32) != T_TRUE {
+            return false;
+        }
+    }
+    if vars.len() == 0usize {
+        return open.len() == 0usize;
+    }
+    let x: u32 = vars[0usize];
+    let ty: u32 = types[0usize];
+    let vs = values(jd, env, ty, numbers, 0u32);
+    if vs.len() == 0usize {
+        // It stays a variable: then the propositions must hold for every value of it
+        return !empty_for_some(jd, env, ty) && search(jd, env, open.as_slice(), &vars[1usize..vars.len()], &types[1usize..types.len()], numbers, tries);
+    }
+    let one: [u32; 1] = [x];
+    for i in 0usize..vs.len() {
+        if *tries == 0u32 {
+            return false;
+        }
+        let mut next = vec.Vec::<u32>.new();
+        for j in 0usize..open.len() {
+            let o: u32 = lkernel.abstract_fvars_at(env, open[j], &one, 0u32);
+            next.push(lkernel.inst1(env, o, vs[i]));
+        }
+        let mut later = vec.Vec::<u32>.new();
+        for j in 1usize..types.len() {
+            let o: u32 = lkernel.abstract_fvars_at(env, types[j], &one, 0u32);
+            later.push(lkernel.inst1(env, o, vs[i]));
+        }
+        if search(jd, env, next.as_slice(), &vars[1usize..vars.len()], later.as_slice(), numbers, tries) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Runs a known program after its file was compiled. `imports` are the direct imports of the file, `Init` too.
+pub fn run(
+    env: &mut arena_ast.Env,
+    p: &Program,
+    file: &[u8],
+    imports: &[u32],
+    out: &mut vec.Vec<u8>,
+    diags: &mut vec.Vec<eval_meta.DiagMsg>,
+) -> bool {
+    let a = Audit.{ file: bytes_util.clone_bytes(file), line: p.run_line, order: module_order(env, imports) };
+    if p.kind == AUDIT_AXIOMS {
+        return run_axioms(env, &a, p, diags);
+    }
+    if p.kind == AUDIT_CLAIMS {
+        return run_claims(env, &a, p, out, diags);
+    }
+    return run_links(env, &a, p, out, diags);
+}
+
+// Lean marks the word `run_cmd` for what the command says
+fn at_command(d: eval_meta.DiagMsg) -> eval_meta.DiagMsg {
+    let mut r = d;
+    r.end_col = if r.col == 0u32 then 7u32 else r.end_col;
+    return r;
+}
+
+fn refused(name: &[u8], line: u32, msg: vec.Vec<u8>) -> frontend.CompileResult {
+    let mut diags = vec.Vec::<eval_meta.DiagMsg>.new();
+    diags.push(eval_meta.mk_diag(name, line, 0u32, 2u32, msg));
+    return frontend.CompileResult.{
+        ok: false,
+        exit_code: 1i32,
+        stdout_bytes: vec.Vec::<u8>.new(),
+        diags: diags,
+        direct_imports: vec.Vec::<u32>.new(),
+        is_module: false,
+    };
+}
+
+fn path_exists(p: &[u8]) -> bool {
+    return io.metadata_bytes(p).is_ok();
+}
+
+// What Lean says about the first import whose `.olean` file is not there. The first directory that has the first part of
+// the name decides, as in Lean.
+fn missing_import(src: &[u8], opts: &frontend.CompileOptions) -> Option<vec.Vec<u8>> {
+    let (_, imports) = frontend.scan_lean_imports(src);
+    for i in 0usize..imports.len() {
+        let nm: &[u8] = imports[i].as_slice();
+        if olean_io.find_olean_path(nm, &opts.setup, opts.search_paths.as_slice()).is_some() {
+            continue;
+        }
+        let mut rel = bytes_util.clone_bytes(nm);
+        let mut first: usize = nm.len();
+        for j in 0usize..nm.len() {
+            if nm[j] == 46u8 {
+                rel[j] = 47u8;
+                first = if j < first then j else first;
+            }
+        }
+        rel.extend_from_slice(b".olean");
+        let mut root_file = bytes_util.clone_bytes(&nm[0usize..first]);
+        root_file.extend_from_slice(b".olean");
+        let mut msg = vec.Vec::<u8>.new();
+        for j in 0usize..opts.search_paths.len() {
+            let dir: &[u8] = opts.search_paths[j].as_slice();
+            if path_exists(path.join_bytes(dir, &nm[0usize..first]).as_slice()) || path_exists(path.join_bytes(dir, root_file.as_slice()).as_slice()) {
+                msg.extend_from_slice(b"object file '");
+                msg.extend_from_slice(path.join_bytes(dir, rel.as_slice()).as_slice());
+                msg.extend_from_slice(b"' of module ");
+                msg.extend_from_slice(nm);
+                msg.extend_from_slice(b" does not exist");
+                return Option.Some(msg);
+            }
+        }
+        msg.extend_from_slice(b"unknown module prefix '");
+        msg.extend_from_slice(&nm[0usize..first]);
+        msg.extend_from_slice(b"'\n\nNo directory '");
+        msg.extend_from_slice(&nm[0usize..first]);
+        msg.extend_from_slice(b"' or file '");
+        msg.extend_from_slice(root_file.as_slice());
+        msg.extend_from_slice(b"' in the search path entries:");
+        for j in 0usize..opts.search_paths.len() {
+            msg.push(10u8);
+            msg.extend_from_slice(opts.search_paths[j].as_slice());
+        }
+        return Option.Some(msg);
+    }
+    return Option.None;
+}
+
+// Compiles a file. If it is one of the audits that are built in, the audit runs in the place of its program; with any
+// other `run_cmd` at the start of a line the file is refused before anything else is said about it. All messages are in
+// `diags`, in their order: `opts.json_out` makes the frontend put the answers of `#eval` and the like there too.
+pub fn compile(env: &mut arena_ast.Env, name: &[u8], src: &[u8], opts: &frontend.CompileOptions) -> frontend.CompileResult {
+    match missing_import(src, opts) {
+        Option.Some(msg) => { return refused(name, 1u32, msg); }
+        Option.None => {}
+    }
+    if !has_run_cmd(src) {
+        return frontend.compile_lean_file(env, name, src, opts);
+    }
+    match find_program(src) {
+        Result.Ok(p) => {
+            let mut res = frontend.compile_lean_file(env, name, p.rest.as_slice(), opts);
+            if !res.ok {
+                return res;
+            }
+            let mut said = vec.Vec::<u8>.new();
+            let mut found = vec.Vec::<eval_meta.DiagMsg>.new();
+            if !run(env, &p, name, res.direct_imports.as_slice(), &mut said, &mut found) {
+                res.ok = false;
+                res.exit_code = 1i32;
+            }
+            // What a command prints is one message, before those that it logs
+            if said.len() > 0usize {
+                res.diags.push(at_command(eval_meta.mk_diag(name, p.run_line, 0u32, 0u32, said)));
+            }
+            let mut back = vec.Vec::<eval_meta.DiagMsg>.new();
+            loop {
+                let Option.Some(d) = found.pop() else { break; };
+                back.push(d);
+            }
+            loop {
+                let Option.Some(d) = back.pop() else { break; };
+                let of_command: bool = d.line == p.run_line;
+                res.diags.push(if of_command then at_command(d) else d);
+            }
+            return res;
+        }
+        Result.Err((line, msg)) => { return refused(name, line, msg); }
+    }
+}

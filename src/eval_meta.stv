@@ -1,0 +1,132 @@
+// Messages in Lean's formats, and the entry points for `#print axioms`, `#eval`, `lean --run` and `run_cmd`.
+
+import std.vec;
+import arena_ast;
+import axioms;
+import bytes_util;
+import values;
+
+// ---- Messages ----
+
+pub struct DiagMsg {
+    pub file_name: vec.Vec<u8>,
+    pub line: u32,
+    pub col: u32,
+    pub end_line: u32,
+    pub end_col: u32,
+    pub severity: u32, // 0 = info, 1 = warning, 2 = error
+    pub caption: vec.Vec<u8>,
+    pub data: vec.Vec<u8>,
+}
+
+fn push_severity(out: &mut vec.Vec<u8>, sev: u32) {
+    if sev == 0u32 {
+        out.extend_from_slice(b"info");
+    } else if sev == 1u32 {
+        out.extend_from_slice(b"warning");
+    } else {
+        out.extend_from_slice(b"error");
+    }
+}
+
+// Lean shows an answer without its position
+pub fn format_diag_plain(d: &DiagMsg, out: &mut vec.Vec<u8>) {
+    if d.severity != 0u32 {
+        out.extend_from_slice(d.file_name.as_slice());
+        out.push(58u8); // ':'
+        bytes_util.push_u32_dec(out, d.line);
+        out.push(58u8); // ':'
+        bytes_util.push_u32_dec(out, d.col);
+        out.extend_from_slice(b": ");
+        push_severity(out, d.severity);
+        out.extend_from_slice(b": ");
+    }
+    out.extend_from_slice(d.data.as_slice());
+    if out.len() == 0usize || out[out.len() - 1usize] != 10u8 {
+        out.push(10u8);
+    }
+}
+
+pub fn format_diag_json(d: &DiagMsg, out: &mut vec.Vec<u8>) {
+    out.extend_from_slice(b"{\"caption\":\"");
+    bytes_util.push_json_escaped(out, d.caption.as_slice());
+    out.extend_from_slice(b"\",\"data\":\"");
+    bytes_util.push_json_escaped(out, d.data.as_slice());
+    out.extend_from_slice(b"\",\"endPos\":{\"column\":");
+    bytes_util.push_u32_dec(out, d.end_col);
+    out.extend_from_slice(b",\"line\":");
+    bytes_util.push_u32_dec(out, d.end_line);
+    out.extend_from_slice(b"},\"fileName\":\"");
+    bytes_util.push_json_escaped(out, d.file_name.as_slice());
+    out.extend_from_slice(b"\",\"isSilent\":false,\"keepFullRange\":false,\"kind\":\"[anonymous]\",\"pos\":{\"column\":");
+    bytes_util.push_u32_dec(out, d.col);
+    out.extend_from_slice(b",\"line\":");
+    bytes_util.push_u32_dec(out, d.line);
+    out.extend_from_slice(b"},\"severity\":\"");
+    if d.severity == 0u32 {
+        out.extend_from_slice(b"information");
+    } else {
+        push_severity(out, d.severity);
+    }
+    out.extend_from_slice(b"\"}\n");
+}
+
+pub fn mk_diag(
+    file_name: &[u8],
+    line: u32,
+    col: u32,
+    severity: u32,
+    data: vec.Vec<u8>,
+) -> DiagMsg {
+    return DiagMsg.{
+        file_name: bytes_util.clone_bytes(file_name),
+        line: line,
+        col: col,
+        end_line: line,
+        end_col: col,
+        severity: severity,
+        caption: vec.Vec::<u8>.new(),
+        data: data,
+    };
+}
+
+// ---- Axioms, see `axioms.stv` ----
+
+pub fn format_print_axioms(env: &mut arena_ast.Env, decl_name: u32) -> vec.Vec<u8> {
+    return axioms.print_axioms(env, decl_name);
+}
+
+// ---- Values and programs, see `values.stv` ----
+
+// The value of a closed term as text: a string itself, a number in digits
+pub fn eval_expr_to_string(env: &mut arena_ast.Env, e: u32) -> Result<vec.Vec<u8>, vec.Vec<u8>> {
+    return values.eval_text(env, e);
+}
+
+// The exit code of the program, or what belongs on the standard error
+pub fn run_main_io(
+    env: &mut arena_ast.Env,
+    main_decl_name: u32,
+    cli_args: &[vec.Vec<u8>],
+    stdout_buf: &mut vec.Vec<u8>,
+) -> Result<i32, vec.Vec<u8>> {
+    return values.run_main(env, main_decl_name, cli_args, stdout_buf);
+}
+
+// `run_cmd` holds a program that Lean compiles and runs while it reads the file. There is no interpreter for these
+// here, and what the program would have said is not known: an error. The audits of the skills never come here, see
+// `audits.stv`.
+pub const RUN_CMD_REFUSED: &[u8] = b"barline cannot run this `run_cmd`: it has no interpreter for programs over the environment, only the audits of the skills are built in";
+
+pub fn execute_run_cmd(
+    _env: &mut arena_ast.Env,
+    file_name: &[u8],
+    _full_file_src: &[u8],
+    _cmd_src: &[u8],
+    cmd_line: u32,
+    _stdout_buf: &mut vec.Vec<u8>,
+    diags: &mut vec.Vec<DiagMsg>,
+) -> bool {
+    diags.push(mk_diag(file_name, cmd_line, 0u32, 2u32, bytes_util.clone_bytes(RUN_CMD_REFUSED)));
+    return false;
+}

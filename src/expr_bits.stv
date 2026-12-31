@@ -1,0 +1,78 @@
+// Pure-core Lean 4.37.1 Expr.Data bitfield and Murmur3 mixHash operations.
+// All eight functions are total and trap-free on every u64 input.
+
+pub fn expr_mk_app_data(fn_data: u64, arg_data: u64) -> u64 without(trap) {
+    let h0: u32 = fn_data as% u32;
+    let k0: u32 = (arg_data as% u32) *% 0xcc9e2d51u32;
+    let k1: u32 = k0 ^ (k0 >>% 15u32);
+    let k2: u32 = k1 *% 0x1b873593u32;
+    let x0: u32 = h0 ^ k2;
+    let x1: u32 = (x0 >>% 19u32) | (x0 <<% 13u32);
+    let x2: u32 = (x1 *% 5u32) +% 0xe6546b64u32;
+    let flags: u64 = (fn_data | arg_data) & 0x00000F0000000000u64;
+    let d0: u32 = ((fn_data >>% 32u64) & 0xFFu64) as% u32;
+    let d1: u32 = ((arg_data >>% 32u64) & 0xFFu64) as% u32;
+    let dm: u32 = (d0 < d1).select(d1, d0);
+    let depth: u32 = (dm < 254u32).select(dm, 254u32) +% 1u32;
+    let r0: u64 = fn_data >>% 44u64;
+    let r1: u64 = arg_data >>% 44u64;
+    let range: u64 = (r0 < r1).select(r1, r0);
+    return ((x2 as u64) | flags) +% ((depth as u64) <<% 32u64) +% (range <<% 44u64);
+}
+
+pub fn expr_data_hash(d: u64) -> u64 without(trap) {
+    return d;
+}
+
+pub fn expr_data_approx_depth(d: u64) -> u32 without(trap) {
+    return ((d >>% 32u64) & 0xFFu64) as% u32;
+}
+
+pub fn expr_data_loose_bvar_range(d: u64) -> u32 without(trap) {
+    return (d >>% 44u64) as% u32;
+}
+
+pub fn expr_data_has_fvar(d: u64) -> u32 without(trap) {
+    return ((d >>% 40u64) & 1u64) as% u32;
+}
+
+pub fn expr_data_has_expr_mvar(d: u64) -> u32 without(trap) {
+    return ((d >>% 41u64) & 1u64) as% u32;
+}
+
+pub fn expr_data_has_level_mvar(d: u64) -> u32 without(trap) {
+    return ((d >>% 42u64) & 1u64) as% u32;
+}
+
+pub fn expr_data_has_level_param(d: u64) -> u32 without(trap) {
+    return ((d >>% 43u64) & 1u64) as% u32;
+}
+
+// Thin helper packing a non-app Expr.Data word (raw hash, approx_depth, loose_bvar_range, 4 flag bits).
+pub fn pack_expr_data(
+    hash: u32,
+    bvar_range: u32,
+    approx_depth: u32,
+    has_fvar: bool,
+    has_expr_mvar: bool,
+    has_level_mvar: bool,
+    has_level_param: bool,
+) -> u64 without(trap) {
+    let d: u32 = if approx_depth < 255u32 then approx_depth else 255u32;
+    let r: u32 = if bvar_range < 0xFFFFFu32 then bvar_range else 0xFFFFFu32;
+    let f0: u64 = if has_fvar then 1u64 <<% 40u64 else 0u64;
+    let f1: u64 = if has_expr_mvar then 1u64 <<% 41u64 else 0u64;
+    let f2: u64 = if has_level_mvar then 1u64 <<% 42u64 else 0u64;
+    let f3: u64 = if has_level_param then 1u64 <<% 43u64 else 0u64;
+    return (hash as u64) | ((d as u64) <<% 32u64) | f0 | f1 | f2 | f3 | ((r as u64) <<% 44u64);
+}
+
+// Lean 4.37.1 Murmur3-style 32-bit mixHash helper.
+pub fn mix_hash32(h: u32, k: u32) -> u32 without(trap) {
+    let mut k1: u32 = k *% 0xcc9e2d51u32;
+    k1 = k1 ^ (k1 >>% 15u32);
+    k1 = k1 *% 0x1b873593u32;
+    let mut h1: u32 = h ^ k1;
+    h1 = (h1 >>% 19u32) | (h1 <<% 13u32);
+    return (h1 *% 5u32) +% 0xe6546b64u32;
+}

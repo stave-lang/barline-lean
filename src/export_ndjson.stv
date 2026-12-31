@@ -1,0 +1,1983 @@
+// Streaming parser and kernel verifier for Lean 4.37.1 lean4export 3.1.0 NDJSON format.
+// Validates every UTF-8 string via utf8_bits and checks every declaration via lkernel.stv.
+
+import std.atomic;
+import std.mem;
+import std.thread;
+import limits;
+import std.vec;
+import arena_ast;
+import bignat;
+import bytes_util;
+import export_index;
+import lkernel;
+import utf8_bits;
+
+pub struct ExportOptions {
+    pub has_allowlist: bool,
+    pub permitted_axioms: vec.Vec<vec.Vec<u8>>,
+    pub pp_decls: vec.Vec<vec.Vec<u8>>,
+    pub quiet: bool,
+    // Workers that check at the same time; 0: as many as fit the file and the machine
+    pub jobs: usize,
+}
+
+pub struct ExportSummary {
+    pub ok: bool,
+    pub decl_count: u32,
+    pub axiom_count: u32,
+    pub def_count: u32,
+    pub thm_count: u32,
+    pub ind_count: u32,
+    pub quot_count: u32,
+    pub err_msg: vec.Vec<u8>,
+}
+
+struct JsonCursor {
+    pos: usize,
+}
+
+fn jc_skip_ws(s: &[u8], c: &mut JsonCursor) {
+    while c.pos < s.len() {
+        let b: u8 = s[c.pos];
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            c.pos = c.pos + 1usize;
+        } else {
+            break;
+        }
+    }
+}
+
+fn jc_eat(s: &[u8], c: &mut JsonCursor, ch: u8) -> bool {
+    jc_skip_ws(s, c);
+    if c.pos < s.len() && s[c.pos] == ch {
+        c.pos = c.pos + 1usize;
+        return true;
+    }
+    return false;
+}
+
+fn hex_digit(b: u8) -> Option<u32> {
+    if b >= 48u8 && b <= 57u8 {
+        return Option.Some((b - 48u8) as u32);
+    }
+    if b >= 65u8 && b <= 70u8 {
+        return Option.Some((b - 55u8) as u32);
+    }
+    if b >= 97u8 && b <= 102u8 {
+        return Option.Some((b - 87u8) as u32);
+    }
+    return Option.None;
+}
+
+fn push_utf8_cp(out: &mut vec.Vec<u8>, cp: u32) {
+    let tagged_sz: u32 = utf8_bits.char_utf8_size(cp);
+    if tagged_sz == 3u32 {
+        out.push(cp as% u8);
+    } else if tagged_sz == 5u32 {
+        out.push((0xC0u32 | (cp >>% 6u32)) as% u8);
+        out.push((0x80u32 | (cp & 0x3Fu32)) as% u8);
+    } else if tagged_sz == 7u32 {
+        out.push((0xE0u32 | (cp >>% 12u32)) as% u8);
+        out.push((0x80u32 | ((cp >>% 6u32) & 0x3Fu32)) as% u8);
+        out.push((0x80u32 | (cp & 0x3Fu32)) as% u8);
+    } else {
+        out.push((0xF0u32 | (cp >>% 18u32)) as% u8);
+        out.push((0x80u32 | ((cp >>% 12u32) & 0x3Fu32)) as% u8);
+        out.push((0x80u32 | ((cp >>% 6u32) & 0x3Fu32)) as% u8);
+        out.push((0x80u32 | (cp & 0x3Fu32)) as% u8);
+    }
+}
+
+fn jc_parse_hex4(s: &[u8], c: &mut JsonCursor) -> Option<u32> {
+    if c.pos + 4usize > s.len() {
+        return Option.None;
+    }
+    let d0 = hex_digit(s[c.pos])?;
+    let d1 = hex_digit(s[c.pos + 1usize])?;
+    let d2 = hex_digit(s[c.pos + 2usize])?;
+    let d3 = hex_digit(s[c.pos + 3usize])?;
+    c.pos = c.pos + 4usize;
+    return Option.Some((d0 <<% 12u32) | (d1 <<% 8u32) | (d2 <<% 4u32) | d3);
+}
+
+fn jc_parse_str(s: &[u8], c: &mut JsonCursor) -> Option<vec.Vec<u8>> {
+    if !jc_eat(s, c, 34u8) {
+        return Option.None;
+    }
+    let start: usize = c.pos;
+    let mut plain: usize = start;
+    while plain < s.len() && s[plain] != 34u8 && s[plain] != 92u8 {
+        plain = plain + 1usize;
+    }
+    let mut out = vec.Vec::<u8>.from_slice(&s[start..plain]);
+    c.pos = plain;
+    while c.pos < s.len() {
+        let b: u8 = s[c.pos];
+        c.pos = c.pos + 1usize;
+        if b == 34u8 {
+            if !utf8_bits.validate_utf8_bytes(out.as_slice()) {
+                return Option.None;
+            }
+            return Option.Some(out);
+        }
+        if b == 92u8 {
+            if c.pos >= s.len() {
+                return Option.None;
+            }
+            let e: u8 = s[c.pos];
+            c.pos = c.pos + 1usize;
+            if e == 34u8 || e == 92u8 || e == 47u8 {
+                out.push(e);
+            } else if e == 98u8 {
+                out.push(8u8);
+            } else if e == 102u8 {
+                out.push(12u8);
+            } else if e == 110u8 {
+                out.push(10u8);
+            } else if e == 114u8 {
+                out.push(13u8);
+            } else if e == 116u8 {
+                out.push(9u8);
+            } else if e == 117u8 {
+                let cp1 = jc_parse_hex4(s, c)?;
+                if cp1 >= 0xD800u32 && cp1 <= 0xDBFFu32 {
+                    if c.pos + 2usize <= s.len() && s[c.pos] == 92u8 && s[c.pos + 1usize] == 117u8 {
+                        c.pos = c.pos + 2usize;
+                        let cp2 = jc_parse_hex4(s, c)?;
+                        if cp2 < 0xDC00u32 || cp2 > 0xDFFFu32 {
+                            return Option.None;
+                        }
+                        let full: u32 = 0x10000u32 + ((cp1 - 0xD800u32) <<% 10u32) + (cp2 - 0xDC00u32);
+                        push_utf8_cp(&mut out, full);
+                    } else {
+                        return Option.None;
+                    }
+                } else {
+                    push_utf8_cp(&mut out, cp1);
+                }
+            } else {
+                return Option.None;
+            }
+        } else {
+            out.push(b);
+        }
+    }
+    return Option.None;
+}
+
+// The key of an object, as it stands in the line. Exporters write plain names; one with an escape
+// is refused, or it could go unrecognised and its value be ignored.
+fn jc_parse_key(s: &[u8], c: &mut JsonCursor) -> Option<&[u8]> from s {
+    if !jc_eat(s, c, 34u8) {
+        return Option.None;
+    }
+    let start: usize = c.pos;
+    while c.pos < s.len() {
+        let b: u8 = s[c.pos];
+        c.pos = c.pos + 1usize;
+        if b == 34u8 {
+            return Option.Some(&s[start..c.pos - 1usize]);
+        }
+        if b == 92u8 {
+            return Option.None;
+        }
+    }
+    return Option.None;
+}
+
+fn jc_parse_u64(s: &[u8], c: &mut JsonCursor) -> Option<u64> {
+    jc_skip_ws(s, c);
+    let start: usize = c.pos;
+    while c.pos < s.len() && s[c.pos] >= 48u8 && s[c.pos] <= 57u8 {
+        c.pos = c.pos + 1usize;
+    }
+    return bytes_util.parse_u64_dec(&s[start..c.pos]);
+}
+
+fn jc_parse_u32(s: &[u8], c: &mut JsonCursor) -> Option<u32> {
+    let v = jc_parse_u64(s, c)?;
+    if v > 0xFFFFFFFFu64 {
+        return Option.None;
+    }
+    return Option.Some(v as% u32);
+}
+
+fn jc_parse_bool(s: &[u8], c: &mut JsonCursor) -> Option<bool> {
+    jc_skip_ws(s, c);
+    if bytes_util.bytes_starts_with(&s[c.pos..s.len()], b"true") {
+        c.pos = c.pos + 4usize;
+        return Option.Some(true);
+    }
+    if bytes_util.bytes_starts_with(&s[c.pos..s.len()], b"false") {
+        c.pos = c.pos + 5usize;
+        return Option.Some(false);
+    }
+    return Option.None;
+}
+
+rec fn jc_skip_value(s: &[u8], c: &mut JsonCursor) -> bool {
+    jc_skip_ws(s, c);
+    if c.pos >= s.len() {
+        return false;
+    }
+    let b: u8 = s[c.pos];
+    if b == 34u8 {
+        return jc_parse_str(s, c).is_some();
+    }
+    if b == 123u8 {
+        c.pos = c.pos + 1usize;
+        jc_skip_ws(s, c);
+        if c.pos < s.len() && s[c.pos] == 125u8 {
+            c.pos = c.pos + 1usize;
+            return true;
+        }
+        loop {
+            if jc_parse_str(s, c).is_none() || !jc_eat(s, c, 58u8) || !jc_skip_value(s, c) {
+                return false;
+            }
+            if jc_eat(s, c, 44u8) {
+                continue;
+            }
+            return jc_eat(s, c, 125u8);
+        }
+    }
+    if b == 91u8 {
+        c.pos = c.pos + 1usize;
+        jc_skip_ws(s, c);
+        if c.pos < s.len() && s[c.pos] == 93u8 {
+            c.pos = c.pos + 1usize;
+            return true;
+        }
+        loop {
+            if !jc_skip_value(s, c) {
+                return false;
+            }
+            if jc_eat(s, c, 44u8) {
+                continue;
+            }
+            return jc_eat(s, c, 93u8);
+        }
+    }
+    if b == 116u8 && bytes_util.bytes_starts_with(&s[c.pos..s.len()], b"true") {
+        c.pos = c.pos + 4usize;
+        return true;
+    }
+    if b == 102u8 && bytes_util.bytes_starts_with(&s[c.pos..s.len()], b"false") {
+        c.pos = c.pos + 5usize;
+        return true;
+    }
+    if b == 110u8 && bytes_util.bytes_starts_with(&s[c.pos..s.len()], b"null") {
+        c.pos = c.pos + 4usize;
+        return true;
+    }
+    let start: usize = c.pos;
+    while c.pos < s.len() {
+        let ch: u8 = s[c.pos];
+        if (ch >= 48u8 && ch <= 57u8) || ch == 45u8 || ch == 43u8 || ch == 46u8 || ch == 101u8 || ch == 69u8 {
+            c.pos = c.pos + 1usize;
+        } else {
+            break;
+        }
+    }
+    return c.pos > start;
+}
+
+fn jc_parse_u32_array(s: &[u8], c: &mut JsonCursor) -> Option<vec.Vec<u32>> {
+    if !jc_eat(s, c, 91u8) {
+        return Option.None;
+    }
+    let mut out = vec.Vec::<u32>.new();
+    jc_skip_ws(s, c);
+    if c.pos < s.len() && s[c.pos] == 93u8 {
+        c.pos = c.pos + 1usize;
+        return Option.Some(out);
+    }
+    loop {
+        let v = jc_parse_u32(s, c)?;
+        out.push(v);
+        if jc_eat(s, c, 44u8) {
+            continue;
+        }
+        if !jc_eat(s, c, 93u8) {
+            return Option.None;
+        }
+        return Option.Some(out);
+    }
+}
+
+fn parse_binder_info(s: &[u8]) -> u32 {
+    if bytes_util.bytes_eq(s, b"default") {
+        return arena_ast.BI_DEFAULT;
+    }
+    if bytes_util.bytes_eq(s, b"implicit") {
+        return arena_ast.BI_IMPLICIT;
+    }
+    if bytes_util.bytes_eq(s, b"strictImplicit") {
+        return arena_ast.BI_STRICT_IMPLICIT;
+    }
+    if bytes_util.bytes_eq(s, b"instImplicit") {
+        return arena_ast.BI_INST_IMPLICIT;
+    }
+    return arena_ast.BI_DEFAULT;
+}
+
+// The kernel's error message together with the declaration it is about
+fn err_with_decl(env: &arena_ast.Env, nm: u32) -> vec.Vec<u8> {
+    let mut m = bytes_util.clone_bytes(env.err_msg.as_slice());
+    m.extend_from_slice(b" (in declaration '");
+    arena_ast.name_append_bytes(env, nm, &mut m);
+    m.extend_from_slice(b"')");
+    return m;
+}
+
+fn parse_safety(s: &[u8]) -> u32 {
+    if bytes_util.bytes_eq(s, b"unsafe") {
+        return arena_ast.SAFETY_UNSAFE;
+    }
+    if bytes_util.bytes_eq(s, b"partial") {
+        return arena_ast.SAFETY_PARTIAL;
+    }
+    return arena_ast.SAFETY_SAFE;
+}
+
+fn map_ensure(tbl: &mut vec.Vec<u32>, idx: u32, val: u32) {
+    while tbl.len() <= (idx as usize) {
+        tbl.push(arena_ast.NONE_ID);
+    }
+    tbl[idx as usize] = val;
+}
+
+fn map_get(tbl: &[u32], idx: u32) -> Option<u32> {
+    if (idx as usize) >= tbl.len() {
+        return Option.None;
+    }
+    let v: u32 = tbl[idx as usize];
+    return if v == arena_ast.NONE_ID then Option.None else Option.Some(v);
+}
+
+fn map_names(tbl: &[u32], idxs: &[u32]) -> Option<vec.Vec<u32>> {
+    let mut out = vec.Vec::<u32>.new();
+    for i in 0usize..idxs.len() {
+        out.push(map_get(tbl, idxs[i])?);
+    }
+    return Option.Some(out);
+}
+
+fn parse_hints(s: &[u8], c: &mut JsonCursor) -> (u32, u32) {
+    jc_skip_ws(s, c);
+    if c.pos < s.len() && s[c.pos] == 34u8 {
+        let Option.Some(st) = jc_parse_str(s, c) else {
+            return (arena_ast.HINT_OPAQUE, 0u32);
+        };
+        if bytes_util.bytes_eq(st.as_slice(), b"abbrev") {
+            return (arena_ast.HINT_ABBREV, 0u32);
+        }
+        return (arena_ast.HINT_OPAQUE, 0u32);
+    }
+    if jc_eat(s, c, 123u8) {
+        let mut hk: u32 = arena_ast.HINT_OPAQUE;
+        let mut hh: u32 = 0u32;
+        jc_skip_ws(s, c);
+        if c.pos < s.len() && s[c.pos] == 125u8 {
+            c.pos = c.pos + 1usize;
+            return (hk, hh);
+        }
+        loop {
+            let Option.Some(key) = jc_parse_str(s, c) else {
+                return (hk, hh);
+            };
+            if !jc_eat(s, c, 58u8) {
+                return (hk, hh);
+            }
+            if bytes_util.bytes_eq(key.as_slice(), b"regular") {
+                hk = arena_ast.HINT_REGULAR;
+                hh = jc_parse_u32(s, c).unwrap_or(0u32);
+            } else {
+                let _ = jc_skip_value(s, c);
+            }
+            if jc_eat(s, c, 44u8) {
+                continue;
+            }
+            let _ = jc_eat(s, c, 125u8);
+            return (hk, hh);
+        }
+    }
+    let _ = jc_skip_value(s, c);
+    return (arena_ast.HINT_OPAQUE, 0u32);
+}
+
+fn axiom_is_allowed(opts: &ExportOptions, name_bytes: &[u8]) -> bool {
+    if !opts.has_allowlist {
+        return true;
+    }
+    for i in 0usize..opts.permitted_axioms.len() {
+        if bytes_util.bytes_eq(opts.permitted_axioms[i].as_slice(), name_bytes) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Terms that only the check of one declaration made. The declaration itself was read before
+// them, and nothing is loaded lazily here, so they can go. That keeps the table of expressions
+// small, and with it the time of a lookup.
+fn drop_check_terms(env: &mut arena_ast.Env, n_exprs: usize, n_lists: usize) {
+    if arena_ast.node_count(env) > n_exprs {
+        arena_ast.drop_exprs_from(env, n_exprs, n_lists);
+    }
+}
+
+const AXIOMS_UNKNOWN: u32 = 0xFFFFFFFFu32;
+const AXIOMS_FINE: u32 = 0u32;
+
+// Which axioms a file may use, asked per declaration. All memos together make it one walk over the
+// expressions of the file.
+struct AxiomWalk {
+    // Per declaration: an axiom that it rests on and that is refused, or AXIOMS_FINE
+    refused: vec.Vec<u32>,
+    // Expressions of the environment, and of the index, without such an axiom
+    fine: vec.Vec<bool>,
+    fine_in_file: vec.Vec<bool>,
+}
+
+fn axiom_walk_new() -> AxiomWalk {
+    return AxiomWalk.{ refused: vec.Vec::<u32>.new(), fine: vec.Vec::<bool>.new(), fine_in_file: vec.Vec::<bool>.new() };
+}
+
+// An axiom that `nm` rests on, directly or not, and that is not permitted or was given another
+// statement; AXIOMS_FINE if there is none.
+rec fn refused_axiom(env: &mut arena_ast.Env, opts: &ExportOptions, src: &Source, m: &Maps, w: &mut AxiomWalk, nm: u32) -> u32 {
+    let Option.Some(di) = arena_ast.env_find_decl(env, nm) else {
+        return AXIOMS_FINE;
+    };
+    while w.refused.len() <= (di as usize) {
+        w.refused.push(AXIOMS_UNKNOWN);
+    }
+    if w.refused[di as usize] != AXIOMS_UNKNOWN {
+        return w.refused[di as usize];
+    }
+    w.refused[di as usize] = AXIOMS_FINE;
+    let mut res: u32 = AXIOMS_FINE;
+    if env.decls[di as usize].kind == arena_ast.DK_AXIOM {
+        if axiom_is_refused(env, opts, nm) {
+            res = nm;
+        }
+    } else {
+        let ty: u32 = env.decls[di as usize].ty;
+        let value: u32 = env.decls[di as usize].value;
+        res = refused_in_expr(env, opts, src, m, w, ty);
+        if res == AXIOMS_FINE && value != arena_ast.NONE_ID {
+            res = refused_in_expr(env, opts, src, m, w, value);
+        }
+        if res == AXIOMS_FINE && (di as usize) < m.proof_of.len() && m.proof_of[di as usize] != arena_ast.NONE_ID {
+            res = refused_in_file(env, opts, src, m, w, m.proof_of[di as usize]);
+        }
+    }
+    w.refused[di as usize] = res;
+    return res;
+}
+
+fn axiom_is_refused(env: &mut arena_ast.Env, opts: &ExportOptions, nm: u32) -> bool {
+    let s = arena_ast.name_to_string(env, nm);
+    return !axiom_is_allowed(opts, s.as_slice()) || lkernel.standard_axiom_changed(env, nm);
+}
+
+rec fn refused_in_expr(env: &mut arena_ast.Env, opts: &ExportOptions, src: &Source, m: &Maps, w: &mut AxiomWalk, e: u32) -> u32 {
+    while w.fine.len() <= (e as usize) {
+        w.fine.push(false);
+    }
+    if w.fine[e as usize] {
+        return AXIOMS_FINE;
+    }
+    let k: u32 = arena_ast.node(env, e).kind;
+    let a: u32 = arena_ast.node(env, e).a;
+    let b: u32 = arena_ast.node(env, e).b;
+    let c: u32 = arena_ast.node(env, e).c;
+    let d: u32 = arena_ast.node(env, e).d;
+    let mut res: u32 = AXIOMS_FINE;
+    if k == arena_ast.EK_CONST {
+        res = refused_axiom(env, opts, src, m, w, a);
+    } else if k == arena_ast.EK_APP {
+        res = refused_in_expr(env, opts, src, m, w, a);
+        if res == AXIOMS_FINE { res = refused_in_expr(env, opts, src, m, w, b); }
+    } else if k == arena_ast.EK_LAM || k == arena_ast.EK_FORALL || k == arena_ast.EK_LET {
+        res = refused_in_expr(env, opts, src, m, w, b);
+        if res == AXIOMS_FINE { res = refused_in_expr(env, opts, src, m, w, c); }
+        if res == AXIOMS_FINE && k == arena_ast.EK_LET { res = refused_in_expr(env, opts, src, m, w, d); }
+    } else if k == arena_ast.EK_MDATA {
+        res = refused_in_expr(env, opts, src, m, w, a);
+    } else if k == arena_ast.EK_PROJ {
+        res = refused_in_expr(env, opts, src, m, w, c);
+    }
+    if res == AXIOMS_FINE {
+        w.fine[e as usize] = true;
+    }
+    return res;
+}
+
+// The same for an expression of the file by its number there
+rec fn refused_in_file(env: &mut arena_ast.Env, opts: &ExportOptions, src: &Source, m: &Maps, w: &mut AxiomWalk, id: u32) -> u32 {
+    if m.exprs[id as usize] != arena_ast.NONE_ID {
+        return refused_in_expr(env, opts, src, m, w, m.exprs[id as usize]);
+    }
+    while w.fine_in_file.len() <= (id as usize) {
+        w.fine_in_file.push(false);
+    }
+    if w.fine_in_file[id as usize] {
+        return AXIOMS_FINE;
+    }
+    let (n, parts) = export_index.parts_of(&src.index, id);
+    for i in 0usize..n {
+        let res: u32 = refused_in_file(env, opts, src, m, w, parts[i]);
+        if res != AXIOMS_FINE {
+            return res;
+        }
+    }
+    w.fine_in_file[id as usize] = true;
+    return AXIOMS_FINE;
+}
+
+// How the file is read. In the usual form of `lean4export` nearly all lines are expressions, and
+// `export_index` has them as small records. The other lines are read one by one in the order of the
+// file and make the base environment: all declarations, with what the kernel may look into (types,
+// and the values of definitions). A proof or an opaque value is needed only for its own check, so
+// the worker that does it takes it from the index and forgets it afterwards.
+// A file in another form is read line by line, and each declaration is checked when it comes.
+struct Source {
+    indexed: bool,
+    index: export_index.Index,
+}
+
+// By the numbers of the file: the names, levels and expressions of the environment
+struct Maps {
+    names: vec.Vec<u32>,
+    levels: vec.Vec<u32>,
+    exprs: vec.Vec<u32>,
+    // Per declaration of the environment: number of its proof or opaque value in the file
+    proof_of: vec.Vec<u32>,
+}
+
+// Definitions, theorems and opaque constants still to be checked, by their index in the environment
+struct Later {
+    decls: vec.Vec<u32>,
+}
+
+fn maps_new() -> Maps {
+    return Maps.{
+        names: vec.Vec::<u32>.new(),
+        levels: vec.Vec::<u32>.new(),
+        exprs: vec.Vec::<u32>.new(),
+        proof_of: vec.Vec::<u32>.new(),
+    };
+}
+
+// Expression `id` of the file, if it stands before the line that is read now
+fn known_expr(env: &mut arena_ast.Env, src: &Source, m: &mut Maps, known: u32, id: u32) -> Option<u32> {
+    if !src.indexed {
+        return map_get(m.exprs.as_slice(), id);
+    }
+    if id >= known {
+        return Option.None;
+    }
+    return base_expr(env, src, m, id);
+}
+
+// Expression `id` of the index as a part of the base environment
+rec fn base_expr(env: &mut arena_ast.Env, src: &Source, m: &mut Maps, id: u32) -> Option<u32> {
+    let have: u32 = m.exprs[id as usize];
+    if have != arena_ast.NONE_ID {
+        return Option.Some(have);
+    }
+    let (n, parts) = export_index.parts_of(&src.index, id);
+    if n == 0usize {
+        return Option.None;
+    }
+    let mut made: [u32; 3] = [0u32, 0u32, 0u32];
+    for i in 0usize..n {
+        made[i] = base_expr(env, src, m, parts[i])?;
+    }
+    let e: u32 = export_index.make_term(env, &src.index, m.names.as_slice(), id, &made)?;
+    m.exprs[id as usize] = e;
+    return Option.Some(e);
+}
+
+// Expression `id` of the index for one check. `own` has those that are not in the base environment.
+rec fn proof_expr(env: &mut arena_ast.Env, src: &Source, m: &Maps, own: &mut export_index.IdMap, id: u32) -> Option<u32> {
+    let have: u32 = m.exprs[id as usize];
+    if have != arena_ast.NONE_ID {
+        return Option.Some(have);
+    }
+    let seen: Option<u32> = export_index.id_map_get(own, id);
+    if seen.is_some() {
+        return seen;
+    }
+    let (n, parts) = export_index.parts_of(&src.index, id);
+    if n == 0usize {
+        return Option.None;
+    }
+    let mut made: [u32; 3] = [0u32, 0u32, 0u32];
+    for i in 0usize..n {
+        made[i] = proof_expr(env, src, m, own, parts[i])?;
+    }
+    let e: u32 = export_index.make_term(env, &src.index, m.names.as_slice(), id, &made)?;
+    export_index.id_map_set(own, id, e);
+    return Option.Some(e);
+}
+
+// The workers take the declarations in the order of the file, each one that no other has taken
+struct Share {
+    next: atomic.U64,
+    // Place of the first bad declaration that is known: work after it is in vain
+    bad_at: atomic.U64,
+}
+
+view struct Worker {
+    env: arena_ast.Env,
+    checked: u64,
+    bad_at: u64,
+    err_msg: vec.Vec<u8>,
+}
+
+const NOT_BAD: u64 = 0xFFFFFFFFFFFFFFFFu64;
+
+const MANY_BYTES: usize = 16777216usize;
+const DEFAULT_JOBS: usize = 4usize;
+
+fn summary_new() -> ExportSummary {
+    return ExportSummary.{
+        ok: true,
+        decl_count: 0u32,
+        axiom_count: 0u32,
+        def_count: 0u32,
+        thm_count: 0u32,
+        ind_count: 0u32,
+        quot_count: 0u32,
+        err_msg: vec.Vec::<u8>.new(),
+    };
+}
+
+fn run_worker(src: &Source, m: &Maps, later: &[u32], share: &Share, w: &mut Worker) {
+    let mut own = export_index.id_map_new();
+    loop {
+        let k: u64 = share.next.fetch_add(1u64);
+        if k >= later.len() as u64 || k > share.bad_at.load() {
+            break;
+        }
+        let di: u32 = later[k as usize];
+        // From here on the declaration itself and all later ones are unknown
+        w.env.decl_limit = di;
+        let n_exprs: usize = arena_ast.node_count(&w.env);
+        let n_lists: usize = w.env.level_lists.len();
+        if !check_later(&mut w.env, src, m, &mut own, di) {
+            w.bad_at = k;
+            w.err_msg = err_with_decl(&w.env, w.env.decls[di as usize].name);
+            let mut known: u64 = share.bad_at.load();
+            while k < known {
+                match share.bad_at.compare_exchange(known, k) {
+                    Result.Ok(_) => { known = k; }
+                    Result.Err(now) => { known = now; }
+                }
+            }
+            break;
+        }
+        w.checked = w.checked + 1u64;
+        drop_check_terms(&mut w.env, n_exprs, n_lists);
+        export_index.id_map_clear(&mut own);
+    }
+}
+
+fn check_later(env: &mut arena_ast.Env, src: &Source, m: &Maps, own: &mut export_index.IdMap, di: u32) -> bool {
+    let kind: u32 = env.decls[di as usize].kind;
+    let name: u32 = env.decls[di as usize].name;
+    let ty: u32 = env.decls[di as usize].ty;
+    let safety: u32 = env.decls[di as usize].safety;
+    let lparams = lkernel.clone_u32_vec(env.decls[di as usize].lparams.as_slice());
+    let mut value: u32 = env.decls[di as usize].value;
+    if value == arena_ast.NONE_ID {
+        let Option.Some(v) = proof_expr(env, src, m, own, m.proof_of[di as usize]) else {
+            arena_ast.env_set_err(env, b"unknown ID in def/thm/opaque");
+            return false;
+        };
+        value = v;
+    }
+    return lkernel.check_def_like_only(env, kind, name, lparams.as_slice(), ty, value, safety);
+}
+
+// Empties `data` when it is no longer needed: the rest of the check needs the memory
+pub fn verify_export_ndjson(
+    env: &mut arena_ast.Env,
+    data: &mut vec.Vec<u8>,
+    opts: &ExportOptions,
+) -> (ExportSummary, vec.Vec<u8>) {
+    let mut jobs: usize = opts.jobs;
+    if jobs == 0usize {
+        let cpus: usize = if data.len() < MANY_BYTES then 1usize else thread.workers();
+        jobs = if cpus < DEFAULT_JOBS then cpus else DEFAULT_JOBS;
+    }
+    if jobs > 1usize && !limits.may_use_threads() { jobs = 1usize; }
+    let mut src = Source.{ indexed: false, index: export_index.index_file(data, jobs) };
+    src.indexed = src.index.usual;
+    let mut m = maps_new();
+    let mut later = Later.{ decls: vec.Vec::<u32>.new() };
+    let text: &[u8] = if src.indexed then src.index.text.as_slice() else data.as_slice();
+    let mut summary = read_lines(env, text, opts, &src, &mut m, &mut later);
+    if src.indexed {
+        src.index.text = vec.Vec::<u8>.new();
+        src.index.lines = vec.Vec::<export_index.Line>.new();
+        check_all_later(env, opts, &src, &m, &mut later, &mut summary, jobs);
+    }
+    let shown = if summary.ok then print_decls(env, opts) else vec.Vec::<u8>.new();
+    return (summary, shown);
+}
+
+// Checks what `read_lines` has left. If something is bad, `summary` gets the first one of the file;
+// what `read_lines` found bad stands after all of `later`.
+fn check_all_later(
+    env: &mut arena_ast.Env,
+    opts: &ExportOptions,
+    src: &Source,
+    m: &Maps,
+    later: &mut Later,
+    summary: &mut ExportSummary,
+    jobs: usize,
+) {
+    // An error of `read_lines` is in `summary`; the declarations before it are still to be checked
+    env.has_err = false;
+    env.err_msg = vec.Vec::<u8>.new();
+    if opts.has_allowlist {
+        let mut any: bool = false;
+        for di in 0usize..env.decls.len() {
+            let nm: u32 = env.decls[di].name;
+            if env.decls[di].kind == arena_ast.DK_AXIOM && axiom_is_refused(env, opts, nm) {
+                any = true;
+            }
+        }
+        let mut w = axiom_walk_new();
+        let mut k: usize = 0usize;
+        while any && k < later.decls.len() {
+            let nm: u32 = env.decls[later.decls[k] as usize].name;
+            let bad: u32 = refused_axiom(env, opts, src, m, &mut w, nm);
+            k = k + 1usize;
+            if bad != AXIOMS_FINE {
+                summary.ok = false;
+                summary.err_msg = axiom_message(env, opts, nm, bad);
+                later.decls.truncate(k);
+            }
+        }
+    }
+    let bad = run_workers(env, src, m, later.decls.as_slice(), jobs);
+    if bad.is_some() {
+        summary.ok = false;
+        summary.err_msg = bad.unwrap();
+    }
+}
+
+// Checks the declarations `todo` on top of `base`; the message for the first bad one
+fn run_workers(base: &arena_ast.Env, src: &Source, m: &Maps, todo: &[u32], jobs: usize) -> Option<vec.Vec<u8>> {
+    let share = Share.{ next: atomic.U64.new(0u64), bad_at: atomic.U64.new(NOT_BAD) };
+    let mut ws = vec.Vec::<Worker>.new();
+    for _ in 0usize..jobs {
+        ws.push(Worker.{ env: arena_ast.env_over(base), checked: 0u64, bad_at: NOT_BAD, err_msg: vec.Vec::<u8>.new() });
+    }
+    thread.par_for_mut(ws.as_mut_slice(), fn(_i: usize, w: &mut Worker) {
+        arena_ast.env_copy_rest(base, &mut w.env);
+        run_worker(src, m, todo, &share, w);
+    });
+    let mut checked: u64 = 0u64;
+    let mut at: usize = 0usize;
+    for i in 0usize..ws.len() {
+        checked = checked + ws[i].checked;
+        if ws[i].bad_at < ws[at].bad_at {
+            at = i;
+        }
+    }
+    if ws[at].bad_at != NOT_BAD {
+        return Option.Some(mem.replace(&mut ws[at].err_msg, vec.Vec::<u8>.new()));
+    }
+    if checked != todo.len() as u64 {
+        // Cannot happen; if it does, something is unchecked
+        return Option.Some(bytes_util.clone_bytes(b"internal error: the workers did not check every declaration"));
+    }
+    return Option.None;
+}
+
+fn axiom_message(env: &arena_ast.Env, opts: &ExportOptions, nm: u32, bad: u32) -> vec.Vec<u8> {
+    let ab = arena_ast.name_to_string(env, bad);
+    let changed: bool = axiom_is_allowed(opts, ab.as_slice());
+    let mut m = bytes_util.clone_bytes(if changed then b"axiom does not state what it states in Lean 4.37.1, used by " else b"unpermitted axiom used by ");
+    arena_ast.name_append_bytes(env, nm, &mut m);
+    m.extend_from_slice(b": ");
+    m.extend_from_slice(ab.as_slice());
+    return m;
+}
+
+// The declarations that the user wants to see
+fn print_decls(env: &arena_ast.Env, opts: &ExportOptions) -> vec.Vec<u8> {
+    let mut pp_out = vec.Vec::<u8>.new();
+    for pi in 0usize..opts.pp_decls.len() {
+        let want: &[u8] = opts.pp_decls[pi].as_slice();
+        for di in 0usize..env.decls.len() {
+            let nm_str = arena_ast.name_to_string(env, env.decls[di].name);
+            if bytes_util.bytes_eq(nm_str.as_slice(), want) {
+                pp_out.extend_from_slice(nm_str.as_slice());
+                pp_out.extend_from_slice(b" : ");
+                arena_ast.ex_append_pp(env, env.decls[di].ty, &mut pp_out, 16u32);
+                pp_out.push(10u8);
+            }
+        }
+    }
+    return pp_out;
+}
+
+// Reads the lines of `src`. With an index these are the lines that are not in it, and the
+// definitions, theorems and opaque constants are added unchecked and noted in `later`.
+fn read_lines(
+    env: &mut arena_ast.Env,
+    data: &[u8],
+    opts: &ExportOptions,
+    src: &Source,
+    m: &mut Maps,
+    later: &mut Later,
+) -> ExportSummary {
+    map_ensure(&mut m.names, 0u32, 0u32);
+    map_ensure(&mut m.levels, 0u32, 0u32);
+    if src.indexed {
+        m.exprs = vec.Vec::<u32>.filled(src.index.terms.len(), arena_ast.NONE_ID);
+    }
+    let mut walk = axiom_walk_new();
+    let mut summary = summary_new();
+
+    let mut line_start: usize = 0usize;
+    let total_len: usize = data.len();
+    let mut line_at: usize = 0usize;
+    // Expressions before the line, and the number of the expression that the index expects in it
+    let mut known: u32 = 0u32;
+    let mut expects: u32 = arena_ast.NONE_ID;
+
+    loop {
+        if src.indexed {
+            if line_at >= src.index.lines.len() {
+                break;
+            }
+            line_start = src.index.lines[line_at].start;
+            known = src.index.lines[line_at].known;
+            expects = src.index.lines[line_at].expr;
+            line_at = line_at + 1usize;
+        }
+        if line_start >= total_len {
+            break;
+        }
+        let line_end: usize = match (&data[line_start..total_len]).find_byte(10u8) {
+            Option.Some(k) => line_start + k,
+            Option.None => total_len,
+        };
+        let mut slice_end: usize = line_end;
+        if slice_end > line_start && data[slice_end - 1usize] == 13u8 {
+            slice_end = slice_end - 1usize;
+        }
+        let line: &[u8] = &data[line_start..slice_end];
+        line_start = if line_end < total_len then line_end + 1usize else total_len;
+        if line.len() == 0usize {
+            continue;
+        }
+        if !utf8_bits.validate_utf8_bytes(line) {
+            summary.ok = false;
+            summary.err_msg = bytes_util.clone_bytes(b"invalid UTF-8 in export stream");
+            return summary;
+        }
+
+        let mut c = JsonCursor.{ pos: 0usize };
+        if !jc_eat(line, &mut c, 123u8) {
+            summary.ok = false;
+            summary.err_msg = bytes_util.clone_bytes(b"expected JSON object in export line");
+            return summary;
+        }
+
+        let mut rec_kind: u32 = 0u32;
+        let mut id_val: u32 = 0u32;
+        let mut has_id: bool = false;
+        let mut sub_pre: u32 = 0u32;
+        let mut sub_str = vec.Vec::<u8>.new();
+        let mut sub_num = bignat.bn_zero();
+        let mut sub_a: u32 = 0u32;
+        let mut sub_b: u32 = 0u32;
+        let mut sub_c: u32 = 0u32;
+        let mut sub_d: u32 = 0u32;
+        let mut sub_bi: u32 = arena_ast.BI_DEFAULT;
+        let mut sub_nondep: bool = false;
+        let mut sub_us = vec.Vec::<u32>.new();
+        let mut sub_is_num_lit: bool = false;
+        let mut decl_name: u32 = 0u32;
+        let mut decl_ty: u32 = 0u32;
+        let mut decl_val: u32 = 0u32;
+        let mut decl_lps = vec.Vec::<u32>.new();
+        let mut decl_safety: u32 = arena_ast.SAFETY_SAFE;
+        let mut decl_hk: u32 = arena_ast.HINT_OPAQUE;
+        let mut decl_hh: u32 = 0u32;
+        let mut decl_unsafe: bool = false;
+        let mut ind_types = vec.Vec::<arena_ast.DeclInfo>.new();
+        let mut ind_ctors = vec.Vec::<arena_ast.DeclInfo>.new();
+        let mut ind_recs = vec.Vec::<arena_ast.DeclInfo>.new();
+        let mut parse_ok: bool = true;
+
+        // Kind codes:
+        // 1=meta 2=in_str 3=in_num 4=il_succ 5=il_max 6=il_imax 7=il_param
+        // 8=ie_bvar 9=ie_sort 10=ie_const 11=ie_app 12=ie_lam 13=ie_forall 14=ie_let 15=ie_lit_nat 16=ie_lit_str 17=ie_mdata 18=ie_proj
+        // 20=axiom 21=def 22=thm 23=opaque 24=quot 25=inductive
+        jc_skip_ws(line, &mut c);
+        if c.pos < line.len() && line[c.pos] == 125u8 {
+            continue;
+        }
+        loop {
+            let Option.Some(ks) = jc_parse_key(line, &mut c) else {
+                parse_ok = false;
+                break;
+            };
+            if !jc_eat(line, &mut c, 58u8) {
+                parse_ok = false;
+                break;
+            }
+            if bytes_util.bytes_eq(ks, b"meta") {
+                rec_kind = 1u32;
+                parse_ok = jc_skip_value(line, &mut c);
+            } else if bytes_util.bytes_eq(ks, b"in") || bytes_util.bytes_eq(ks, b"il") || bytes_util.bytes_eq(ks, b"ie") {
+                let Option.Some(v) = jc_parse_u32(line, &mut c) else {
+                    parse_ok = false;
+                    break;
+                };
+                id_val = v;
+                has_id = true;
+            } else if bytes_util.bytes_eq(ks, b"str") {
+                if !jc_eat(line, &mut c, 123u8) {
+                    parse_ok = false;
+                    break;
+                }
+                rec_kind = 2u32;
+                loop {
+                    let Option.Some(sk) = jc_parse_key(line, &mut c) else {
+                        parse_ok = false;
+                        break;
+                    };
+                    if !jc_eat(line, &mut c, 58u8) {
+                        parse_ok = false;
+                        break;
+                    }
+                    if bytes_util.bytes_eq(sk, b"pre") {
+                        let Option.Some(v) = jc_parse_u32(line, &mut c) else {
+                            parse_ok = false;
+                            break;
+                        };
+                        sub_pre = v;
+                    } else if bytes_util.bytes_eq(sk, b"str") {
+                        let Option.Some(sv) = jc_parse_str(line, &mut c) else {
+                            parse_ok = false;
+                            break;
+                        };
+                        sub_str = sv;
+                    } else {
+                        parse_ok = jc_skip_value(line, &mut c);
+                    }
+                    if jc_eat(line, &mut c, 44u8) { continue; }
+                    parse_ok = jc_eat(line, &mut c, 125u8);
+                    break;
+                }
+            } else if bytes_util.bytes_eq(ks, b"num") {
+                if !jc_eat(line, &mut c, 123u8) {
+                    parse_ok = false;
+                    break;
+                }
+                rec_kind = 3u32;
+                loop {
+                    let Option.Some(sk) = jc_parse_key(line, &mut c) else {
+                        parse_ok = false;
+                        break;
+                    };
+                    if !jc_eat(line, &mut c, 58u8) {
+                        parse_ok = false;
+                        break;
+                    }
+                    if bytes_util.bytes_eq(sk, b"pre") {
+                        let Option.Some(v) = jc_parse_u32(line, &mut c) else {
+                            parse_ok = false;
+                            break;
+                        };
+                        sub_pre = v;
+                    } else if bytes_util.bytes_eq(sk, b"i") {
+                        jc_skip_ws(line, &mut c);
+                        if c.pos < line.len() && line[c.pos] == 34u8 {
+                            let Option.Some(ds) = jc_parse_str(line, &mut c) else {
+                                parse_ok = false;
+                                break;
+                            };
+                            let Option.Some(bn) = bignat.bn_parse_dec(ds.as_slice()) else {
+                                parse_ok = false;
+                                break;
+                            };
+                            sub_num = bn;
+                        } else {
+                            let start: usize = c.pos;
+                            while c.pos < line.len() && line[c.pos] >= 48u8 && line[c.pos] <= 57u8 {
+                                c.pos = c.pos + 1usize;
+                            }
+                            let Option.Some(bn) = bignat.bn_parse_dec(&line[start..c.pos]) else {
+                                parse_ok = false;
+                                break;
+                            };
+                            sub_num = bn;
+                        }
+                    } else {
+                        parse_ok = jc_skip_value(line, &mut c);
+                    }
+                    if jc_eat(line, &mut c, 44u8) { continue; }
+                    parse_ok = jc_eat(line, &mut c, 125u8);
+                    break;
+                }
+            } else if bytes_util.bytes_eq(ks, b"succ") {
+                rec_kind = 4u32;
+                let Option.Some(v) = jc_parse_u32(line, &mut c) else {
+                    parse_ok = false;
+                    break;
+                };
+                sub_a = v;
+            } else if bytes_util.bytes_eq(ks, b"max") || bytes_util.bytes_eq(ks, b"imax") {
+                rec_kind = if bytes_util.bytes_eq(ks, b"max") then 5u32 else 6u32;
+                let Option.Some(arr) = jc_parse_u32_array(line, &mut c) else {
+                    parse_ok = false;
+                    break;
+                };
+                if arr.len() != 2usize {
+                    parse_ok = false;
+                    break;
+                }
+                sub_a = arr[0usize];
+                sub_b = arr[1usize];
+            } else if bytes_util.bytes_eq(ks, b"param") {
+                rec_kind = 7u32;
+                let Option.Some(v) = jc_parse_u32(line, &mut c) else {
+                    parse_ok = false;
+                    break;
+                };
+                sub_a = v;
+            } else if bytes_util.bytes_eq(ks, b"bvar") {
+                rec_kind = 8u32;
+                let Option.Some(v) = jc_parse_u32(line, &mut c) else {
+                    parse_ok = false;
+                    break;
+                };
+                sub_a = v;
+            } else if bytes_util.bytes_eq(ks, b"sort") {
+                rec_kind = 9u32;
+                let Option.Some(v) = jc_parse_u32(line, &mut c) else {
+                    parse_ok = false;
+                    break;
+                };
+                sub_a = v;
+            } else if bytes_util.bytes_eq(ks, b"const") {
+                rec_kind = 10u32;
+                if !jc_eat(line, &mut c, 123u8) {
+                    parse_ok = false;
+                    break;
+                }
+                loop {
+                    let Option.Some(sk) = jc_parse_key(line, &mut c) else {
+                        parse_ok = false;
+                        break;
+                    };
+                    if !jc_eat(line, &mut c, 58u8) {
+                        parse_ok = false;
+                        break;
+                    }
+                    if bytes_util.bytes_eq(sk, b"name") {
+                        let Option.Some(v) = jc_parse_u32(line, &mut c) else {
+                            parse_ok = false;
+                            break;
+                        };
+                        sub_a = v;
+                    } else if bytes_util.bytes_eq(sk, b"us") {
+                        let Option.Some(arr) = jc_parse_u32_array(line, &mut c) else {
+                            parse_ok = false;
+                            break;
+                        };
+                        sub_us = arr;
+                    } else {
+                        parse_ok = jc_skip_value(line, &mut c);
+                    }
+                    if jc_eat(line, &mut c, 44u8) { continue; }
+                    parse_ok = jc_eat(line, &mut c, 125u8);
+                    break;
+                }
+            } else if bytes_util.bytes_eq(ks, b"app") {
+                rec_kind = 11u32;
+                if !jc_eat(line, &mut c, 123u8) {
+                    parse_ok = false;
+                    break;
+                }
+                loop {
+                    let Option.Some(sk) = jc_parse_key(line, &mut c) else {
+                        parse_ok = false;
+                        break;
+                    };
+                    if !jc_eat(line, &mut c, 58u8) {
+                        parse_ok = false;
+                        break;
+                    }
+                    if bytes_util.bytes_eq(sk, b"fn") {
+                        let Option.Some(v) = jc_parse_u32(line, &mut c) else {
+                            parse_ok = false;
+                            break;
+                        };
+                        sub_a = v;
+                    } else if bytes_util.bytes_eq(sk, b"arg") {
+                        let Option.Some(v) = jc_parse_u32(line, &mut c) else {
+                            parse_ok = false;
+                            break;
+                        };
+                        sub_b = v;
+                    } else {
+                        parse_ok = jc_skip_value(line, &mut c);
+                    }
+                    if jc_eat(line, &mut c, 44u8) { continue; }
+                    parse_ok = jc_eat(line, &mut c, 125u8);
+                    break;
+                }
+            } else if bytes_util.bytes_eq(ks, b"lam") || bytes_util.bytes_eq(ks, b"forallE") {
+                rec_kind = if bytes_util.bytes_eq(ks, b"lam") then 12u32 else 13u32;
+                if !jc_eat(line, &mut c, 123u8) {
+                    parse_ok = false;
+                    break;
+                }
+                loop {
+                    let Option.Some(sk) = jc_parse_key(line, &mut c) else {
+                        parse_ok = false;
+                        break;
+                    };
+                    if !jc_eat(line, &mut c, 58u8) {
+                        parse_ok = false;
+                        break;
+                    }
+                    if bytes_util.bytes_eq(sk, b"name") {
+                        let Option.Some(v) = jc_parse_u32(line, &mut c) else {
+                            parse_ok = false;
+                            break;
+                        };
+                        sub_a = v;
+                    } else if bytes_util.bytes_eq(sk, b"binderInfo") {
+                        let Option.Some(bs) = jc_parse_str(line, &mut c) else {
+                            parse_ok = false;
+                            break;
+                        };
+                        sub_bi = parse_binder_info(bs.as_slice());
+                    } else if bytes_util.bytes_eq(sk, b"type") {
+                        let Option.Some(v) = jc_parse_u32(line, &mut c) else {
+                            parse_ok = false;
+                            break;
+                        };
+                        sub_b = v;
+                    } else if bytes_util.bytes_eq(sk, b"body") {
+                        let Option.Some(v) = jc_parse_u32(line, &mut c) else {
+                            parse_ok = false;
+                            break;
+                        };
+                        sub_c = v;
+                    } else {
+                        parse_ok = jc_skip_value(line, &mut c);
+                    }
+                    if jc_eat(line, &mut c, 44u8) { continue; }
+                    parse_ok = jc_eat(line, &mut c, 125u8);
+                    break;
+                }
+            } else if bytes_util.bytes_eq(ks, b"letE") {
+                rec_kind = 14u32;
+                if !jc_eat(line, &mut c, 123u8) {
+                    parse_ok = false;
+                    break;
+                }
+                loop {
+                    let Option.Some(sk) = jc_parse_key(line, &mut c) else {
+                        parse_ok = false;
+                        break;
+                    };
+                    if !jc_eat(line, &mut c, 58u8) {
+                        parse_ok = false;
+                        break;
+                    }
+                    if bytes_util.bytes_eq(sk, b"name") {
+                        let Option.Some(v) = jc_parse_u32(line, &mut c) else {
+                            parse_ok = false;
+                            break;
+                        };
+                        sub_a = v;
+                    } else if bytes_util.bytes_eq(sk, b"type") {
+                        let Option.Some(v) = jc_parse_u32(line, &mut c) else {
+                            parse_ok = false;
+                            break;
+                        };
+                        sub_b = v;
+                    } else if bytes_util.bytes_eq(sk, b"value") {
+                        let Option.Some(v) = jc_parse_u32(line, &mut c) else {
+                            parse_ok = false;
+                            break;
+                        };
+                        sub_c = v;
+                    } else if bytes_util.bytes_eq(sk, b"body") {
+                        let Option.Some(v) = jc_parse_u32(line, &mut c) else {
+                            parse_ok = false;
+                            break;
+                        };
+                        sub_d = v;
+                    } else if bytes_util.bytes_eq(sk, b"nondep") || bytes_util.bytes_eq(sk, b"nonDep") {
+                        sub_nondep = jc_parse_bool(line, &mut c).unwrap_or(false);
+                    } else {
+                        parse_ok = jc_skip_value(line, &mut c);
+                    }
+                    if jc_eat(line, &mut c, 44u8) { continue; }
+                    parse_ok = jc_eat(line, &mut c, 125u8);
+                    break;
+                }
+            } else if bytes_util.bytes_eq(ks, b"natVal") {
+                rec_kind = 15u32;
+                let Option.Some(ds) = jc_parse_str(line, &mut c) else {
+                    parse_ok = false;
+                    break;
+                };
+                let Option.Some(bn) = bignat.bn_parse_dec(ds.as_slice()) else {
+                    parse_ok = false;
+                    break;
+                };
+                sub_num = bn;
+                sub_is_num_lit = true;
+            } else if bytes_util.bytes_eq(ks, b"strVal") {
+                rec_kind = 16u32;
+                let Option.Some(sv) = jc_parse_str(line, &mut c) else {
+                    parse_ok = false;
+                    break;
+                };
+                sub_str = sv;
+            } else if bytes_util.bytes_eq(ks, b"mdata") {
+                rec_kind = 17u32;
+                if !jc_eat(line, &mut c, 123u8) {
+                    parse_ok = false;
+                    break;
+                }
+                loop {
+                    let Option.Some(sk) = jc_parse_key(line, &mut c) else {
+                        parse_ok = false;
+                        break;
+                    };
+                    if !jc_eat(line, &mut c, 58u8) {
+                        parse_ok = false;
+                        break;
+                    }
+                    if bytes_util.bytes_eq(sk, b"expr") {
+                        let Option.Some(v) = jc_parse_u32(line, &mut c) else {
+                            parse_ok = false;
+                            break;
+                        };
+                        sub_a = v;
+                    } else {
+                        parse_ok = jc_skip_value(line, &mut c);
+                    }
+                    if jc_eat(line, &mut c, 44u8) { continue; }
+                    parse_ok = jc_eat(line, &mut c, 125u8);
+                    break;
+                }
+            } else if bytes_util.bytes_eq(ks, b"proj") {
+                rec_kind = 18u32;
+                if !jc_eat(line, &mut c, 123u8) {
+                    parse_ok = false;
+                    break;
+                }
+                loop {
+                    let Option.Some(sk) = jc_parse_key(line, &mut c) else {
+                        parse_ok = false;
+                        break;
+                    };
+                    if !jc_eat(line, &mut c, 58u8) {
+                        parse_ok = false;
+                        break;
+                    }
+                    if bytes_util.bytes_eq(sk, b"typeName") {
+                        let Option.Some(v) = jc_parse_u32(line, &mut c) else {
+                            parse_ok = false;
+                            break;
+                        };
+                        sub_a = v;
+                    } else if bytes_util.bytes_eq(sk, b"idx") {
+                        let Option.Some(v) = jc_parse_u32(line, &mut c) else {
+                            parse_ok = false;
+                            break;
+                        };
+                        sub_b = v;
+                    } else if bytes_util.bytes_eq(sk, b"struct") {
+                        let Option.Some(v) = jc_parse_u32(line, &mut c) else {
+                            parse_ok = false;
+                            break;
+                        };
+                        sub_c = v;
+                    } else {
+                        parse_ok = jc_skip_value(line, &mut c);
+                    }
+                    if jc_eat(line, &mut c, 44u8) { continue; }
+                    parse_ok = jc_eat(line, &mut c, 125u8);
+                    break;
+                }
+            } else if bytes_util.bytes_eq(ks, b"axiom")
+                || bytes_util.bytes_eq(ks, b"def")
+                || bytes_util.bytes_eq(ks, b"thm")
+                || bytes_util.bytes_eq(ks, b"opaque") {
+                if bytes_util.bytes_eq(ks, b"axiom") {
+                    rec_kind = 20u32;
+                } else if bytes_util.bytes_eq(ks, b"def") {
+                    rec_kind = 21u32;
+                } else if bytes_util.bytes_eq(ks, b"thm") {
+                    rec_kind = 22u32;
+                } else {
+                    rec_kind = 23u32;
+                }
+                if !jc_eat(line, &mut c, 123u8) {
+                    parse_ok = false;
+                    break;
+                }
+                loop {
+                    let Option.Some(sk) = jc_parse_key(line, &mut c) else {
+                        parse_ok = false;
+                        break;
+                    };
+                    if !jc_eat(line, &mut c, 58u8) {
+                        parse_ok = false;
+                        break;
+                    }
+                    if bytes_util.bytes_eq(sk, b"name") {
+                        let Option.Some(v) = jc_parse_u32(line, &mut c) else {
+                            parse_ok = false;
+                            break;
+                        };
+                        decl_name = v;
+                    } else if bytes_util.bytes_eq(sk, b"type") {
+                        let Option.Some(v) = jc_parse_u32(line, &mut c) else {
+                            parse_ok = false;
+                            break;
+                        };
+                        decl_ty = v;
+                    } else if bytes_util.bytes_eq(sk, b"value") {
+                        let Option.Some(v) = jc_parse_u32(line, &mut c) else {
+                            parse_ok = false;
+                            break;
+                        };
+                        decl_val = v;
+                    } else if bytes_util.bytes_eq(sk, b"levelParams") {
+                        let Option.Some(arr) = jc_parse_u32_array(line, &mut c) else {
+                            parse_ok = false;
+                            break;
+                        };
+                        decl_lps = arr;
+                    } else if bytes_util.bytes_eq(sk, b"safety") {
+                        let Option.Some(sv) = jc_parse_str(line, &mut c) else {
+                            parse_ok = false;
+                            break;
+                        };
+                        decl_safety = parse_safety(sv.as_slice());
+                    } else if bytes_util.bytes_eq(sk, b"isUnsafe") {
+                        decl_unsafe = jc_parse_bool(line, &mut c).unwrap_or(false);
+                    } else if bytes_util.bytes_eq(sk, b"hints") {
+                        let (hk, hh) = parse_hints(line, &mut c);
+                        decl_hk = hk;
+                        decl_hh = hh;
+                    } else {
+                        parse_ok = jc_skip_value(line, &mut c);
+                    }
+                    if jc_eat(line, &mut c, 44u8) { continue; }
+                    parse_ok = jc_eat(line, &mut c, 125u8);
+                    break;
+                }
+            } else if bytes_util.bytes_eq(ks, b"quot") {
+                rec_kind = 24u32;
+                if !jc_eat(line, &mut c, 123u8) {
+                    parse_ok = false;
+                    break;
+                }
+                loop {
+                    let Option.Some(sk) = jc_parse_key(line, &mut c) else {
+                        parse_ok = false;
+                        break;
+                    };
+                    if !jc_eat(line, &mut c, 58u8) {
+                        parse_ok = false;
+                        break;
+                    }
+                    if bytes_util.bytes_eq(sk, b"name") {
+                        let Option.Some(v) = jc_parse_u32(line, &mut c) else {
+                            parse_ok = false;
+                            break;
+                        };
+                        decl_name = v;
+                    } else if bytes_util.bytes_eq(sk, b"type") {
+                        let Option.Some(v) = jc_parse_u32(line, &mut c) else {
+                            parse_ok = false;
+                            break;
+                        };
+                        decl_ty = v;
+                    } else if bytes_util.bytes_eq(sk, b"levelParams") {
+                        let Option.Some(arr) = jc_parse_u32_array(line, &mut c) else {
+                            parse_ok = false;
+                            break;
+                        };
+                        decl_lps = arr;
+                    } else {
+                        parse_ok = jc_skip_value(line, &mut c);
+                    }
+                    if jc_eat(line, &mut c, 44u8) { continue; }
+                    parse_ok = jc_eat(line, &mut c, 125u8);
+                    break;
+                }
+            } else if bytes_util.bytes_eq(ks, b"inductive") {
+                rec_kind = 25u32;
+                if !jc_eat(line, &mut c, 123u8) {
+                    parse_ok = false;
+                    break;
+                }
+                loop {
+                    let Option.Some(sk) = jc_parse_key(line, &mut c) else {
+                        parse_ok = false;
+                        break;
+                    };
+                    if !jc_eat(line, &mut c, 58u8) {
+                        parse_ok = false;
+                        break;
+                    }
+                    if bytes_util.bytes_eq(sk, b"types") {
+                        if !jc_eat(line, &mut c, 91u8) {
+                            parse_ok = false;
+                            break;
+                        }
+                        jc_skip_ws(line, &mut c);
+                        if !(c.pos < line.len() && line[c.pos] == 93u8) {
+                            loop {
+                                if !jc_eat(line, &mut c, 123u8) {
+                                    parse_ok = false;
+                                    break;
+                                }
+                                let mut t_nm: u32 = 0u32;
+                                let mut t_ty: u32 = 0u32;
+                                let mut t_lps = vec.Vec::<u32>.new();
+                                let mut t_np: u32 = 0u32;
+                                let mut t_ni: u32 = 0u32;
+                                let mut t_isrec: bool = false;
+                                let mut t_unsafe: bool = false;
+                                let mut t_ctors = vec.Vec::<u32>.new();
+                                let mut t_all = vec.Vec::<u32>.new();
+                                loop {
+                                    let Option.Some(tk) = jc_parse_str(line, &mut c) else {
+                                        parse_ok = false;
+                                        break;
+                                    };
+                                    if !jc_eat(line, &mut c, 58u8) {
+                                        parse_ok = false;
+                                        break;
+                                    }
+                                    let tks: &[u8] = tk.as_slice();
+                                    if bytes_util.bytes_eq(tks, b"name") { t_nm = jc_parse_u32(line, &mut c).unwrap_or(0u32); }
+                                    else if bytes_util.bytes_eq(tks, b"type") { t_ty = jc_parse_u32(line, &mut c).unwrap_or(0u32); }
+                                    else if bytes_util.bytes_eq(tks, b"levelParams") { t_lps = jc_parse_u32_array(line, &mut c).unwrap_or(vec.Vec::<u32>.new()); }
+                                    else if bytes_util.bytes_eq(tks, b"numParams") { t_np = jc_parse_u32(line, &mut c).unwrap_or(0u32); }
+                                    else if bytes_util.bytes_eq(tks, b"numIndices") { t_ni = jc_parse_u32(line, &mut c).unwrap_or(0u32); }
+                                    else if bytes_util.bytes_eq(tks, b"isRec") { t_isrec = jc_parse_bool(line, &mut c).unwrap_or(false); }
+                                    else if bytes_util.bytes_eq(tks, b"isUnsafe") { t_unsafe = jc_parse_bool(line, &mut c).unwrap_or(false); }
+                                    else if bytes_util.bytes_eq(tks, b"ctors") { t_ctors = jc_parse_u32_array(line, &mut c).unwrap_or(vec.Vec::<u32>.new()); }
+                                    else if bytes_util.bytes_eq(tks, b"all") { t_all = jc_parse_u32_array(line, &mut c).unwrap_or(vec.Vec::<u32>.new()); }
+                                    else { parse_ok = jc_skip_value(line, &mut c); }
+                                    if jc_eat(line, &mut c, 44u8) { continue; }
+                                    parse_ok = jc_eat(line, &mut c, 125u8);
+                                    break;
+                                }
+                                let (Option.Some(nm_id), Option.Some(ty_id), Option.Some(lp_ids), Option.Some(ct_ids), Option.Some(al_ids)) = (
+                                    map_get(m.names.as_slice(), t_nm),
+                                    known_expr(env, src, m, known, t_ty),
+                                    map_names(m.names.as_slice(), t_lps.as_slice()),
+                                    map_names(m.names.as_slice(), t_ctors.as_slice()),
+                                    map_names(m.names.as_slice(), t_all.as_slice()),
+                                ) else {
+                                    parse_ok = false;
+                                    break;
+                                };
+                                ind_types.push(arena_ast.DeclInfo.{
+                                    kind: arena_ast.DK_IND, name: nm_id, ty: ty_id, value: arena_ast.NONE_ID,
+                                    lparams: lp_ids, safety: if t_unsafe then arena_ast.SAFETY_UNSAFE else arena_ast.SAFETY_SAFE,
+                                    hint_kind: arena_ast.HINT_OPAQUE, hint_height: 0u32, is_unsafe: t_unsafe,
+                                    num_params: t_np, num_indices: t_ni, num_fields: 0u32, num_motives: 0u32, num_minors: 0u32,
+                                    cidx: 0u32, is_rec: t_isrec, is_k: false, induct_name: nm_id,
+                                    ctors: ct_ids, all_names: al_ids, rules: vec.Vec::<arena_ast.RecRule>.new(),
+                                });
+                                if jc_eat(line, &mut c, 44u8) { continue; }
+                                parse_ok = jc_eat(line, &mut c, 93u8);
+                                break;
+                            }
+                        } else {
+                            c.pos = c.pos + 1usize;
+                        }
+                    } else if bytes_util.bytes_eq(sk, b"ctors") {
+                        if !jc_eat(line, &mut c, 91u8) {
+                            parse_ok = false;
+                            break;
+                        }
+                        jc_skip_ws(line, &mut c);
+                        if !(c.pos < line.len() && line[c.pos] == 93u8) {
+                            loop {
+                                if !jc_eat(line, &mut c, 123u8) {
+                                    parse_ok = false;
+                                    break;
+                                }
+                                let mut c_nm: u32 = 0u32;
+                                let mut c_ty: u32 = 0u32;
+                                let mut c_ind: u32 = 0u32;
+                                let mut c_lps = vec.Vec::<u32>.new();
+                                let mut c_np: u32 = 0u32;
+                                let mut c_nf: u32 = 0u32;
+                                let mut c_idx: u32 = 0u32;
+                                let mut c_unsafe: bool = false;
+                                loop {
+                                    let Option.Some(ck) = jc_parse_str(line, &mut c) else {
+                                        parse_ok = false;
+                                        break;
+                                    };
+                                    if !jc_eat(line, &mut c, 58u8) {
+                                        parse_ok = false;
+                                        break;
+                                    }
+                                    let cks: &[u8] = ck.as_slice();
+                                    if bytes_util.bytes_eq(cks, b"name") { c_nm = jc_parse_u32(line, &mut c).unwrap_or(0u32); }
+                                    else if bytes_util.bytes_eq(cks, b"type") { c_ty = jc_parse_u32(line, &mut c).unwrap_or(0u32); }
+                                    else if bytes_util.bytes_eq(cks, b"induct") { c_ind = jc_parse_u32(line, &mut c).unwrap_or(0u32); }
+                                    else if bytes_util.bytes_eq(cks, b"levelParams") { c_lps = jc_parse_u32_array(line, &mut c).unwrap_or(vec.Vec::<u32>.new()); }
+                                    else if bytes_util.bytes_eq(cks, b"numParams") { c_np = jc_parse_u32(line, &mut c).unwrap_or(0u32); }
+                                    else if bytes_util.bytes_eq(cks, b"numFields") { c_nf = jc_parse_u32(line, &mut c).unwrap_or(0u32); }
+                                    else if bytes_util.bytes_eq(cks, b"cidx") { c_idx = jc_parse_u32(line, &mut c).unwrap_or(0u32); }
+                                    else if bytes_util.bytes_eq(cks, b"isUnsafe") { c_unsafe = jc_parse_bool(line, &mut c).unwrap_or(false); }
+                                    else { parse_ok = jc_skip_value(line, &mut c); }
+                                    if jc_eat(line, &mut c, 44u8) { continue; }
+                                    parse_ok = jc_eat(line, &mut c, 125u8);
+                                    break;
+                                }
+                                let (Option.Some(nm_id), Option.Some(ty_id), Option.Some(in_id), Option.Some(lp_ids)) = (
+                                    map_get(m.names.as_slice(), c_nm),
+                                    known_expr(env, src, m, known, c_ty),
+                                    map_get(m.names.as_slice(), c_ind),
+                                    map_names(m.names.as_slice(), c_lps.as_slice()),
+                                ) else {
+                                    parse_ok = false;
+                                    break;
+                                };
+                                ind_ctors.push(arena_ast.DeclInfo.{
+                                    kind: arena_ast.DK_CTOR, name: nm_id, ty: ty_id, value: arena_ast.NONE_ID,
+                                    lparams: lp_ids, safety: if c_unsafe then arena_ast.SAFETY_UNSAFE else arena_ast.SAFETY_SAFE,
+                                    hint_kind: arena_ast.HINT_OPAQUE, hint_height: 0u32, is_unsafe: c_unsafe,
+                                    num_params: c_np, num_indices: 0u32, num_fields: c_nf, num_motives: 0u32, num_minors: 0u32,
+                                    cidx: c_idx, is_rec: false, is_k: false, induct_name: in_id,
+                                    ctors: vec.Vec::<u32>.new(), all_names: vec.Vec::<u32>.new(), rules: vec.Vec::<arena_ast.RecRule>.new(),
+                                });
+                                if jc_eat(line, &mut c, 44u8) { continue; }
+                                parse_ok = jc_eat(line, &mut c, 93u8);
+                                break;
+                            }
+                        } else {
+                            c.pos = c.pos + 1usize;
+                        }
+                    } else if bytes_util.bytes_eq(sk, b"recs") {
+                        if !jc_eat(line, &mut c, 91u8) {
+                            parse_ok = false;
+                            break;
+                        }
+                        jc_skip_ws(line, &mut c);
+                        if !(c.pos < line.len() && line[c.pos] == 93u8) {
+                            loop {
+                                if !jc_eat(line, &mut c, 123u8) {
+                                    parse_ok = false;
+                                    break;
+                                }
+                                let mut r_nm: u32 = 0u32;
+                                let mut r_ty: u32 = 0u32;
+                                let mut r_lps = vec.Vec::<u32>.new();
+                                let mut r_np: u32 = 0u32;
+                                let mut r_ni: u32 = 0u32;
+                                let mut r_nmot: u32 = 0u32;
+                                let mut r_nmin: u32 = 0u32;
+                                let mut r_k: bool = false;
+                                let mut r_unsafe: bool = false;
+                                let mut r_all = vec.Vec::<u32>.new();
+                                let mut r_rules = vec.Vec::<arena_ast.RecRule>.new();
+                                loop {
+                                    let Option.Some(rk) = jc_parse_str(line, &mut c) else {
+                                        parse_ok = false;
+                                        break;
+                                    };
+                                    if !jc_eat(line, &mut c, 58u8) {
+                                        parse_ok = false;
+                                        break;
+                                    }
+                                    let rks: &[u8] = rk.as_slice();
+                                    if bytes_util.bytes_eq(rks, b"name") {
+                                        r_nm = jc_parse_u32(line, &mut c).unwrap_or(0u32);
+                                    } else if bytes_util.bytes_eq(rks, b"type") {
+                                        r_ty = jc_parse_u32(line, &mut c).unwrap_or(0u32);
+                                    } else if bytes_util.bytes_eq(rks, b"levelParams") {
+                                        r_lps = jc_parse_u32_array(line, &mut c).unwrap_or(vec.Vec::<u32>.new());
+                                    } else if bytes_util.bytes_eq(rks, b"numParams") {
+                                        r_np = jc_parse_u32(line, &mut c).unwrap_or(0u32);
+                                    } else if bytes_util.bytes_eq(rks, b"numIndices") {
+                                        r_ni = jc_parse_u32(line, &mut c).unwrap_or(0u32);
+                                    } else if bytes_util.bytes_eq(rks, b"numMotives") {
+                                        r_nmot = jc_parse_u32(line, &mut c).unwrap_or(0u32);
+                                    } else if bytes_util.bytes_eq(rks, b"numMinors") {
+                                        r_nmin = jc_parse_u32(line, &mut c).unwrap_or(0u32);
+                                    } else if bytes_util.bytes_eq(rks, b"k") {
+                                        r_k = jc_parse_bool(line, &mut c).unwrap_or(false);
+                                    } else if bytes_util.bytes_eq(rks, b"isUnsafe") {
+                                        r_unsafe = jc_parse_bool(line, &mut c).unwrap_or(false);
+                                    } else if bytes_util.bytes_eq(rks, b"all") {
+                                        r_all = jc_parse_u32_array(line, &mut c).unwrap_or(vec.Vec::<u32>.new());
+                                    } else if bytes_util.bytes_eq(rks, b"rules") {
+                                        if !jc_eat(line, &mut c, 91u8) {
+                                            parse_ok = false;
+                                            break;
+                                        }
+                                        jc_skip_ws(line, &mut c);
+                                        if !(c.pos < line.len() && line[c.pos] == 93u8) {
+                                            loop {
+                                                if !jc_eat(line, &mut c, 123u8) {
+                                                    parse_ok = false;
+                                                    break;
+                                                }
+                                                let mut rc_ctor: u32 = 0u32;
+                                                let mut rc_nf: u32 = 0u32;
+                                                let mut rc_rhs: u32 = 0u32;
+                                                loop {
+                                                    let Option.Some(rck) = jc_parse_str(line, &mut c) else {
+                                                        parse_ok = false;
+                                                        break;
+                                                    };
+                                                    if !jc_eat(line, &mut c, 58u8) {
+                                                        parse_ok = false;
+                                                        break;
+                                                    }
+                                                    if bytes_util.bytes_eq(rck.as_slice(), b"ctor") { rc_ctor = jc_parse_u32(line, &mut c).unwrap_or(0u32); }
+                                                    else if bytes_util.bytes_eq(rck.as_slice(), b"nfields") { rc_nf = jc_parse_u32(line, &mut c).unwrap_or(0u32); }
+                                                    else if bytes_util.bytes_eq(rck.as_slice(), b"rhs") { rc_rhs = jc_parse_u32(line, &mut c).unwrap_or(0u32); }
+                                                    else { parse_ok = jc_skip_value(line, &mut c); }
+                                                    if jc_eat(line, &mut c, 44u8) { continue; }
+                                                    parse_ok = jc_eat(line, &mut c, 125u8);
+                                                    break;
+                                                }
+                                                let (Option.Some(cn_id), Option.Some(rh_id)) = (map_get(m.names.as_slice(), rc_ctor), known_expr(env, src, m, known, rc_rhs)) else {
+                                                    parse_ok = false;
+                                                    break;
+                                                };
+                                                r_rules.push(arena_ast.RecRule.{ ctor_name: cn_id, nfields: rc_nf, rhs: rh_id });
+                                                if jc_eat(line, &mut c, 44u8) { continue; }
+                                                parse_ok = jc_eat(line, &mut c, 93u8);
+                                                break;
+                                            }
+                                        } else {
+                                            c.pos = c.pos + 1usize;
+                                        }
+                                    } else {
+                                        parse_ok = jc_skip_value(line, &mut c);
+                                    }
+                                    if jc_eat(line, &mut c, 44u8) { continue; }
+                                    parse_ok = jc_eat(line, &mut c, 125u8);
+                                    break;
+                                }
+                                let (Option.Some(nm_id), Option.Some(ty_id), Option.Some(lp_ids), Option.Some(al_ids)) = (
+                                    map_get(m.names.as_slice(), r_nm),
+                                    known_expr(env, src, m, known, r_ty),
+                                    map_names(m.names.as_slice(), r_lps.as_slice()),
+                                    map_names(m.names.as_slice(), r_all.as_slice()),
+                                ) else {
+                                    parse_ok = false;
+                                    break;
+                                };
+                                ind_recs.push(arena_ast.DeclInfo.{
+                                    kind: arena_ast.DK_REC, name: nm_id, ty: ty_id, value: arena_ast.NONE_ID,
+                                    lparams: lp_ids, safety: if r_unsafe then arena_ast.SAFETY_UNSAFE else arena_ast.SAFETY_SAFE,
+                                    hint_kind: arena_ast.HINT_OPAQUE, hint_height: 0u32, is_unsafe: r_unsafe,
+                                    num_params: r_np, num_indices: r_ni, num_fields: 0u32, num_motives: r_nmot, num_minors: r_nmin,
+                                    cidx: 0u32, is_rec: false, is_k: r_k, induct_name: arena_ast.NONE_ID,
+                                    ctors: vec.Vec::<u32>.new(), all_names: al_ids, rules: r_rules,
+                                });
+                                if jc_eat(line, &mut c, 44u8) { continue; }
+                                parse_ok = jc_eat(line, &mut c, 93u8);
+                                break;
+                            }
+                        } else {
+                            c.pos = c.pos + 1usize;
+                        }
+                    } else {
+                        parse_ok = jc_skip_value(line, &mut c);
+                    }
+                    if jc_eat(line, &mut c, 44u8) { continue; }
+                    parse_ok = jc_eat(line, &mut c, 125u8);
+                    break;
+                }
+            } else {
+                parse_ok = jc_skip_value(line, &mut c);
+            }
+            if !parse_ok {
+                break;
+            }
+            if jc_eat(line, &mut c, 44u8) {
+                continue;
+            }
+            parse_ok = jc_eat(line, &mut c, 125u8);
+            break;
+        }
+
+        if !parse_ok {
+            summary.ok = false;
+            summary.err_msg = bytes_util.clone_bytes(b"malformed JSON record in export stream");
+            return summary;
+        }
+
+        // Dispatch record into arena/kernel
+        let is_expr: bool = rec_kind >= 8u32 && rec_kind <= 18u32 && has_id;
+        let is_name: bool = (rec_kind == 2u32 || rec_kind == 3u32) && has_id;
+        if src.indexed && ((if is_expr then id_val else arena_ast.NONE_ID) != expects
+            || (is_name && id_val as usize != m.names.len())) {
+            // The index has read the line in another way
+            summary.ok = false;
+            summary.err_msg = bytes_util.clone_bytes(b"malformed JSON record in export stream");
+            return summary;
+        }
+        if rec_kind == 1u32 {
+            continue;
+        }
+        if rec_kind == 2u32 && has_id {
+            let Option.Some(pre) = map_get(m.names.as_slice(), sub_pre) else {
+                summary.ok = false;
+                summary.err_msg = bytes_util.clone_bytes(b"unknown prefix name ID");
+                return summary;
+            };
+            let nid = arena_ast.name_str(env, pre, sub_str.as_slice());
+            map_ensure(&mut m.names, id_val, nid);
+        } else if rec_kind == 3u32 && has_id {
+            let Option.Some(pre) = map_get(m.names.as_slice(), sub_pre) else {
+                summary.ok = false;
+                summary.err_msg = bytes_util.clone_bytes(b"unknown prefix name ID for numeric name");
+                return summary;
+            };
+            let nid = arena_ast.name_num_bn(env, pre, sub_num);
+            map_ensure(&mut m.names, id_val, nid);
+        } else if rec_kind == 4u32 && has_id {
+            let Option.Some(a) = map_get(m.levels.as_slice(), sub_a) else {
+                summary.ok = false;
+                summary.err_msg = bytes_util.clone_bytes(b"unknown level ID in succ");
+                return summary;
+            };
+            let lid = arena_ast.lv_succ(env, a);
+            map_ensure(&mut m.levels, id_val, lid);
+        } else if (rec_kind == 5u32 || rec_kind == 6u32) && has_id {
+            let (Option.Some(a), Option.Some(b)) = (map_get(m.levels.as_slice(), sub_a), map_get(m.levels.as_slice(), sub_b)) else {
+                summary.ok = false;
+                summary.err_msg = bytes_util.clone_bytes(b"unknown level ID in max/imax");
+                return summary;
+            };
+            let lid = if rec_kind == 5u32 then arena_ast.lv_max(env, a, b) else arena_ast.lv_imax(env, a, b);
+            map_ensure(&mut m.levels, id_val, lid);
+        } else if rec_kind == 7u32 && has_id {
+            let Option.Some(nm) = map_get(m.names.as_slice(), sub_a) else {
+                summary.ok = false;
+                summary.err_msg = bytes_util.clone_bytes(b"unknown name ID in level param");
+                return summary;
+            };
+            let lid = arena_ast.lv_param(env, nm);
+            map_ensure(&mut m.levels, id_val, lid);
+        } else if rec_kind == 8u32 && has_id {
+            if sub_a >= arena_ast.MAX_BVAR {
+                summary.ok = false;
+                summary.err_msg = bytes_util.clone_bytes(b"bound variable index is too big");
+                return summary;
+            }
+            let eid = arena_ast.ex_bvar(env, sub_a);
+            map_ensure(&mut m.exprs, id_val, eid);
+        } else if rec_kind == 9u32 && has_id {
+            let Option.Some(lv) = map_get(m.levels.as_slice(), sub_a) else {
+                summary.ok = false;
+                summary.err_msg = bytes_util.clone_bytes(b"unknown level ID in sort");
+                return summary;
+            };
+            let eid = arena_ast.ex_sort(env, lv);
+            map_ensure(&mut m.exprs, id_val, eid);
+        } else if rec_kind == 10u32 && has_id {
+            let (Option.Some(nm), Option.Some(lvs)) = (map_get(m.names.as_slice(), sub_a), map_names(m.levels.as_slice(), sub_us.as_slice())) else {
+                summary.ok = false;
+                summary.err_msg = bytes_util.clone_bytes(b"unknown ID in const");
+                return summary;
+            };
+            let eid = arena_ast.ex_const(env, nm, lvs.as_slice());
+            map_ensure(&mut m.exprs, id_val, eid);
+        } else if rec_kind == 11u32 && has_id {
+            let (Option.Some(f), Option.Some(a)) = (known_expr(env, src, m, known, sub_a), known_expr(env, src, m, known, sub_b)) else {
+                summary.ok = false;
+                summary.err_msg = bytes_util.clone_bytes(b"unknown expr ID in app");
+                return summary;
+            };
+            let eid = arena_ast.ex_app(env, f, a);
+            map_ensure(&mut m.exprs, id_val, eid);
+        } else if (rec_kind == 12u32 || rec_kind == 13u32) && has_id {
+            let (Option.Some(nm), Option.Some(ty), Option.Some(bd)) = (map_get(m.names.as_slice(), sub_a), known_expr(env, src, m, known, sub_b), known_expr(env, src, m, known, sub_c)) else {
+                summary.ok = false;
+                summary.err_msg = bytes_util.clone_bytes(b"unknown ID in lam/forallE");
+                return summary;
+            };
+            let eid = if rec_kind == 12u32 then arena_ast.ex_lam(env, nm, sub_bi, ty, bd) else arena_ast.ex_forall(env, nm, sub_bi, ty, bd);
+            map_ensure(&mut m.exprs, id_val, eid);
+        } else if rec_kind == 14u32 && has_id {
+            let (Option.Some(nm), Option.Some(ty), Option.Some(vl), Option.Some(bd)) = (
+                map_get(m.names.as_slice(), sub_a), known_expr(env, src, m, known, sub_b), known_expr(env, src, m, known, sub_c), known_expr(env, src, m, known, sub_d)
+            ) else {
+                summary.ok = false;
+                summary.err_msg = bytes_util.clone_bytes(b"unknown ID in letE");
+                return summary;
+            };
+            let eid = arena_ast.ex_let(env, nm, ty, vl, bd, sub_nondep);
+            map_ensure(&mut m.exprs, id_val, eid);
+        } else if rec_kind == 15u32 && has_id {
+            let _ = sub_is_num_lit;
+            let bi_idx = arena_ast.intern_bignat(env, sub_num);
+            let eid = arena_ast.ex_lit_nat(env, bi_idx);
+            map_ensure(&mut m.exprs, id_val, eid);
+        } else if rec_kind == 16u32 && has_id {
+            let si = arena_ast.intern_string(env, sub_str.as_slice());
+            let eid = arena_ast.ex_lit_str(env, si);
+            map_ensure(&mut m.exprs, id_val, eid);
+        } else if rec_kind == 17u32 && has_id {
+            let Option.Some(inner) = known_expr(env, src, m, known, sub_a) else {
+                summary.ok = false;
+                summary.err_msg = bytes_util.clone_bytes(b"unknown expr ID in mdata");
+                return summary;
+            };
+            let eid = arena_ast.ex_mdata(env, inner);
+            map_ensure(&mut m.exprs, id_val, eid);
+        } else if rec_kind == 18u32 && has_id {
+            let (Option.Some(tn), Option.Some(se)) = (map_get(m.names.as_slice(), sub_a), known_expr(env, src, m, known, sub_c)) else {
+                summary.ok = false;
+                summary.err_msg = bytes_util.clone_bytes(b"unknown ID in proj");
+                return summary;
+            };
+            let eid = arena_ast.ex_proj(env, tn, sub_b, se);
+            map_ensure(&mut m.exprs, id_val, eid);
+        } else if rec_kind == 20u32 {
+            let (Option.Some(nm), Option.Some(ty), Option.Some(lps)) = (
+                map_get(m.names.as_slice(), decl_name), known_expr(env, src, m, known, decl_ty), map_names(m.names.as_slice(), decl_lps.as_slice())
+            ) else {
+                summary.ok = false;
+                summary.err_msg = bytes_util.clone_bytes(b"unknown ID in axiom");
+                return summary;
+            };
+            let n_exprs: usize = arena_ast.node_count(env);
+            let n_lists: usize = env.level_lists.len();
+            if !lkernel.check_axiom(env, nm, lps, ty, decl_unsafe) {
+                summary.ok = false;
+                summary.err_msg = err_with_decl(env, nm);
+                return summary;
+            }
+            drop_check_terms(env, n_exprs, n_lists);
+            summary.axiom_count = summary.axiom_count + 1u32;
+            summary.decl_count = summary.decl_count + 1u32;
+        } else if rec_kind == 21u32 || rec_kind == 22u32 || rec_kind == 23u32 {
+            // A proof or an opaque value stays in the index until its check
+            let stays: bool = src.indexed && rec_kind != 21u32 && decl_val < known;
+            let value: Option<u32> = if stays then Option.Some(arena_ast.NONE_ID) else known_expr(env, src, m, known, decl_val);
+            let (Option.Some(nm), Option.Some(ty), Option.Some(vl), Option.Some(lps)) = (
+                map_get(m.names.as_slice(), decl_name), known_expr(env, src, m, known, decl_ty), value, map_names(m.names.as_slice(), decl_lps.as_slice())
+            ) else {
+                summary.ok = false;
+                summary.err_msg = bytes_util.clone_bytes(b"unknown ID in def/thm/opaque");
+                return summary;
+            };
+            let dk: u32 = if rec_kind == 21u32 then arena_ast.DK_DEF else if rec_kind == 22u32 then arena_ast.DK_THM else arena_ast.DK_OPAQUE;
+            if src.indexed {
+                later.decls.push(env.decls.len() as% u32);
+                if !lkernel.add_unchecked_def_like(env, dk, nm, lps, ty, vl, decl_hk, decl_hh, decl_safety) {
+                    summary.ok = false;
+                    summary.err_msg = err_with_decl(env, nm);
+                    later.decls.truncate(later.decls.len() - 1usize);
+                    return summary;
+                }
+                map_ensure(&mut m.proof_of, env.decls.len() as% u32 - 1u32, if dk == arena_ast.DK_DEF then arena_ast.NONE_ID else decl_val);
+            } else {
+                let n_exprs: usize = arena_ast.node_count(env);
+                let n_lists: usize = env.level_lists.len();
+                if !lkernel.check_def_like(env, dk, nm, lps, ty, vl, decl_hk, decl_hh, decl_safety) {
+                    summary.ok = false;
+                    summary.err_msg = err_with_decl(env, nm);
+                    return summary;
+                }
+                drop_check_terms(env, n_exprs, n_lists);
+                if opts.has_allowlist {
+                    let bad: u32 = refused_axiom(env, opts, src, m, &mut walk, nm);
+                    if bad != AXIOMS_FINE {
+                        summary.ok = false;
+                        summary.err_msg = axiom_message(env, opts, nm, bad);
+                        return summary;
+                    }
+                }
+            }
+            if rec_kind == 21u32 { summary.def_count = summary.def_count + 1u32; }
+            else if rec_kind == 22u32 { summary.thm_count = summary.thm_count + 1u32; }
+            summary.decl_count = summary.decl_count + 1u32;
+        } else if rec_kind == 24u32 {
+            let (Option.Some(nm), Option.Some(ty), Option.Some(lps)) = (
+                map_get(m.names.as_slice(), decl_name), known_expr(env, src, m, known, decl_ty), map_names(m.names.as_slice(), decl_lps.as_slice())
+            ) else {
+                summary.ok = false;
+                summary.err_msg = bytes_util.clone_bytes(b"unknown ID in quot");
+                return summary;
+            };
+            if !lkernel.check_quot(env) {
+                summary.ok = false;
+                summary.err_msg = bytes_util.clone_bytes(env.err_msg.as_slice());
+                return summary;
+            }
+            let Option.Some(di) = arena_ast.env_find_decl(env, nm) else {
+                summary.ok = false;
+                summary.err_msg = bytes_util.clone_bytes(b"unknown quot declaration name");
+                return summary;
+            };
+            if env.decls[di as usize].kind != arena_ast.DK_QUOT {
+                summary.ok = false;
+                summary.err_msg = bytes_util.clone_bytes(b"declaration is not a quot builtin");
+                return summary;
+            }
+            let blps = lkernel.clone_u32_vec(env.decls[di as usize].lparams.as_slice());
+            if blps.len() != lps.len() {
+                summary.ok = false;
+                summary.err_msg = bytes_util.clone_bytes(b"quot levelParams arity mismatch");
+                return summary;
+            }
+            let mut lp_exprs = vec.Vec::<u32>.new();
+            for li in 0usize..lps.len() {
+                lp_exprs.push(arena_ast.lv_param(env, lps[li]));
+            }
+            let bty: u32 = env.decls[di as usize].ty;
+            let inst_bty: u32 = lkernel.inst_level_params(env, bty, blps.as_slice(), lp_exprs.as_slice());
+            if !lkernel.is_def_eq(env, ty, inst_bty, 0u32) {
+                summary.ok = false;
+                summary.err_msg = bytes_util.clone_bytes(b"quot type signature mismatch");
+                return summary;
+            }
+            summary.quot_count = summary.quot_count + 1u32;
+            summary.decl_count = summary.decl_count + 1u32;
+        } else if rec_kind == 25u32 {
+            let ind_nm: u32 = if ind_types.len() > 0usize then ind_types[0usize].name else 0u32;
+            if !lkernel.check_inductive_bundle(env, ind_types, ind_ctors, ind_recs) {
+                summary.ok = false;
+                summary.err_msg = err_with_decl(env, ind_nm);
+                return summary;
+            }
+            summary.ind_count = summary.ind_count + 1u32;
+            summary.decl_count = summary.decl_count + 1u32;
+        }
+    }
+
+    return summary;
+}

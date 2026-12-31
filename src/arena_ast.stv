@@ -1,0 +1,2195 @@
+// Arena-allocated Lean 4.37.1 kernel AST: Name, Level, Expr, Env.
+// Every Level.Data, Expr.Data, and BinderInfo word is computed and queried
+// exclusively through the verified pure-core modules (level_bits, expr_bits, binder_bits).
+
+import std.vec;
+import std.map;
+import binder_bits;
+import bignat;
+import bytes_util;
+import expr_bits;
+import level_bits;
+
+pub const NONE_ID: u32 = 0xFFFFFFFFu32;
+
+// BinderInfo tags matching Lean 4.37.1
+pub const BI_DEFAULT: u32 = 0u32;
+pub const BI_IMPLICIT: u32 = 1u32;
+pub const BI_STRICT_IMPLICIT: u32 = 2u32;
+pub const BI_INST_IMPLICIT: u32 = 3u32;
+
+// Reducibility hints
+pub const HINT_OPAQUE: u32 = 0u32;
+pub const HINT_ABBREV: u32 = 1u32;
+pub const HINT_REGULAR: u32 = 2u32;
+
+// Declaration safety
+pub const SAFETY_UNSAFE: u32 = 0u32;
+pub const SAFETY_SAFE: u32 = 1u32;
+pub const SAFETY_PARTIAL: u32 = 2u32;
+
+// Name kinds
+pub const NK_ANON: u32 = 0u32;
+pub const NK_STR: u32 = 1u32;
+pub const NK_NUM: u32 = 2u32;
+
+pub struct NameNode {
+    pub kind: u32,
+    pub parent: u32,
+    pub str_idx: u32,
+    pub num_idx: u32,
+    pub hash: u32,
+}
+impl Copy for NameNode {}
+
+// Level kinds
+pub const LK_ZERO: u32 = 0u32;
+pub const LK_SUCC: u32 = 1u32;
+pub const LK_MAX: u32 = 2u32;
+pub const LK_IMAX: u32 = 3u32;
+pub const LK_PARAM: u32 = 4u32;
+
+pub struct LevelNode {
+    pub kind: u32,
+    pub a: u32,
+    pub b: u32,
+    pub data: u64,
+}
+impl Copy for LevelNode {}
+
+// Expr kinds
+pub const EK_BVAR: u32 = 0u32;
+pub const EK_FVAR: u32 = 1u32;
+pub const EK_SORT: u32 = 2u32;
+pub const EK_CONST: u32 = 3u32;
+pub const EK_APP: u32 = 4u32;
+pub const EK_LAM: u32 = 5u32;
+pub const EK_FORALL: u32 = 6u32;
+pub const EK_LET: u32 = 7u32;
+pub const EK_LIT_NAT: u32 = 8u32;
+pub const EK_LIT_STR: u32 = 9u32;
+pub const EK_MDATA: u32 = 10u32;
+pub const EK_PROJ: u32 = 11u32;
+
+// 32 bytes, two in a cache line
+pub struct ExprNode {
+    pub kind: u32,
+    // Of EK_LAM and EK_FORALL; 1 for an EK_LET without dependency (`ex_nondep`)
+    pub binder_info: u32,
+    pub a: u32,
+    pub b: u32,
+    pub c: u32,
+    pub d: u32,
+    pub data: u64,
+}
+impl Copy for ExprNode {}
+
+// Declaration kinds
+pub const DK_AXIOM: u32 = 0u32;
+pub const DK_DEF: u32 = 1u32;
+pub const DK_THM: u32 = 2u32;
+pub const DK_OPAQUE: u32 = 3u32;
+pub const DK_QUOT: u32 = 4u32;
+pub const DK_IND: u32 = 5u32;
+pub const DK_CTOR: u32 = 6u32;
+pub const DK_REC: u32 = 7u32;
+
+pub struct RecRule {
+    pub ctor_name: u32,
+    pub nfields: u32,
+    pub rhs: u32,
+}
+impl Copy for RecRule {}
+
+pub struct DeclInfo {
+    pub kind: u32,
+    pub name: u32,
+    pub ty: u32,
+    pub value: u32,
+    pub lparams: vec.Vec<u32>,
+    pub safety: u32,
+    pub hint_kind: u32,
+    pub hint_height: u32,
+    pub is_unsafe: bool,
+    // Inductive / Ctor / Rec fields
+    pub num_params: u32,
+    pub num_indices: u32,
+    pub num_fields: u32,
+    pub num_motives: u32,
+    pub num_minors: u32,
+    pub cidx: u32,
+    pub is_rec: bool,
+    pub is_k: bool,
+    pub induct_name: u32,
+    pub ctors: vec.Vec<u32>,
+    pub all_names: vec.Vec<u32>,
+    pub rules: vec.Vec<RecRule>,
+}
+
+pub struct DeclRange {
+    pub has_range: bool,
+    pub line: u32,
+    pub col: u32,
+    pub end_line: u32,
+    pub end_col: u32,
+    pub sel_line: u32,
+    pub sel_col: u32,
+    pub sel_end_line: u32,
+    pub sel_end_col: u32,
+}
+impl Copy for DeclRange {}
+
+// State of a built-in: which declaration was looked at, and whether it is the expected one
+pub struct BuiltinState {
+    pub status: u32,
+    pub decl_idx: u32,
+    pub ty: u32,
+    pub value: u32,
+}
+impl Copy for BuiltinState {}
+
+pub struct ModEntry {
+    pub name: u32,
+    // Of an imported module: its place in `olean_buffers`, else NONE_ID
+    pub file_idx: u32,
+    pub is_module: bool,
+    pub imports: vec.Vec<u32>,
+    pub const_names: vec.Vec<u32>,
+    pub decl_indices: vec.Vec<u32>,
+}
+
+// A constant of an imported module that nobody has asked for yet. Of its name only the hash is known
+// (that of Lean, which stands beside the name in the file): most names are never used, and making
+// them all took most of the start.
+pub struct PendingConst {
+    pub name_hash: u64,
+    pub mod_idx: u32,
+    pub file_idx: u32,
+    pub obj_off: u32,
+    pub ctag: u8,
+    pub loaded: bool,
+}
+impl Copy for PendingConst {}
+
+// The entries that a module has for an environment extension: hash of the name of the extension,
+// where the array begins in `olean_buffers`, and its length
+pub struct ExtEntries {
+    pub name_hash: u64,
+    pub start: u32,
+    pub len: u32,
+}
+impl Copy for ExtEntries {}
+
+// Of the parts of a module (`.olean`, `.olean.server`, `.olean.private`) only the first is read when
+// it is imported. The others, with the proofs, are larger, and few modules are ever asked for them.
+pub const PARTS_UNREAD: u32 = 0u32;
+pub const PARTS_READ: u32 = 1u32;
+// They declare something that this file declares too, so nothing in them can be used
+pub const PARTS_REFUSED: u32 = 2u32;
+
+pub struct OleanFile {
+    pub path: vec.Vec<u8>,
+    pub parts: u32,
+    // Where the root object of each part that was read is
+    pub part_roots: vec.Vec<usize>,
+    // Only extensions with entries, in the order of the file
+    pub exts: vec.Vec<ExtEntries>,
+}
+
+pub struct TacticMacro {
+    pub trigger: vec.Vec<u8>,
+    pub param_names: vec.Vec<vec.Vec<u8>>,
+    pub body_src: vec.Vec<u8>,
+}
+
+// What a module says about its constants besides their types and values. `olean_io` writes it into
+// the .olean, for the modules that import it.
+pub struct ModuleNotes {
+    pub simp: vec.Vec<u32>,
+    pub insts: vec.Vec<(u32, u32, u32)>, // class, instance, priority
+    pub macros: vec.Vec<vec.Vec<u8>>,    // the text after `macro`
+    pub classes: vec.Vec<u32>,
+    pub protected_names: vec.Vec<u32>,
+    pub parents: vec.Vec<(u32, u32, u32, bool)>, // structure, projection, parent, whether it is a field
+    pub namespaces: vec.Vec<u32>,                // by `namespace`, even if nothing is in it
+    pub aliases: vec.Vec<(u32, u32)>,            // by `export`: other name, constant
+}
+
+fn module_notes_new() -> ModuleNotes {
+    return ModuleNotes.{
+        simp: vec.Vec::<u32>.new(),
+        insts: vec.Vec::<(u32, u32, u32)>.new(),
+        macros: vec.Vec::<vec.Vec<u8>>.new(),
+        classes: vec.Vec::<u32>.new(),
+        protected_names: vec.Vec::<u32>.new(),
+        parents: vec.Vec::<(u32, u32, u32, bool)>.new(),
+        namespaces: vec.Vec::<u32>.new(),
+        aliases: vec.Vec::<(u32, u32)>.new(),
+    };
+}
+
+pub struct AutoParamEntry {
+    pub decl_name: u32,
+    pub param_name: u32,
+    pub tac_src: vec.Vec<u8>,
+}
+
+pub struct OptParamEntry {
+    pub decl_name: u32,
+    pub param_name: u32,
+    pub def_expr: u32,
+}
+
+// Memory of the evaluator in `lkernel` (`eval_same`), kept from one use to the next.
+// A thunk is a term in an environment, evaluated at most once. `cells` is its environment: a list
+// in `EvalMem.cells`, innermost variable first, 0 for none. Once evaluated, `e` in `cells` is the
+// head, and `args[at..at + len]` are the thunks it is applied to.
+pub struct Thunk {
+    pub e: u32,
+    pub cells: u32,
+    pub at: u32,
+    pub len: u32,
+    pub state: u32, // TH_RAW, TH_CORE or TH_FULL in `lkernel`
+}
+impl Copy for Thunk {}
+
+pub struct SeenThunk {
+    pub key: u32,
+    pub stamp: u32,
+    pub thunk: u32,
+    pub pad: u32,
+}
+impl Copy for SeenThunk {}
+
+pub struct ConstInfo {
+    pub key: u32,
+    pub stamp: u32,
+    pub di: u32, // declaration, NONE_ID for none
+    pub kind: u32,
+    pub op: u32,    // built-in operation in `lkernel`
+    pub body: u32,  // value with its levels put in, NONE_ID for none
+    pub first: u32, // of a recursor: number of parameters, motives and minors
+    pub major: u32, // of a recursor: which argument is the major premise
+}
+impl Copy for ConstInfo {}
+
+pub struct EnvCell {
+    pub thunk: u32,
+    pub next: u32,
+}
+impl Copy for EnvCell {}
+
+pub struct EvalMem {
+    pub thunks: vec.Vec<Thunk>,
+    pub cells: vec.Vec<EnvCell>,
+    pub args: vec.Vec<u32>,
+    pub stack: vec.Vec<u32>,
+    pub kept: vec.Vec<u32>,
+    // Thunks of closed terms by the id of the term, and what is known of constants by the id of the
+    // term. An entry counts as long as its stamp is `stamp`.
+    pub seen: vec.Vec<SeenThunk>,
+    pub consts: vec.Vec<ConstInfo>,
+    pub stamp: u32,
+    pub fuel: u32,
+    pub fresh: u32,
+    pub int_head: u32,
+    // In use, or not wanted for the comparison at hand
+    pub off: bool,
+    // The memory holds nothing that a later comparison may use
+    pub stale: bool,
+    // Names: Int, ofNat, negSucc, add, sub, mul, neg, subNatNat, negOfNat
+    pub ints: vec.Vec<u32>,
+}
+
+pub fn eval_mem_none() -> EvalMem {
+    return EvalMem.{
+        thunks: vec.Vec::<Thunk>.new(), cells: vec.Vec::<EnvCell>.new(), args: vec.Vec::<u32>.new(),
+        stack: vec.Vec::<u32>.new(), kept: vec.Vec::<u32>.new(),
+        seen: vec.Vec::<SeenThunk>.new(), consts: vec.Vec::<ConstInfo>.new(),
+        stamp: 0u32, fuel: 0u32, fresh: 0u32, int_head: 0u32, off: false, stale: true, ints: vec.Vec::<u32>.new(),
+    };
+}
+
+// `base_exprs` and `base_slots` are the expressions of another environment, which nobody can change
+// while this one exists: workers on several threads read them without a lock and share one copy in
+// the caches of the processor. Ids below `base_exprs.len()` mean these, the others `exprs`.
+pub view struct Env {
+    pub base_exprs: &[ExprNode],
+    pub base_slots: &[u64],
+    pub strings: vec.Vec<vec.Vec<u8>>,
+    pub bignats: vec.Vec<bignat.BigNat>,
+    pub names: vec.Vec<NameNode>,
+    pub name_hash64: vec.Vec<u64>,
+    pub levels: vec.Vec<LevelNode>,
+    pub level_lists: vec.Vec<u32>,
+    pub exprs: vec.Vec<ExprNode>,
+    pub decls: vec.Vec<DeclInfo>,
+    // By the id of a name: the first declaration of that name, or NONE_ID. Shorter than `names`.
+    pub decl_at: vec.Vec<u32>,
+    // Only declarations with a smaller index can be found: a declaration that stands in the middle of
+    // a file which was read to its end must not see itself or a later one
+    pub decl_limit: u32,
+    // Open addressing, a power of two, at most half full: a fixed number of buckets makes
+    // reading a large file quadratic
+    // The hash is kept beside the id, so a probe reads the node only when it is most likely the right one
+    pub name_slots: vec.Vec<u64>,
+    pub expr_slots: vec.Vec<u64>,
+    pub level_slots: vec.Vec<u64>,
+    pub bignat_slots: vec.Vec<u32>,
+    pub quot_init: bool,
+    pub main_module: u32,
+    pub cur_mod_idx: u32,
+    pub trust_level: u32,
+    pub modules: vec.Vec<ModEntry>,
+    // By the id of a name: the module of that name, or NONE_ID. Shorter than `names`.
+    pub module_at: vec.Vec<u32>,
+    pub direct_imports: vec.Vec<u32>,
+    pub decl_mod_idx: vec.Vec<u32>,
+    pub decl_ranges: vec.Vec<DeclRange>,
+    pub decl_is_simp: vec.Vec<bool>,
+    pub next_decl_range: DeclRange,
+    pub next_decl_simp: bool,
+    pub simp_lemmas: vec.Vec<u32>,
+    pub tactic_macros: vec.Vec<TacticMacro>,
+    pub auto_params: vec.Vec<AutoParamEntry>,
+    pub opt_params: vec.Vec<OptParamEntry>,
+    pub notes: ModuleNotes,
+    // Constants that the open namespaces let one write shorter, for the text of the next term
+    pub short_names: vec.Vec<(u32, vec.Vec<u8>)>,
+    // The instances that the notes of imported modules name
+    pub noted_insts: vec.Vec<(u32, u32, u32)>,
+    // The imported modules, each after those that it imports itself. An offset into a buffer stays
+    // valid when the other parts of the module are read and put behind the first.
+    pub olean_buffers: vec.Vec<vec.Vec<u8>>,
+    pub olean_bases: vec.Vec<u64>,
+    pub olean_mod_idx: vec.Vec<u32>,
+    pub olean_files: vec.Vec<OleanFile>,
+    pub all_parts_read: bool,
+    pub pending_consts: vec.Vec<PendingConst>,
+    pub pending_slots: vec.Vec<u64>,
+    pub whnf_cache_keys: vec.Vec<u32>,
+    pub whnf_cache_vals: vec.Vec<u32>,
+    pub infer_cache_keys: vec.Vec<u32>,
+    pub infer_cache_vals: vec.Vec<u32>,
+    pub infer_only_cache_keys: vec.Vec<u32>,
+    pub infer_only_cache_vals: vec.Vec<u32>,
+    // Values and recursor rules with the levels of a constant put in: see `lkernel.inst_const_part`
+    pub inst_cache_keys: vec.Vec<u64>,
+    pub inst_cache_vals: vec.Vec<u32>,
+    pub kernel_cache_fvars: bool,
+    // Slots of the caches above and of `defeq_cache_*` written since the last `drop_exprs_from`; more
+    // than CACHE_SIZE of them stand for all
+    pub cache_touched: vec.Vec<u32>,
+    pub eval_mem: EvalMem,
+    // Memo of the running substitution: an entry counts only if it has the current stamp
+    pub memo_stamp: u64,
+    pub memo_stamps: vec.Vec<u64>,
+    pub memo_keys: vec.Vec<u64>,
+    pub memo_vals: vec.Vec<u32>,
+    // Per expression: highest safety class of the constants in it (0 = not computed yet)
+    pub expr_safety: vec.Vec<u8>,
+    // What the kernel found out about each built-in (index BUILTIN_*)
+    pub builtins: vec.Vec<BuiltinState>,
+    pub defeq_cache_keys: vec.Vec<u64>,
+    pub defeq_cache_vals: vec.Vec<u8>,
+    pub next_fvar_id: u32,
+    pub fvar_types: vec.Vec<u32>,
+    // The types that the elaborator changed by putting in values it may still take back: id and old type
+    pub fvar_type_log: vec.Vec<(u32, u32)>,
+    pub fvar_vals: vec.Vec<u32>,
+    pub fvar_names: vec.Vec<u32>,
+    pub fvar_bis: vec.Vec<u32>,
+    // Cached well-known name IDs
+    pub n_nat: u32,
+    pub n_nat_zero: u32,
+    pub n_nat_succ: u32,
+    pub n_nat_add: u32,
+    pub n_nat_sub: u32,
+    pub n_nat_mul: u32,
+    pub n_nat_pow: u32,
+    pub n_nat_gcd: u32,
+    pub n_nat_div: u32,
+    pub n_nat_mod: u32,
+    pub n_nat_beq: u32,
+    pub n_nat_ble: u32,
+    pub n_nat_land: u32,
+    pub n_nat_lor: u32,
+    pub n_nat_xor: u32,
+    pub n_nat_shl: u32,
+    pub n_nat_shr: u32,
+    pub n_bool: u32,
+    pub n_bool_true: u32,
+    pub n_bool_false: u32,
+    pub n_string: u32,
+    pub n_string_of_list: u32,
+    pub n_list: u32,
+    pub n_list_nil: u32,
+    pub n_list_cons: u32,
+    pub n_char: u32,
+    pub n_char_of_nat: u32,
+    pub n_eq: u32,
+    pub n_eq_refl: u32,
+    pub n_quot: u32,
+    pub n_quot_mk: u32,
+    pub n_quot_lift: u32,
+    pub n_quot_ind: u32,
+    pub n_prop: u32,
+    // Error tracking
+    pub err_msg: vec.Vec<u8>,
+    pub has_err: bool,
+    // Step budget counter
+    pub steps: u64,
+    pub max_steps: u64,
+    // Well-known level IDs
+    pub l_zero: u32,
+    pub l_one: u32,
+}
+
+const CACHE_SIZE: usize = 65536usize;
+// A slot of `expr_slots`, `name_slots`, `level_slots` and `pending_slots` is `hash << 32 | id`; nothing
+// has the id NONE_ID
+const EMPTY_SLOT: u64 = 0xFFFFFFFFFFFFFFFFu64;
+
+static NO_EXPRS: [ExprNode; 0] = [];
+static NO_SLOTS: [u64; 0] = [];
+// Slots for the expressions of one check over a base environment: a small table, which grows if needed
+const OWN_SLOTS: usize = 8192usize;
+// Slots for names and levels at the start
+const FIRST_SLOTS: usize = 4096usize;
+
+pub fn decl_range_none() -> DeclRange {
+    return DeclRange.{
+        has_range: false,
+        line: 0u32,
+        col: 0u32,
+        end_line: 0u32,
+        end_col: 0u32,
+        sel_line: 0u32,
+        sel_col: 0u32,
+        sel_end_line: 0u32,
+        sel_end_col: 0u32,
+    };
+}
+
+pub fn decl_info_basic(kind: u32, name: u32, lparams: vec.Vec<u32>, ty: u32, value: u32) -> DeclInfo {
+    return DeclInfo.{
+        kind: kind,
+        name: name,
+        ty: ty,
+        value: value,
+        lparams: lparams,
+        safety: SAFETY_SAFE,
+        hint_kind: HINT_OPAQUE,
+        hint_height: 0u32,
+        is_unsafe: false,
+        num_params: 0u32,
+        num_indices: 0u32,
+        num_fields: 0u32,
+        num_motives: 0u32,
+        num_minors: 0u32,
+        cidx: 0u32,
+        is_rec: false,
+        is_k: false,
+        induct_name: NONE_ID,
+        ctors: vec.Vec::<u32>.new(),
+        all_names: vec.Vec::<u32>.new(),
+        rules: vec.Vec::<RecRule>.new(),
+    };
+}
+
+fn make_u32_filled(n: usize, v: u32) -> vec.Vec<u32> {
+    return vec.Vec::<u32>.filled(n, v);
+}
+
+fn make_u64_filled(n: usize, v: u64) -> vec.Vec<u64> {
+    return vec.Vec::<u64>.filled(n, v);
+}
+
+fn make_u8_filled(n: usize, v: u8) -> vec.Vec<u8> {
+    return vec.Vec::<u8>.filled(n, v);
+}
+
+pub fn env_new() -> Env {
+    let mut strings = vec.Vec::<vec.Vec<u8>>.new();
+    strings.push(bytes_util.clone_bytes(b""));
+    let mut bignats = vec.Vec::<bignat.BigNat>.new();
+    bignats.push(bignat.bn_zero());
+    let mut names = vec.Vec::<NameNode>.new();
+    names.push(NameNode.{ kind: NK_ANON, parent: 0u32, str_idx: 0u32, num_idx: 0u32, hash: 1723u32 });
+    let mut name_hash64 = vec.Vec::<u64>.new();
+    name_hash64.push(1723u64);
+    let mut modules = vec.Vec::<ModEntry>.new();
+    modules.push(ModEntry.{
+        name: 0u32,
+        file_idx: NONE_ID,
+        is_module: false,
+        imports: vec.Vec::<u32>.new(),
+        const_names: vec.Vec::<u32>.new(),
+        decl_indices: vec.Vec::<u32>.new(),
+    });
+    let mut levels = vec.Vec::<LevelNode>.new();
+    let zdata: u64 = level_bits.level_mk_data(2221u64, 0u32, 0u32, 0u32);
+    levels.push(LevelNode.{ kind: LK_ZERO, a: 0u32, b: 0u32, data: zdata });
+    // Must be the hash that `lv_succ` gives, or level 1 exists twice
+    let odata: u64 = level_bits.level_mk_data(expr_bits.mix_hash32(2221u32, 0x1111u32) as u64, 1u32, 0u32, 0u32);
+    levels.push(LevelNode.{ kind: LK_SUCC, a: 0u32, b: 0u32, data: odata });
+
+    let mut env = Env.{
+        base_exprs: &NO_EXPRS,
+        base_slots: &NO_SLOTS,
+        strings: strings,
+        bignats: bignats,
+        names: names,
+        name_hash64: name_hash64,
+        levels: levels,
+        level_lists: vec.Vec::<u32>.new(),
+        exprs: vec.Vec::<ExprNode>.new(),
+        decls: vec.Vec::<DeclInfo>.new(),
+        decl_at: vec.Vec::<u32>.new(),
+        decl_limit: NONE_ID,
+        name_slots: make_u64_filled(FIRST_SLOTS, EMPTY_SLOT),
+        expr_slots: make_u64_filled(OWN_SLOTS, EMPTY_SLOT),
+        level_slots: make_u64_filled(FIRST_SLOTS, EMPTY_SLOT),
+        bignat_slots: make_u32_filled(1024usize, NONE_ID),
+        quot_init: false,
+        main_module: 0u32,
+        cur_mod_idx: 0u32,
+        trust_level: 0u32,
+        modules: modules,
+        module_at: vec.Vec::<u32>.new(),
+        direct_imports: vec.Vec::<u32>.new(),
+        decl_mod_idx: vec.Vec::<u32>.new(),
+        decl_ranges: vec.Vec::<DeclRange>.new(),
+        decl_is_simp: vec.Vec::<bool>.new(),
+        next_decl_range: decl_range_none(),
+        next_decl_simp: false,
+        simp_lemmas: vec.Vec::<u32>.new(),
+        tactic_macros: vec.Vec::<TacticMacro>.new(),
+        auto_params: vec.Vec::<AutoParamEntry>.new(),
+        opt_params: vec.Vec::<OptParamEntry>.new(),
+        notes: module_notes_new(),
+        short_names: vec.Vec::<(u32, vec.Vec<u8>)>.new(),
+        noted_insts: vec.Vec::<(u32, u32, u32)>.new(),
+        olean_buffers: vec.Vec::<vec.Vec<u8>>.new(),
+        olean_bases: vec.Vec::<u64>.new(),
+        olean_mod_idx: vec.Vec::<u32>.new(),
+        olean_files: vec.Vec::<OleanFile>.new(),
+        all_parts_read: false,
+        pending_consts: vec.Vec::<PendingConst>.new(),
+        pending_slots: vec.Vec::<u64>.new(),
+        whnf_cache_keys: make_u32_filled(CACHE_SIZE, NONE_ID),
+        whnf_cache_vals: make_u32_filled(CACHE_SIZE, NONE_ID),
+        infer_cache_keys: make_u32_filled(CACHE_SIZE, NONE_ID),
+        infer_cache_vals: make_u32_filled(CACHE_SIZE, NONE_ID),
+        infer_only_cache_keys: make_u32_filled(CACHE_SIZE, NONE_ID),
+        infer_only_cache_vals: make_u32_filled(CACHE_SIZE, NONE_ID),
+        inst_cache_keys: make_u64_filled(CACHE_SIZE, 0u64),
+        inst_cache_vals: make_u32_filled(CACHE_SIZE, NONE_ID),
+        kernel_cache_fvars: false,
+        cache_touched: vec.Vec::<u32>.new(),
+        eval_mem: eval_mem_none(),
+        memo_stamp: 0u64,
+        memo_stamps: make_u64_filled(CACHE_SIZE, 0u64),
+        memo_keys: make_u64_filled(CACHE_SIZE, 0u64),
+        memo_vals: make_u32_filled(CACHE_SIZE, NONE_ID),
+        expr_safety: vec.Vec::<u8>.new(),
+        builtins: vec.Vec::<BuiltinState>.new(),
+        defeq_cache_keys: make_u64_filled(CACHE_SIZE, 0u64),
+        defeq_cache_vals: make_u8_filled(CACHE_SIZE, 0u8),
+        next_fvar_id: 0u32,
+        fvar_types: vec.Vec::<u32>.new(),
+        fvar_type_log: vec.Vec::<(u32, u32)>.new(),
+        fvar_vals: vec.Vec::<u32>.new(),
+        fvar_names: vec.Vec::<u32>.new(),
+        fvar_bis: vec.Vec::<u32>.new(),
+        n_nat: 0u32, n_nat_zero: 0u32, n_nat_succ: 0u32,
+        n_nat_add: 0u32, n_nat_sub: 0u32, n_nat_mul: 0u32, n_nat_pow: 0u32, n_nat_gcd: 0u32,
+        n_nat_div: 0u32, n_nat_mod: 0u32, n_nat_beq: 0u32, n_nat_ble: 0u32,
+        n_nat_land: 0u32, n_nat_lor: 0u32, n_nat_xor: 0u32, n_nat_shl: 0u32, n_nat_shr: 0u32,
+        n_bool: 0u32, n_bool_true: 0u32, n_bool_false: 0u32,
+        n_string: 0u32, n_string_of_list: 0u32,
+        n_list: 0u32, n_list_nil: 0u32, n_list_cons: 0u32,
+        n_char: 0u32, n_char_of_nat: 0u32,
+        n_eq: 0u32, n_eq_refl: 0u32,
+        n_quot: 0u32, n_quot_mk: 0u32, n_quot_lift: 0u32, n_quot_ind: 0u32,
+        n_prop: 0u32,
+        err_msg: vec.Vec::<u8>.new(),
+        has_err: false,
+        steps: 0u64,
+        max_steps: 100000000u64,
+        l_zero: 0u32,
+        l_one: 1u32,
+    };
+    put_slot(&mut env.level_slots, zdata as% u32, 0u32);
+    put_slot(&mut env.level_slots, odata as% u32, 1u32);
+    env.module_at.push(0u32);
+    let zero_at: usize = slot_start(bignat_hash(&env.bignats[0usize]), env.bignat_slots.len());
+    env.bignat_slots[zero_at] = 0u32;
+
+    // Pre-intern well-known Lean 4.37.1 kernel names
+    let n_nat = name_str(&mut env, 0u32, b"Nat");
+    env.n_nat = n_nat;
+    env.n_nat_zero = name_str(&mut env, n_nat, b"zero");
+    env.n_nat_succ = name_str(&mut env, n_nat, b"succ");
+    env.n_nat_add = name_str(&mut env, n_nat, b"add");
+    env.n_nat_sub = name_str(&mut env, n_nat, b"sub");
+    env.n_nat_mul = name_str(&mut env, n_nat, b"mul");
+    env.n_nat_pow = name_str(&mut env, n_nat, b"pow");
+    env.n_nat_gcd = name_str(&mut env, n_nat, b"gcd");
+    env.n_nat_div = name_str(&mut env, n_nat, b"div");
+    env.n_nat_mod = name_str(&mut env, n_nat, b"mod");
+    env.n_nat_beq = name_str(&mut env, n_nat, b"beq");
+    env.n_nat_ble = name_str(&mut env, n_nat, b"ble");
+    env.n_nat_land = name_str(&mut env, n_nat, b"land");
+    env.n_nat_lor = name_str(&mut env, n_nat, b"lor");
+    env.n_nat_xor = name_str(&mut env, n_nat, b"xor");
+    env.n_nat_shl = name_str(&mut env, n_nat, b"shiftLeft");
+    env.n_nat_shr = name_str(&mut env, n_nat, b"shiftRight");
+    let n_bool = name_str(&mut env, 0u32, b"Bool");
+    env.n_bool = n_bool;
+    env.n_bool_true = name_str(&mut env, n_bool, b"true");
+    env.n_bool_false = name_str(&mut env, n_bool, b"false");
+    let n_string = name_str(&mut env, 0u32, b"String");
+    env.n_string = n_string;
+    env.n_string_of_list = name_str(&mut env, n_string, b"ofList");
+    let n_list = name_str(&mut env, 0u32, b"List");
+    env.n_list = n_list;
+    env.n_list_nil = name_str(&mut env, n_list, b"nil");
+    env.n_list_cons = name_str(&mut env, n_list, b"cons");
+    let n_char = name_str(&mut env, 0u32, b"Char");
+    env.n_char = n_char;
+    env.n_char_of_nat = name_str(&mut env, n_char, b"ofNat");
+    let n_eq = name_str(&mut env, 0u32, b"Eq");
+    env.n_eq = n_eq;
+    env.n_eq_refl = name_str(&mut env, n_eq, b"refl");
+    let n_quot = name_str(&mut env, 0u32, b"Quot");
+    env.n_quot = n_quot;
+    env.n_quot_mk = name_str(&mut env, n_quot, b"mk");
+    env.n_quot_lift = name_str(&mut env, n_quot, b"lift");
+    env.n_quot_ind = name_str(&mut env, n_quot, b"ind");
+    env.n_prop = name_str(&mut env, 0u32, b"Prop");
+    return env;
+}
+
+pub fn env_set_err(env: &mut Env, msg: &[u8]) {
+    if !env.has_err {
+        env.has_err = true;
+        env.err_msg.clear();
+        env.err_msg.extend_from_slice(msg);
+    }
+}
+
+pub fn intern_string(env: &mut Env, s: &[u8]) -> u32 {
+    let idx: u32 = env.strings.len() as% u32;
+    env.strings.push(bytes_util.clone_bytes(s));
+    return idx;
+}
+
+fn bignat_hash(v: &bignat.BigNat) -> u32 {
+    let mut h: u32 = v.limbs.len() as% u32;
+    for i in 0usize..v.limbs.len() {
+        h = expr_bits.mix_hash32(h, v.limbs[i]);
+    }
+    return h;
+}
+
+// One number for equal values, so that equal literals are one expression
+pub fn intern_bignat(env: &mut Env, v: bignat.BigNat) -> u32 {
+    if env.bignats.len() * 2usize >= env.bignat_slots.len() {
+        let grown: usize = env.bignat_slots.len() * 2usize;
+        let mut slots = make_u32_filled(grown, NONE_ID);
+        for id in 0usize..env.bignats.len() {
+            let mut to: usize = slot_start(bignat_hash(&env.bignats[id]), grown);
+            while slots[to] != NONE_ID {
+                to = (to + 1usize) & (grown - 1usize);
+            }
+            slots[to] = id as% u32;
+        }
+        env.bignat_slots = slots;
+    }
+    let size: usize = env.bignat_slots.len();
+    let mut at: usize = slot_start(bignat_hash(&v), size);
+    while env.bignat_slots[at] != NONE_ID {
+        let id: u32 = env.bignat_slots[at];
+        if bignat.bn_eq(&env.bignats[id as usize], &v) {
+            return id;
+        }
+        at = (at + 1usize) & (size - 1usize);
+    }
+    let idx: u32 = env.bignats.len() as% u32;
+    env.bignats.push(v);
+    env.bignat_slots[at] = idx;
+    return idx;
+}
+
+pub fn intern_u64_nat(env: &mut Env, v: u64) -> u32 {
+    if v == 0u64 {
+        return 0u32;
+    }
+    return intern_bignat(env, bignat.bn_from_u64(v));
+}
+
+// Puts `id` into the first empty slot for `hash`
+fn put_slot(slots: &mut vec.Vec<u64>, hash: u32, id: u32) {
+    let size: usize = slots.len();
+    let mut at: usize = slot_start(hash, size);
+    while slots[at] != EMPTY_SLOT {
+        at = (at + 1usize) & (size - 1usize);
+    }
+    slots[at] = expr_slot(hash as u64, id);
+}
+
+// The same slots in a table of `size` slots. They hold their hashes, so nothing else has to be read.
+fn regrow_slots(slots: &mut vec.Vec<u64>, size: usize) {
+    let mut grown = make_u64_filled(size, EMPTY_SLOT);
+    for i in 0usize..slots.len() {
+        let slot: u64 = slots[i];
+        if slot != EMPTY_SLOT {
+            put_slot(&mut grown, (slot >>% 32u64) as% u32, slot as% u32);
+        }
+    }
+    *slots = grown;
+}
+
+// A new name; `name_slots` does not have it yet
+fn add_name(env: &mut Env, nd: NameNode, h64: u64) -> u32 {
+    let id: u32 = env.names.len() as% u32;
+    env.names.push(nd);
+    env.name_hash64.push(h64);
+    if env.names.len() * 2usize > env.name_slots.len() {
+        let size: usize = env.name_slots.len() * 2usize;
+        regrow_slots(&mut env.name_slots, size);
+    }
+    put_slot(&mut env.name_slots, nd.hash, id);
+    return id;
+}
+
+pub fn name_str(env: &mut Env, parent: u32, s: &[u8]) -> u32 {
+    let h64: u64 = bytes_util.lean_mix_hash64(env.name_hash64[parent as usize], bytes_util.lean_string_hash64(s));
+    let mask: usize = env.name_slots.len() - 1usize;
+    let mut at: usize = slot_start(h64 as% u32, env.name_slots.len());
+    while env.name_slots[at] != EMPTY_SLOT {
+        let slot: u64 = env.name_slots[at];
+        if (slot >>% 32u64) == (h64 & 0xFFFFFFFFu64) {
+            let id: u32 = slot as% u32;
+            let nd = &env.names[id as usize];
+            if nd.kind == NK_STR && nd.parent == parent && bytes_util.bytes_eq(env.strings[nd.str_idx as usize].as_slice(), s) {
+                return id;
+            }
+        }
+        at = (at + 1usize) & mask;
+    }
+    let si: u32 = intern_string(env, s);
+    return add_name(env, NameNode.{ kind: NK_STR, parent: parent, str_idx: si, num_idx: 0u32, hash: h64 as% u32 }, h64);
+}
+
+pub fn name_num(env: &mut Env, parent: u32, n: u64) -> u32 {
+    let ni: u32 = intern_u64_nat(env, n);
+    return name_num_idx(env, parent, ni, n);
+}
+
+pub fn name_num_bn(env: &mut Env, parent: u32, bn: bignat.BigNat) -> u32 {
+    // Lean takes 17 for all numbers from 2^64 on
+    let word: u64 = bignat.bn_to_u64_opt(&bn).unwrap_or(17u64);
+    let ni: u32 = intern_bignat(env, bn);
+    return name_num_idx(env, parent, ni, word);
+}
+
+// `word` stands for the number in the hash. Equal numbers have one index.
+fn name_num_idx(env: &mut Env, parent: u32, num_idx: u32, word: u64) -> u32 {
+    let h64: u64 = bytes_util.lean_mix_hash64(env.name_hash64[parent as usize], word);
+    let mask: usize = env.name_slots.len() - 1usize;
+    let mut at: usize = slot_start(h64 as% u32, env.name_slots.len());
+    while env.name_slots[at] != EMPTY_SLOT {
+        let slot: u64 = env.name_slots[at];
+        if (slot >>% 32u64) == (h64 & 0xFFFFFFFFu64) {
+            let id: u32 = slot as% u32;
+            let nd = &env.names[id as usize];
+            if nd.kind == NK_NUM && nd.parent == parent && nd.num_idx == num_idx {
+                return id;
+            }
+        }
+        at = (at + 1usize) & mask;
+    }
+    return add_name(env, NameNode.{ kind: NK_NUM, parent: parent, str_idx: 0u32, num_idx: num_idx, hash: h64 as% u32 }, h64);
+}
+
+// Whether a name with this hash has a declaration
+pub fn hash_is_declared(env: &Env, h64: u64) -> bool {
+    let mask: usize = env.name_slots.len() - 1usize;
+    let mut at: usize = slot_start(h64 as% u32, env.name_slots.len());
+    while env.name_slots[at] != EMPTY_SLOT {
+        let slot: u64 = env.name_slots[at];
+        let id: u32 = slot as% u32;
+        if (slot >>% 32u64) == (h64 & 0xFFFFFFFFu64) && env.name_hash64[id as usize] == h64 && env_find_decl(env, id).is_some() {
+            return true;
+        }
+        at = (at + 1usize) & mask;
+    }
+    return false;
+}
+
+pub fn name_append_bytes(env: &Env, id: u32, out: &mut vec.Vec<u8>) {
+    if id == 0u32 {
+        out.extend_from_slice(b"[anonymous]");
+        return;
+    }
+    let mut parts = vec.Vec::<u32>.new();
+    let mut cur: u32 = id;
+    while cur != 0u32 {
+        parts.push(cur);
+        cur = env.names[cur as usize].parent;
+    }
+    let mut i: usize = parts.len();
+    let mut first: bool = true;
+    while i > 0usize {
+        i = i - 1usize;
+        if !first {
+            out.push(46u8);
+        }
+        first = false;
+        let nd = &env.names[parts[i] as usize];
+        if nd.kind == NK_STR {
+            out.extend_from_slice(env.strings[nd.str_idx as usize].as_slice());
+        } else if nd.kind == NK_NUM {
+            let dec = bignat.bn_to_dec(&env.bignats[nd.num_idx as usize]);
+            out.extend_from_slice(dec.as_slice());
+        }
+    }
+}
+
+pub fn name_to_string(env: &Env, id: u32) -> vec.Vec<u8> {
+    let mut out = vec.Vec::<u8>.new();
+    name_append_bytes(env, id, &mut out);
+    return out;
+}
+
+pub fn parse_dotted_name(env: &mut Env, s: &[u8]) -> u32 {
+    if s.len() == 0usize || bytes_util.bytes_eq(s, b"[anonymous]") {
+        return 0u32;
+    }
+    let mut cur: u32 = 0u32;
+    let mut start: usize = 0usize;
+    let n: usize = s.len();
+    while start <= n {
+        let mut end: usize = start;
+        while end < n && s[end] != 46u8 {
+            end = end + 1usize;
+        }
+        if end > start {
+            let seg: &[u8] = &s[start..end];
+            let allow_num: bool = !(seg.len() > 1usize && seg[0usize] == 48u8);
+            if allow_num {
+                match bytes_util.parse_u64_dec(seg) {
+                    Option.Some(v) => {
+                        cur = name_num(env, cur, v);
+                    }
+                    Option.None => {
+                        cur = name_str(env, cur, seg);
+                    }
+                }
+            } else {
+                cur = name_str(env, cur, seg);
+            }
+        }
+        if end == n {
+            break;
+        }
+        start = end + 1usize;
+    }
+    return cur;
+}
+
+pub fn name_last_str(env: &Env, id: u32) -> vec.Vec<u8> {
+    if id == 0u32 {
+        return vec.Vec::<u8>.new();
+    }
+    let nd = &env.names[id as usize];
+    if nd.kind == NK_STR {
+        return bytes_util.clone_bytes(env.strings[nd.str_idx as usize].as_slice());
+    }
+    if nd.kind == NK_NUM {
+        return bignat.bn_to_dec(&env.bignats[nd.num_idx as usize]);
+    }
+    return vec.Vec::<u8>.new();
+}
+
+pub fn name_root(env: &Env, id: u32) -> u32 {
+    if id == 0u32 {
+        return 0u32;
+    }
+    let mut cur: u32 = id;
+    while env.names[cur as usize].parent != 0u32 {
+        cur = env.names[cur as usize].parent;
+    }
+    return cur;
+}
+
+fn bytes_contains(hay: &[u8], needle: &[u8]) -> bool {
+    if needle.len() == 0usize {
+        return true;
+    }
+    if hay.len() < needle.len() {
+        return false;
+    }
+    let limit: usize = hay.len() - needle.len() + 1usize;
+    for i in 0usize..limit {
+        let mut ok: bool = true;
+        for j in 0usize..needle.len() {
+            if hay[i + j] != needle[j] {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            return true;
+        }
+    }
+    return false;
+}
+
+pub fn name_is_internal_detail(env: &Env, id: u32) -> bool {
+    let mut cur: u32 = id;
+    while cur != 0u32 {
+        let kind: u32 = env.names[cur as usize].kind;
+        if kind == NK_NUM {
+            return true;
+        }
+        if kind == NK_STR {
+            let s: &[u8] = env.strings[env.names[cur as usize].str_idx as usize].as_slice();
+            if s.len() > 0usize && s[0usize] == 95u8 {
+                return true;
+            }
+            if bytes_util.bytes_eq(s, b"eq_1")
+                || bytes_contains(s, b"_proof_")
+                || bytes_contains(s, b"match_") {
+                return true;
+            }
+        }
+        cur = env.names[cur as usize].parent;
+    }
+    return false;
+}
+
+// Level constructors using verified level_bits.*
+fn intern_level(env: &mut Env, kind: u32, a: u32, b: u32, data: u64) -> u32 {
+    let hash: u64 = level_bits.level_data_hash(data);
+    let mask: usize = env.level_slots.len() - 1usize;
+    let mut at: usize = slot_start(hash as% u32, env.level_slots.len());
+    while env.level_slots[at] != EMPTY_SLOT {
+        let slot: u64 = env.level_slots[at];
+        if (slot >>% 32u64) == hash {
+            let id: u32 = slot as% u32;
+            let lv = &env.levels[id as usize];
+            if lv.kind == kind && lv.a == a && lv.b == b {
+                return id;
+            }
+        }
+        at = (at + 1usize) & mask;
+    }
+    let id: u32 = env.levels.len() as% u32;
+    env.levels.push(LevelNode.{ kind: kind, a: a, b: b, data: data });
+    if env.levels.len() * 2usize > env.level_slots.len() {
+        let size: usize = env.level_slots.len() * 2usize;
+        regrow_slots(&mut env.level_slots, size);
+    }
+    put_slot(&mut env.level_slots, hash as% u32, id);
+    return id;
+}
+
+pub fn lv_zero(env: &Env) -> u32 {
+    return env.l_zero;
+}
+
+pub fn lv_succ(env: &mut Env, inner: u32) -> u32 {
+    let d: u64 = env.levels[inner as usize].data;
+    let h: u64 = expr_bits.mix_hash32(level_bits.level_data_hash(d) as% u32, 0x1111u32) as u64;
+    let dp: u32 = (level_bits.level_data_depth(d) as% u32) +% 1u32;
+    let hm: u32 = level_bits.level_data_has_mvar(d);
+    let hp: u32 = level_bits.level_data_has_param(d);
+    let data: u64 = level_bits.level_mk_data(h, dp, hm, hp);
+    return intern_level(env, LK_SUCC, inner, 0u32, data);
+}
+
+pub fn lv_max(env: &mut Env, a: u32, b: u32) -> u32 {
+    let da: u64 = env.levels[a as usize].data;
+    let db: u64 = env.levels[b as usize].data;
+    let h: u64 = expr_bits.mix_hash32(level_bits.level_data_hash(da) as% u32, level_bits.level_data_hash(db) as% u32) as u64;
+    let dpa: u32 = level_bits.level_data_depth(da) as% u32;
+    let dpb: u32 = level_bits.level_data_depth(db) as% u32;
+    let dp: u32 = (if dpa > dpb then dpa else dpb) +% 1u32;
+    let hm: u32 = level_bits.level_data_has_mvar(da) | level_bits.level_data_has_mvar(db);
+    let hp: u32 = level_bits.level_data_has_param(da) | level_bits.level_data_has_param(db);
+    let data: u64 = level_bits.level_mk_data(h, dp, hm, hp);
+    return intern_level(env, LK_MAX, a, b, data);
+}
+
+pub fn lv_imax(env: &mut Env, a: u32, b: u32) -> u32 {
+    let da: u64 = env.levels[a as usize].data;
+    let db: u64 = env.levels[b as usize].data;
+    let h: u64 = expr_bits.mix_hash32(level_bits.level_data_hash(da) as% u32, (level_bits.level_data_hash(db) as% u32) ^ 0x5a5au32) as u64;
+    let dpa: u32 = level_bits.level_data_depth(da) as% u32;
+    let dpb: u32 = level_bits.level_data_depth(db) as% u32;
+    let dp: u32 = (if dpa > dpb then dpa else dpb) +% 1u32;
+    let hm: u32 = level_bits.level_data_has_mvar(da) | level_bits.level_data_has_mvar(db);
+    let hp: u32 = level_bits.level_data_has_param(da) | level_bits.level_data_has_param(db);
+    let data: u64 = level_bits.level_mk_data(h, dp, hm, hp);
+    return intern_level(env, LK_IMAX, a, b, data);
+}
+
+pub fn lv_param(env: &mut Env, name_id: u32) -> u32 {
+    let h: u64 = expr_bits.mix_hash32(env.names[name_id as usize].hash, 0x3333u32) as u64;
+    let data: u64 = level_bits.level_mk_data(h, 0u32, 0u32, 1u32);
+    return intern_level(env, LK_PARAM, name_id, 0u32, data);
+}
+
+pub fn lv_has_param(env: &Env, l: u32) -> bool {
+    return level_bits.level_data_has_param(env.levels[l as usize].data) != 0u32;
+}
+
+pub fn push_level_list(env: &mut Env, ls: &[u32]) -> (u32, u32) {
+    let start: u32 = env.level_lists.len() as% u32;
+    env.level_lists.extend_from_slice(ls);
+    return (start, ls.len() as% u32);
+}
+
+// Level semantic normalization & subsumption
+pub rec fn lv_is_never_zero(env: &Env, l: u32) -> bool {
+    let kind: u32 = env.levels[l as usize].kind;
+    let a: u32 = env.levels[l as usize].a;
+    let b: u32 = env.levels[l as usize].b;
+    if kind == LK_SUCC {
+        return true;
+    }
+    if kind == LK_MAX {
+        return lv_is_never_zero(env, a) || lv_is_never_zero(env, b);
+    }
+    if kind == LK_IMAX {
+        return lv_is_never_zero(env, b);
+    }
+    return false;
+}
+
+pub rec fn lv_is_always_zero(env: &Env, l: u32) -> bool {
+    let kind: u32 = env.levels[l as usize].kind;
+    let a: u32 = env.levels[l as usize].a;
+    let b: u32 = env.levels[l as usize].b;
+    if kind == LK_ZERO {
+        return true;
+    }
+    if kind == LK_MAX {
+        return lv_is_always_zero(env, a) && lv_is_always_zero(env, b);
+    }
+    if kind == LK_IMAX {
+        return lv_is_always_zero(env, b);
+    }
+    return false;
+}
+
+pub rec fn lv_normalize(env: &mut Env, l: u32) -> u32 {
+    let kind: u32 = env.levels[l as usize].kind;
+    let a: u32 = env.levels[l as usize].a;
+    let b: u32 = env.levels[l as usize].b;
+    if kind == LK_ZERO || kind == LK_PARAM {
+        return l;
+    }
+    if kind == LK_SUCC {
+        let na: u32 = lv_normalize(env, a);
+        return lv_succ(env, na);
+    }
+    if kind == LK_MAX {
+        let na: u32 = lv_normalize(env, a);
+        let nb: u32 = lv_normalize(env, b);
+        if na == nb {
+            return na;
+        }
+        if env.levels[na as usize].kind == LK_ZERO {
+            return nb;
+        }
+        if env.levels[nb as usize].kind == LK_ZERO {
+            return na;
+        }
+        if env.levels[na as usize].kind == LK_SUCC && env.levels[nb as usize].kind == LK_SUCC {
+            let pa: u32 = env.levels[na as usize].a;
+            let pb: u32 = env.levels[nb as usize].a;
+            let m: u32 = lv_max(env, pa, pb);
+            let nm: u32 = lv_normalize(env, m);
+            return lv_succ(env, nm);
+        }
+        return lv_max(env, na, nb);
+    }
+    // LK_IMAX
+    let nb: u32 = lv_normalize(env, b);
+    if lv_is_never_zero(env, nb) {
+        let na: u32 = lv_normalize(env, a);
+        if na == nb {
+            return na;
+        }
+        let m: u32 = lv_max(env, na, nb);
+        return lv_normalize(env, m);
+    }
+    if lv_is_always_zero(env, nb) {
+        return 0u32;
+    }
+    let na: u32 = lv_normalize(env, a);
+    if lv_is_always_zero(env, na) {
+        return nb;
+    }
+    if na == nb {
+        return na;
+    }
+    if env.levels[na as usize].kind == LK_SUCC && env.levels[na as usize].a == 0u32 {
+        return nb;
+    }
+    return lv_imax(env, na, nb);
+}
+
+fn lv_to_offset(env: &Env, l: u32) -> (u32, u32) {
+    let mut cur: u32 = l;
+    let mut k: u32 = 0u32;
+    while env.levels[cur as usize].kind == LK_SUCC {
+        cur = env.levels[cur as usize].a;
+        k = k +% 1u32;
+    }
+    return (cur, k);
+}
+
+pub rec fn lv_is_geq_core(env: &mut Env, a: u32, b: u32, bal: i32) -> bool {
+    let na: u32 = lv_normalize(env, a);
+    let nb: u32 = lv_normalize(env, b);
+    if na == nb && bal >= 0i32 {
+        return true;
+    }
+    if env.levels[nb as usize].kind == LK_ZERO && bal >= 0i32 {
+        return true;
+    }
+    if env.levels[na as usize].kind == LK_SUCC {
+        let pa: u32 = env.levels[na as usize].a;
+        return lv_is_geq_core(env, pa, nb, bal + 1i32);
+    }
+    if env.levels[nb as usize].kind == LK_SUCC {
+        let pb: u32 = env.levels[nb as usize].a;
+        return lv_is_geq_core(env, na, pb, bal - 1i32);
+    }
+    if env.levels[nb as usize].kind == LK_MAX {
+        let b1: u32 = env.levels[nb as usize].a;
+        let b2: u32 = env.levels[nb as usize].b;
+        return lv_is_geq_core(env, na, b1, bal)
+            && lv_is_geq_core(env, na, b2, bal);
+    }
+    if env.levels[nb as usize].kind == LK_IMAX {
+        let b1: u32 = env.levels[nb as usize].a;
+        let b2: u32 = env.levels[nb as usize].b;
+        // `imax a1 b2 + bal >= imax b1 b2` follows from `a1 + bal >= b1` only for `bal >= 0`:
+        // with `b2 = 0` both sides are 0, and with a large `b2` both sides are `b2`.
+        if bal >= 0i32 && env.levels[na as usize].kind == LK_IMAX && env.levels[na as usize].b == b2 {
+            let a1: u32 = env.levels[na as usize].a;
+            if lv_is_geq_core(env, a1, b1, bal) {
+                return true;
+            }
+        }
+        return lv_is_geq_core(env, na, b1, bal) && lv_is_geq_core(env, na, b2, bal);
+    }
+    if env.levels[na as usize].kind == LK_MAX {
+        let a1: u32 = env.levels[na as usize].a;
+        let a2: u32 = env.levels[na as usize].b;
+        return lv_is_geq_core(env, a1, nb, bal)
+            || lv_is_geq_core(env, a2, nb, bal);
+    }
+    if env.levels[na as usize].kind == LK_IMAX {
+        let a2: u32 = env.levels[na as usize].b;
+        if lv_is_never_zero(env, a2) {
+            let a1: u32 = env.levels[na as usize].a;
+            return lv_is_geq_core(env, a1, nb, bal) || lv_is_geq_core(env, a2, nb, bal);
+        }
+        return lv_is_geq_core(env, a2, nb, bal);
+    }
+    let (ba, ka) = lv_to_offset(env, na);
+    let (bb, kb) = lv_to_offset(env, nb);
+    let eff: i32 = bal + (ka as% i32) - (kb as% i32);
+    if ba == bb {
+        return eff >= 0i32;
+    }
+    if env.levels[bb as usize].kind == LK_ZERO {
+        return eff >= 0i32;
+    }
+    return false;
+}
+
+pub rec fn lv_collect_params(env: &Env, l: u32, out: &mut vec.Vec<u32>) {
+    let kind: u32 = env.levels[l as usize].kind;
+    if !lv_has_param(env, l) {
+        return;
+    }
+    if kind == LK_PARAM {
+        let nm: u32 = env.levels[l as usize].a;
+        for i in 0usize..out.len() {
+            if out[i] == nm {
+                return;
+            }
+        }
+        out.push(nm);
+        return;
+    }
+    if kind == LK_SUCC {
+        lv_collect_params(env, env.levels[l as usize].a, out);
+        return;
+    }
+    if kind == LK_MAX || kind == LK_IMAX {
+        lv_collect_params(env, env.levels[l as usize].a, out);
+        lv_collect_params(env, env.levels[l as usize].b, out);
+    }
+}
+
+pub rec fn lv_subst(env: &mut Env, l: u32, p: u32, val: u32) -> u32 {
+    if !lv_has_param(env, l) {
+        return l;
+    }
+    let kind: u32 = env.levels[l as usize].kind;
+    let a: u32 = env.levels[l as usize].a;
+    let b: u32 = env.levels[l as usize].b;
+    if kind == LK_PARAM {
+        return if a == p then val else l;
+    }
+    if kind == LK_SUCC {
+        let na: u32 = lv_subst(env, a, p, val);
+        return if na == a then l else lv_succ(env, na);
+    }
+    if kind == LK_MAX {
+        let na: u32 = lv_subst(env, a, p, val);
+        let nb: u32 = lv_subst(env, b, p, val);
+        return if na == a && nb == b then l else lv_max(env, na, nb);
+    }
+    if kind == LK_IMAX {
+        let na: u32 = lv_subst(env, a, p, val);
+        let nb: u32 = lv_subst(env, b, p, val);
+        return if na == a && nb == b then l else lv_imax(env, na, nb);
+    }
+    return l;
+}
+
+rec fn lv_collect_imax_params(env: &Env, l: u32, in_imax_rhs: bool, out: &mut vec.Vec<u32>) {
+    if out.len() >= 10usize || !lv_has_param(env, l) {
+        return;
+    }
+    let kind: u32 = env.levels[l as usize].kind;
+    if kind == LK_PARAM {
+        if !in_imax_rhs {
+            return;
+        }
+        let nm: u32 = env.levels[l as usize].a;
+        for i in 0usize..out.len() {
+            if out[i] == nm {
+                return;
+            }
+        }
+        out.push(nm);
+        return;
+    }
+    if kind == LK_SUCC {
+        lv_collect_imax_params(env, env.levels[l as usize].a, in_imax_rhs, out);
+        return;
+    }
+    if kind == LK_MAX {
+        lv_collect_imax_params(env, env.levels[l as usize].a, in_imax_rhs, out);
+        lv_collect_imax_params(env, env.levels[l as usize].b, in_imax_rhs, out);
+        return;
+    }
+    if kind == LK_IMAX {
+        lv_collect_imax_params(env, env.levels[l as usize].a, in_imax_rhs, out);
+        lv_collect_imax_params(env, env.levels[l as usize].b, true, out);
+    }
+}
+
+pub rec fn lv_is_equiv_aux(env: &mut Env, a: u32, b: u32, ps: &[u32], idx: usize) -> bool {
+    let na: u32 = lv_normalize(env, a);
+    let nb: u32 = lv_normalize(env, b);
+    if na == nb {
+        return true;
+    }
+    if lv_is_geq_core(env, na, nb, 0i32) && lv_is_geq_core(env, nb, na, 0i32) {
+        return true;
+    }
+    if idx >= ps.len() {
+        return false;
+    }
+    let p: u32 = ps[idx];
+    let z: u32 = lv_zero(env);
+    let az: u32 = lv_subst(env, na, p, z);
+    let bz: u32 = lv_subst(env, nb, p, z);
+    if az == na && bz == nb {
+        return lv_is_equiv_aux(env, na, nb, ps, idx + 1usize);
+    }
+    let sp_in: u32 = lv_param(env, p);
+    let sp: u32 = lv_succ(env, sp_in);
+    let a1: u32 = lv_subst(env, na, p, sp);
+    let b1: u32 = lv_subst(env, nb, p, sp);
+    return lv_is_equiv_aux(env, az, bz, ps, idx + 1usize)
+        && lv_is_equiv_aux(env, a1, b1, ps, idx + 1usize);
+}
+
+pub fn lv_is_equiv(env: &mut Env, a: u32, b: u32) -> bool {
+    let na: u32 = lv_normalize(env, a);
+    let nb: u32 = lv_normalize(env, b);
+    if na == nb {
+        return true;
+    }
+    if lv_is_geq_core(env, na, nb, 0i32) && lv_is_geq_core(env, nb, na, 0i32) {
+        return true;
+    }
+    let mut ps = vec.Vec::<u32>.new();
+    lv_collect_imax_params(env, na, false, &mut ps);
+    lv_collect_imax_params(env, nb, false, &mut ps);
+    if ps.len() == 0usize {
+        return false;
+    }
+    return lv_is_equiv_aux(env, na, nb, ps.as_slice(), 0usize);
+}
+
+pub fn lv_is_zero(env: &mut Env, a: u32) -> bool {
+    return lv_is_equiv(env, a, 0u32);
+}
+
+pub rec fn lv_inst(env: &mut Env, l: u32, params: &[u32], args: &[u32]) -> u32 {
+    if params.len() == 0usize || !lv_has_param(env, l) {
+        return l;
+    }
+    let kind: u32 = env.levels[l as usize].kind;
+    let a: u32 = env.levels[l as usize].a;
+    let b: u32 = env.levels[l as usize].b;
+    if kind == LK_PARAM {
+        for i in 0usize..params.len() {
+            if params[i] == a && i < args.len() {
+                return args[i];
+            }
+        }
+        return l;
+    }
+    if kind == LK_SUCC {
+        let na: u32 = lv_inst(env, a, params, args);
+        return if na == a then l else lv_succ(env, na);
+    }
+    if kind == LK_MAX {
+        let na: u32 = lv_inst(env, a, params, args);
+        let nb: u32 = lv_inst(env, b, params, args);
+        return if na == a && nb == b then l else lv_max(env, na, nb);
+    }
+    if kind == LK_IMAX {
+        let na: u32 = lv_inst(env, a, params, args);
+        let nb: u32 = lv_inst(env, b, params, args);
+        return if na == a && nb == b then l else lv_imax(env, na, nb);
+    }
+    return l;
+}
+
+pub rec fn lv_check_params_valid(env: &Env, l: u32, allowed: &[u32]) -> bool {
+    if !lv_has_param(env, l) {
+        return true;
+    }
+    let kind: u32 = env.levels[l as usize].kind;
+    if kind == LK_PARAM {
+        let nm: u32 = env.levels[l as usize].a;
+        for i in 0usize..allowed.len() {
+            if allowed[i] == nm {
+                return true;
+            }
+        }
+        return false;
+    }
+    if kind == LK_SUCC {
+        return lv_check_params_valid(env, env.levels[l as usize].a, allowed);
+    }
+    if kind == LK_MAX || kind == LK_IMAX {
+        return lv_check_params_valid(env, env.levels[l as usize].a, allowed)
+            && lv_check_params_valid(env, env.levels[l as usize].b, allowed);
+    }
+    return true;
+}
+
+// Expr constructors using verified expr_bits.* and binder_bits.*
+fn slot_start(h: u32, slots: usize) -> usize {
+    return ((h ^ (h >>% 16u32)) *% 0x9e3779b1u32) as usize & (slots - 1usize);
+}
+
+fn expr_slot(data: u64, id: u32) -> u64 {
+    return ((data & 0xFFFFFFFFu64) <<% 32u64) | (id as u64);
+}
+
+// Expression `id`: of the shared base environment, or an own one
+pub fn node(env: &Env, id: u32) -> &ExprNode from env {
+    let i: usize = id as usize;
+    let n: usize = env.base_exprs.len();
+    return if i < n then &env.base_exprs[i] else &env.exprs[i - n];
+}
+
+pub fn node_copy(env: &Env, id: u32) -> ExprNode {
+    let i: usize = id as usize;
+    let n: usize = env.base_exprs.len();
+    return if i < n then env.base_exprs[i] else env.exprs[i - n];
+}
+
+// All ids are smaller than this
+pub fn node_count(env: &Env) -> usize {
+    return env.base_exprs.len() + env.exprs.len();
+}
+
+pub fn ex_nondep(env: &Env, e: u32) -> bool {
+    return node(env, e).kind == EK_LET && node(env, e).binder_info == 1u32;
+}
+
+fn grow_expr_slots(env: &mut Env) {
+    let size: usize = env.expr_slots.len() * 2usize;
+    regrow_slots(&mut env.expr_slots, size);
+}
+
+fn same_node(env: &Env, x: &ExprNode, y: &ExprNode) -> bool {
+    if x.kind != y.kind || x.a != y.a || x.b != y.b || x.binder_info != y.binder_info {
+        return false;
+    }
+    if x.kind != EK_CONST {
+        return x.c == y.c && x.d == y.d;
+    }
+    if x.d != y.d {
+        return false;
+    }
+    for j in 0usize..(x.d as usize) {
+        if env.level_lists[(x.c as usize) + j] != env.level_lists[(y.c as usize) + j] {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Where `nd` is in a table of slots, or the empty slot for it. The slots name expressions of `nodes`,
+// whose ids begin with `first`.
+fn find_slot(env: &Env, slots: &[u64], nodes: &[ExprNode], first: usize, nd: &ExprNode) -> usize {
+    let mask: usize = slots.len() - 1usize;
+    let hash: u64 = nd.data & 0xFFFFFFFFu64;
+    let mut at: usize = slot_start(hash as% u32, slots.len());
+    loop {
+        let slot: u64 = slots[at];
+        if slot == EMPTY_SLOT
+            || ((slot >>% 32u64) == hash && same_node(env, &nodes[(slot & 0xFFFFFFFFu64) as usize - first], nd)) {
+            return at;
+        }
+        at = (at + 1usize) & mask;
+    }
+}
+
+// The base environment was complete before this one began, so an expression with an own part is not
+// in it: most new expressions need no look at its large table.
+fn may_be_in_base(nd: &ExprNode, n: usize) -> bool {
+    if nd.kind == EK_APP {
+        return (nd.a as usize) < n && (nd.b as usize) < n;
+    }
+    if nd.kind == EK_LAM || nd.kind == EK_FORALL {
+        return (nd.b as usize) < n && (nd.c as usize) < n;
+    }
+    if nd.kind == EK_LET {
+        return (nd.b as usize) < n && (nd.c as usize) < n && (nd.d as usize) < n;
+    }
+    if nd.kind == EK_MDATA {
+        return (nd.a as usize) < n;
+    }
+    if nd.kind == EK_PROJ {
+        return (nd.c as usize) < n;
+    }
+    return n > 0usize;
+}
+
+fn intern_expr(env: &mut Env, nd: ExprNode) -> u32 {
+    let first: usize = env.base_exprs.len();
+    if may_be_in_base(&nd, first) {
+        let slot: u64 = env.base_slots[find_slot(env, env.base_slots, env.base_exprs, 0usize, &nd)];
+        if slot != EMPTY_SLOT {
+            return slot as% u32;
+        }
+    }
+    // Up to three quarters full: that takes no more time than one half, and half the memory
+    if env.exprs.len() * 4usize >= env.expr_slots.len() * 3usize {
+        grow_expr_slots(env);
+    }
+    let at: usize = find_slot(env, env.expr_slots.as_slice(), env.exprs.as_slice(), first, &nd);
+    let slot: u64 = env.expr_slots[at];
+    if slot != EMPTY_SLOT {
+        return slot as% u32;
+    }
+    let id: u32 = (first + env.exprs.len()) as% u32;
+    env.expr_slots[at] = expr_slot(nd.data, id);
+    env.exprs.push(nd);
+    return id;
+}
+
+// Forget all expressions from `keep` on.
+// The caller sees to it that nothing refers to them any more.
+pub fn drop_exprs_from(env: &mut Env, keep: usize, keep_level_lists: usize) {
+    let first: usize = env.base_exprs.len();
+    let size: usize = env.expr_slots.len();
+    if keep == first && size > OWN_SLOTS {
+        env.expr_slots = make_u64_filled(OWN_SLOTS, EMPTY_SLOT);
+    } else if keep == first && env.exprs.len() * 8usize > size {
+        env.expr_slots.as_mut_slice().fill(EMPTY_SLOT);
+    } else {
+        // The newest first: in open addressing with linear probing that restores the table to what it
+        // was before they were added
+        let mut id: usize = first + env.exprs.len();
+        while id > keep {
+            id = id - 1usize;
+            let mut at: usize = slot_start(expr_bits.expr_data_hash(env.exprs[id - first].data) as% u32, size);
+            while env.expr_slots[at] as% u32 != id as% u32 {
+                at = (at + 1usize) & (size - 1usize);
+            }
+            env.expr_slots[at] = EMPTY_SLOT;
+        }
+    }
+    env.exprs.truncate(keep - first);
+    env.level_lists.truncate(keep_level_lists);
+    if env.expr_safety.len() > keep {
+        env.expr_safety.truncate(keep);
+    }
+    if env.cache_touched.len() > CACHE_SIZE {
+        for i in 0usize..CACHE_SIZE {
+            forget_dropped(env, i, keep);
+        }
+    } else {
+        for k in 0usize..env.cache_touched.len() {
+            let at: usize = env.cache_touched[k] as usize;
+            forget_dropped(env, at, keep);
+        }
+    }
+    env.cache_touched.truncate(0usize);
+    env.eval_mem.stale = true;
+}
+
+// To be called with each slot of a cache that is written: an entry may name an expression that goes
+pub fn cache_touch(env: &mut Env, at: usize) {
+    if env.cache_touched.len() <= CACHE_SIZE {
+        env.cache_touched.push(at as% u32);
+    }
+}
+
+// Empty the entries of slot `at` that name an expression from `keep` on
+fn forget_dropped(env: &mut Env, at: usize, keep: usize) {
+    if env.whnf_cache_keys[at] as usize >= keep || env.whnf_cache_vals[at] as usize >= keep {
+        env.whnf_cache_keys[at] = NONE_ID;
+        env.whnf_cache_vals[at] = NONE_ID;
+    }
+    if env.infer_cache_keys[at] as usize >= keep || env.infer_cache_vals[at] as usize >= keep {
+        env.infer_cache_keys[at] = NONE_ID;
+        env.infer_cache_vals[at] = NONE_ID;
+    }
+    if env.infer_only_cache_keys[at] as usize >= keep || env.infer_only_cache_vals[at] as usize >= keep {
+        env.infer_only_cache_keys[at] = NONE_ID;
+        env.infer_only_cache_vals[at] = NONE_ID;
+    }
+    let pair: u64 = env.defeq_cache_keys[at];
+    if (pair >>% 32u64) as usize >= keep || (pair as% u32) as usize >= keep {
+        env.defeq_cache_keys[at] = 0u64;
+        env.defeq_cache_vals[at] = 0u8;
+    }
+    let part: u64 = env.inst_cache_keys[at];
+    if (part >>% 32u64) as usize >= keep || (part as% u32) as usize >= keep || env.inst_cache_vals[at] as usize >= keep {
+        env.inst_cache_keys[at] = 0u64;
+        env.inst_cache_vals[at] = NONE_ID;
+    }
+}
+
+// The data word of an expression has 20 bits for its loose variables. Whoever reads a file refuses
+// an index from here on; a larger one would look like a smaller one.
+pub const MAX_BVAR: u32 = 0xFFFFFu32;
+
+pub fn ex_bvar(env: &mut Env, idx: u32) -> u32 {
+    let h: u32 = expr_bits.mix_hash32(7u32, idx);
+    let r: u32 = idx +% 1u32;
+    let data: u64 = expr_bits.pack_expr_data(h, r, 0u32, false, false, false, false);
+    return intern_expr(env, ExprNode.{
+        kind: EK_BVAR, binder_info: 0u32, a: idx, b: 0u32, c: 0u32, d: 0u32,
+        data: data,
+    });
+}
+
+pub fn ex_fvar(env: &mut Env, fvar_id: u32) -> u32 {
+    let h: u32 = expr_bits.mix_hash32(11u32, fvar_id);
+    let data: u64 = expr_bits.pack_expr_data(h, 0u32, 0u32, true, false, false, false);
+    return intern_expr(env, ExprNode.{
+        kind: EK_FVAR, binder_info: 0u32, a: fvar_id, b: 0u32, c: 0u32, d: 0u32,
+        data: data,
+    });
+}
+
+pub fn ex_sort(env: &mut Env, lv: u32) -> u32 {
+    let ld: u64 = env.levels[lv as usize].data;
+    let h: u32 = expr_bits.mix_hash32(13u32, level_bits.level_data_hash(ld) as% u32);
+    let hlm: bool = level_bits.level_data_has_mvar(ld) != 0u32;
+    let hlp: bool = level_bits.level_data_has_param(ld) != 0u32;
+    let data: u64 = expr_bits.pack_expr_data(h, 0u32, 0u32, false, false, hlm, hlp);
+    return intern_expr(env, ExprNode.{
+        kind: EK_SORT, binder_info: 0u32, a: lv, b: 0u32, c: 0u32, d: 0u32,
+        data: data,
+    });
+}
+
+pub fn ex_const(env: &mut Env, name_id: u32, lvs: &[u32]) -> u32 {
+    let mut h: u32 = expr_bits.mix_hash32(17u32, env.names[name_id as usize].hash);
+    let mut hlm: bool = false;
+    let mut hlp: bool = false;
+    for i in 0usize..lvs.len() {
+        let ld: u64 = env.levels[lvs[i] as usize].data;
+        h = expr_bits.mix_hash32(h, level_bits.level_data_hash(ld) as% u32);
+        if level_bits.level_data_has_mvar(ld) != 0u32 {
+            hlm = true;
+        }
+        if level_bits.level_data_has_param(ld) != 0u32 {
+            hlp = true;
+        }
+    }
+    let (ls, ll) = push_level_list(env, lvs);
+    let data: u64 = expr_bits.pack_expr_data(h, 0u32, 0u32, false, false, hlm, hlp);
+    return intern_expr(env, ExprNode.{
+        kind: EK_CONST, binder_info: 0u32, a: name_id, b: 0u32, c: ls, d: ll, data: data,
+    });
+}
+
+// Directly uses the proved lean_expr_mk_app_data!
+pub fn ex_app(env: &mut Env, f: u32, arg: u32) -> u32 {
+    let fd: u64 = node(env, f).data;
+    let ad: u64 = node(env, arg).data;
+    let data: u64 = expr_bits.expr_mk_app_data(fd, ad);
+    return intern_expr(env, ExprNode.{
+        kind: EK_APP, binder_info: 0u32, a: f, b: arg, c: 0u32, d: 0u32,
+        data: data,
+    });
+}
+
+fn mk_binder_data(env: &Env, tag: u32, bi: u32, dom: u32, body: u32) -> u64 {
+    let dd: u64 = node(env, dom).data;
+    let bd: u64 = node(env, body).data;
+    let bih: u32 = binder_bits.binder_info_hash(bi) as% u32;
+    let h: u32 = expr_bits.mix_hash32(expr_bits.mix_hash32(tag, bih), expr_bits.mix_hash32(dd as% u32, bd as% u32));
+    let rd: u32 = expr_bits.expr_data_loose_bvar_range(dd);
+    let rb0: u32 = expr_bits.expr_data_loose_bvar_range(bd);
+    let rb: u32 = if rb0 > 0u32 then rb0 - 1u32 else 0u32;
+    let r: u32 = if rd > rb then rd else rb;
+    let ad0: u32 = expr_bits.expr_data_approx_depth(dd);
+    let ad1: u32 = expr_bits.expr_data_approx_depth(bd);
+    let adm: u32 = if ad0 > ad1 then ad0 else ad1;
+    let depth: u32 = if adm < 254u32 then adm + 1u32 else 255u32;
+    let hf: bool = (expr_bits.expr_data_has_fvar(dd) | expr_bits.expr_data_has_fvar(bd)) != 0u32;
+    let hem: bool = (expr_bits.expr_data_has_expr_mvar(dd) | expr_bits.expr_data_has_expr_mvar(bd)) != 0u32;
+    let hlm: bool = (expr_bits.expr_data_has_level_mvar(dd) | expr_bits.expr_data_has_level_mvar(bd)) != 0u32;
+    let hlp: bool = (expr_bits.expr_data_has_level_param(dd) | expr_bits.expr_data_has_level_param(bd)) != 0u32;
+    return expr_bits.pack_expr_data(h, r, depth, hf, hem, hlm, hlp);
+}
+
+pub fn ex_lam(env: &mut Env, name_id: u32, bi: u32, dom: u32, body: u32) -> u32 {
+    let data: u64 = mk_binder_data(env, 19u32, bi, dom, body);
+    return intern_expr(env, ExprNode.{
+        kind: EK_LAM, binder_info: bi & 255u32, a: name_id, b: dom, c: body, d: 0u32,
+        data: data,
+    });
+}
+
+pub fn ex_forall(env: &mut Env, name_id: u32, bi: u32, dom: u32, body: u32) -> u32 {
+    let data: u64 = mk_binder_data(env, 23u32, bi, dom, body);
+    return intern_expr(env, ExprNode.{
+        kind: EK_FORALL, binder_info: bi & 255u32, a: name_id, b: dom, c: body, d: 0u32,
+        data: data,
+    });
+}
+
+pub fn ex_let(env: &mut Env, name_id: u32, ty: u32, val: u32, body: u32, nondep: bool) -> u32 {
+    let td: u64 = node(env, ty).data;
+    let vd: u64 = node(env, val).data;
+    let bd: u64 = node(env, body).data;
+    let h: u32 = expr_bits.mix_hash32(expr_bits.mix_hash32(29u32, td as% u32), expr_bits.mix_hash32(vd as% u32, bd as% u32));
+    let rt: u32 = expr_bits.expr_data_loose_bvar_range(td);
+    let rv: u32 = expr_bits.expr_data_loose_bvar_range(vd);
+    let rb0: u32 = expr_bits.expr_data_loose_bvar_range(bd);
+    let rb: u32 = if rb0 > 0u32 then rb0 - 1u32 else 0u32;
+    let r0: u32 = if rt > rv then rt else rv;
+    let r: u32 = if r0 > rb then r0 else rb;
+    let at: u32 = expr_bits.expr_data_approx_depth(td);
+    let av: u32 = expr_bits.expr_data_approx_depth(vd);
+    let ab: u32 = expr_bits.expr_data_approx_depth(bd);
+    let am0: u32 = if at > av then at else av;
+    let am: u32 = if am0 > ab then am0 else ab;
+    let depth: u32 = if am < 254u32 then am + 1u32 else 255u32;
+    let hf: bool = (expr_bits.expr_data_has_fvar(td) | expr_bits.expr_data_has_fvar(vd) | expr_bits.expr_data_has_fvar(bd)) != 0u32;
+    let hem: bool = (expr_bits.expr_data_has_expr_mvar(td) | expr_bits.expr_data_has_expr_mvar(vd) | expr_bits.expr_data_has_expr_mvar(bd)) != 0u32;
+    let hlm: bool = (expr_bits.expr_data_has_level_mvar(td) | expr_bits.expr_data_has_level_mvar(vd) | expr_bits.expr_data_has_level_mvar(bd)) != 0u32;
+    let hlp: bool = (expr_bits.expr_data_has_level_param(td) | expr_bits.expr_data_has_level_param(vd) | expr_bits.expr_data_has_level_param(bd)) != 0u32;
+    let data: u64 = expr_bits.pack_expr_data(h, r, depth, hf, hem, hlm, hlp);
+    return intern_expr(env, ExprNode.{
+        kind: EK_LET, binder_info: if nondep then 1u32 else 0u32, a: name_id, b: ty, c: val, d: body,
+        data: data,
+    });
+}
+
+pub fn ex_lit_nat(env: &mut Env, bn_idx: u32) -> u32 {
+    let h: u32 = expr_bits.mix_hash32(31u32, bn_idx);
+    let data: u64 = expr_bits.pack_expr_data(h, 0u32, 0u32, false, false, false, false);
+    return intern_expr(env, ExprNode.{
+        kind: EK_LIT_NAT, binder_info: 0u32, a: bn_idx, b: 0u32, c: 0u32, d: 0u32,
+        data: data,
+    });
+}
+
+pub fn ex_lit_str(env: &mut Env, str_idx: u32) -> u32 {
+    let h: u32 = expr_bits.mix_hash32(37u32, bytes_util.hash_bytes_fnv(env.strings[str_idx as usize].as_slice()));
+    let data: u64 = expr_bits.pack_expr_data(h, 0u32, 0u32, false, false, false, false);
+    return intern_expr(env, ExprNode.{
+        kind: EK_LIT_STR, binder_info: 0u32, a: str_idx, b: 0u32, c: 0u32, d: 0u32,
+        data: data,
+    });
+}
+
+pub fn ex_mdata(env: &mut Env, inner: u32) -> u32 {
+    let d: u64 = node(env, inner).data;
+    let h: u32 = expr_bits.mix_hash32(41u32, d as% u32);
+    let r: u32 = expr_bits.expr_data_loose_bvar_range(d);
+    let dp: u32 = expr_bits.expr_data_approx_depth(d);
+    let hf: bool = expr_bits.expr_data_has_fvar(d) != 0u32;
+    let hem: bool = expr_bits.expr_data_has_expr_mvar(d) != 0u32;
+    let hlm: bool = expr_bits.expr_data_has_level_mvar(d) != 0u32;
+    let hlp: bool = expr_bits.expr_data_has_level_param(d) != 0u32;
+    let data: u64 = expr_bits.pack_expr_data(h, r, if dp < 254u32 then dp + 1u32 else 255u32, hf, hem, hlm, hlp);
+    return intern_expr(env, ExprNode.{
+        kind: EK_MDATA, binder_info: 0u32, a: inner, b: 0u32, c: 0u32, d: 0u32,
+        data: data,
+    });
+}
+
+pub fn ex_proj(env: &mut Env, type_name: u32, idx: u32, struct_expr: u32) -> u32 {
+    let d: u64 = node(env, struct_expr).data;
+    let h: u32 = expr_bits.mix_hash32(expr_bits.mix_hash32(43u32, env.names[type_name as usize].hash), expr_bits.mix_hash32(idx, d as% u32));
+    let r: u32 = expr_bits.expr_data_loose_bvar_range(d);
+    let dp: u32 = expr_bits.expr_data_approx_depth(d);
+    let hf: bool = expr_bits.expr_data_has_fvar(d) != 0u32;
+    let hem: bool = expr_bits.expr_data_has_expr_mvar(d) != 0u32;
+    let hlm: bool = expr_bits.expr_data_has_level_mvar(d) != 0u32;
+    let hlp: bool = expr_bits.expr_data_has_level_param(d) != 0u32;
+    let data: u64 = expr_bits.pack_expr_data(h, r, if dp < 254u32 then dp + 1u32 else 255u32, hf, hem, hlm, hlp);
+    return intern_expr(env, ExprNode.{
+        kind: EK_PROJ, binder_info: 0u32, a: type_name, b: idx, c: struct_expr, d: 0u32,
+        data: data,
+    });
+}
+
+pub fn ex_loose_bvar_range(env: &Env, e: u32) -> u32 {
+    return expr_bits.expr_data_loose_bvar_range(node(env, e).data);
+}
+
+pub fn ex_has_fvar(env: &Env, e: u32) -> bool {
+    return expr_bits.expr_data_has_fvar(node(env, e).data) != 0u32;
+}
+
+pub fn ex_has_level_param(env: &Env, e: u32) -> bool {
+    return expr_bits.expr_data_has_level_param(node(env, e).data) != 0u32;
+}
+
+pub fn ex_consume_mdata(env: &Env, e: u32) -> u32 {
+    let mut cur: u32 = e;
+    while node(env, cur).kind == EK_MDATA {
+        cur = node(env, cur).a;
+    }
+    return cur;
+}
+
+pub fn env_find_decl(env: &Env, name_id: u32) -> Option<u32> {
+    if (name_id as usize) >= env.decl_at.len() {
+        return Option.None;
+    }
+    // The first of its name: if that is not below the limit, a later one is not either
+    let di: u32 = env.decl_at[name_id as usize];
+    return if di < env.decl_limit && di != NONE_ID then Option.Some(di) else Option.None;
+}
+
+fn index_decl(env: &mut Env, name_id: u32, di: u32) {
+    let at: usize = name_id as usize;
+    if at >= env.decl_at.len() {
+        // All names there are now at once, not one by one
+        let n: usize = env.names.len();
+        env.decl_at.resize(n, NONE_ID);
+    }
+    if env.decl_at[at] == NONE_ID {
+        env.decl_at[at] = di;
+    }
+}
+
+pub fn env_add_decl(env: &mut Env, info: DeclInfo) -> bool {
+    let nm: u32 = info.name;
+    // An imported declaration is taken too, also when nothing has asked for it yet. Else a file could
+    // give `False` a constructor, and the imported theorems would speak about the new one.
+    if env_find_decl(env, nm).is_some() || env_find_pending_const(env, nm).is_some() {
+        let mut m = bytes_util.clone_bytes(b"`");
+        name_append_bytes(env, nm, &mut m);
+        m.extend_from_slice(b"` has already been declared");
+        env_set_err(env, m.as_slice());
+        return false;
+    }
+    let di: u32 = env.decls.len() as% u32;
+    let mod_idx: u32 = env.cur_mod_idx;
+    let rng: DeclRange = env.next_decl_range;
+    let is_simp: bool = env.next_decl_simp;
+    env.decls.push(info);
+    index_decl(env, nm, di);
+    env.decl_mod_idx.push(mod_idx);
+    env.decl_ranges.push(rng);
+    env.decl_is_simp.push(is_simp);
+    if (mod_idx as usize) < env.modules.len() {
+        env.modules[mod_idx as usize].decl_indices.push(di);
+        env.modules[mod_idx as usize].const_names.push(nm);
+    }
+    if is_simp {
+        env.simp_lemmas.push(nm);
+    }
+    env.next_decl_range = decl_range_none();
+    env.next_decl_simp = false;
+    return true;
+}
+
+pub fn env_find_module(env: &Env, mod_name: u32) -> Option<u32> {
+    if (mod_name as usize) >= env.module_at.len() || env.module_at[mod_name as usize] == NONE_ID {
+        return Option.None;
+    }
+    return Option.Some(env.module_at[mod_name as usize]);
+}
+
+pub fn env_register_module(env: &mut Env, mod_name: u32, is_module: bool) -> u32 {
+    match env_find_module(env, mod_name) {
+        Option.Some(idx) => {
+            return idx;
+        }
+        Option.None => {}
+    }
+    let idx: u32 = env.modules.len() as% u32;
+    env.modules.push(ModEntry.{
+        name: mod_name,
+        file_idx: NONE_ID,
+        is_module: is_module,
+        imports: vec.Vec::<u32>.new(),
+        const_names: vec.Vec::<u32>.new(),
+        decl_indices: vec.Vec::<u32>.new(),
+    });
+    if (mod_name as usize) >= env.module_at.len() {
+        let n: usize = env.names.len();
+        env.module_at.resize(n, NONE_ID);
+    }
+    env.module_at[mod_name as usize] = idx;
+    return idx;
+}
+
+// The imported constant with this name, asked for or not. Names are told apart by their hash of 64
+// bits; `olean_io.env_ensure_decl` sees to it that the constant really has the name.
+pub fn env_find_pending_const(env: &Env, name_id: u32) -> Option<u32> {
+    return find_pending_hash(env, env.name_hash64[name_id as usize]);
+}
+
+pub fn find_pending_hash(env: &Env, h64: u64) -> Option<u32> {
+    if env.pending_slots.len() == 0usize {
+        return Option.None;
+    }
+    let mask: usize = env.pending_slots.len() - 1usize;
+    let mut at: usize = slot_start(h64 as% u32, env.pending_slots.len());
+    while env.pending_slots[at] != EMPTY_SLOT {
+        let slot: u64 = env.pending_slots[at];
+        if (slot >>% 32u64) == (h64 & 0xFFFFFFFFu64) && env.pending_consts[(slot as% u32) as usize].name_hash == h64 {
+            return Option.Some(slot as% u32);
+        }
+        at = (at + 1usize) & mask;
+    }
+    return Option.None;
+}
+
+// Room for `more` pending constants, so that the table grows once and not many times
+pub fn reserve_pending_consts(env: &mut Env, more: usize) {
+    let want: usize = (env.pending_consts.len() + more) * 2usize;
+    let mut size: usize = if env.pending_slots.len() == 0usize then FIRST_SLOTS else env.pending_slots.len();
+    while size < want {
+        size = size * 2usize;
+    }
+    if size > env.pending_slots.len() {
+        env.pending_consts.reserve(more);
+        regrow_slots(&mut env.pending_slots, size);
+    }
+}
+
+// Of several constants with one name the first counts
+pub fn env_add_pending_const(env: &mut Env, pc: PendingConst) {
+    if find_pending_hash(env, pc.name_hash).is_some() {
+        return;
+    }
+    reserve_pending_consts(env, 1usize);
+    let idx: u32 = env.pending_consts.len() as% u32;
+    env.pending_consts.push(pc);
+    put_slot(&mut env.pending_slots, pc.name_hash as% u32, idx);
+}
+
+pub fn env_add_imported_decl(env: &mut Env, mod_idx: u32, info: DeclInfo, range: DeclRange, is_simp: bool) -> u32 {
+    let nm: u32 = info.name;
+    match env_find_decl(env, nm) {
+        Option.Some(existing) => {
+            return existing;
+        }
+        Option.None => {}
+    }
+    let is_quot: bool = info.kind == DK_QUOT;
+    let di: u32 = env.decls.len() as% u32;
+    env.decls.push(info);
+    index_decl(env, nm, di);
+    env.decl_mod_idx.push(mod_idx);
+    env.decl_ranges.push(range);
+    env.decl_is_simp.push(is_simp);
+    if (mod_idx as usize) < env.modules.len() {
+        env.modules[mod_idx as usize].decl_indices.push(di);
+        env.modules[mod_idx as usize].const_names.push(nm);
+    }
+    if is_simp {
+        env.simp_lemmas.push(nm);
+    }
+    if is_quot {
+        env.quot_init = true;
+    }
+    return di;
+}
+
+fn copy_decl(d: &DeclInfo) -> DeclInfo {
+    return DeclInfo.{
+        kind: d.kind, name: d.name, ty: d.ty, value: d.value,
+        lparams: vec.Vec::<u32>.from_slice(d.lparams.as_slice()), safety: d.safety,
+        hint_kind: d.hint_kind, hint_height: d.hint_height, is_unsafe: d.is_unsafe,
+        num_params: d.num_params, num_indices: d.num_indices, num_fields: d.num_fields,
+        num_motives: d.num_motives, num_minors: d.num_minors,
+        cidx: d.cidx, is_rec: d.is_rec, is_k: d.is_k, induct_name: d.induct_name,
+        ctors: vec.Vec::<u32>.from_slice(d.ctors.as_slice()),
+        all_names: vec.Vec::<u32>.from_slice(d.all_names.as_slice()),
+        rules: vec.Vec::<RecRule>.from_slice(d.rules.as_slice()),
+    };
+}
+
+// An environment for a check on top of `env`: it reads the expressions there. After `env_copy_rest`
+// it also has a copy of the names, levels and declarations, all under the same ids. All caches start
+// empty.
+pub fn env_over(env: &Env) -> Env from env {
+    let mut to = env_new();
+    to.base_exprs = env.exprs.as_slice();
+    to.base_slots = env.expr_slots.as_slice();
+    return to;
+}
+
+// The part of `env_over` that takes time, so each worker does it for itself
+pub fn env_copy_rest(env: &Env, to: &mut Env) {
+    let mut strings = vec.Vec::<vec.Vec<u8>>.with_capacity(env.strings.len());
+    for i in 0usize..env.strings.len() {
+        strings.push(vec.Vec::<u8>.from_slice(env.strings[i].as_slice()));
+    }
+    to.strings = strings;
+    let mut bignats = vec.Vec::<bignat.BigNat>.with_capacity(env.bignats.len());
+    for i in 0usize..env.bignats.len() {
+        bignats.push(bignat.bn_clone(&env.bignats[i]));
+    }
+    to.bignats = bignats;
+    to.bignat_slots = vec.Vec::<u32>.from_slice(env.bignat_slots.as_slice());
+    to.names = vec.Vec::<NameNode>.from_slice(env.names.as_slice());
+    to.name_hash64 = vec.Vec::<u64>.from_slice(env.name_hash64.as_slice());
+    to.name_slots = vec.Vec::<u64>.from_slice(env.name_slots.as_slice());
+    to.levels = vec.Vec::<LevelNode>.from_slice(env.levels.as_slice());
+    to.level_lists = vec.Vec::<u32>.from_slice(env.level_lists.as_slice());
+    to.level_slots = vec.Vec::<u64>.from_slice(env.level_slots.as_slice());
+    let mut decls = vec.Vec::<DeclInfo>.with_capacity(env.decls.len());
+    for i in 0usize..env.decls.len() {
+        decls.push(copy_decl(&env.decls[i]));
+    }
+    to.decls = decls;
+    to.decl_at = vec.Vec::<u32>.from_slice(env.decl_at.as_slice());
+    to.quot_init = env.quot_init;
+    to.next_fvar_id = env.next_fvar_id;
+    to.fvar_types = vec.Vec::<u32>.from_slice(env.fvar_types.as_slice());
+    to.fvar_vals = vec.Vec::<u32>.from_slice(env.fvar_vals.as_slice());
+    to.fvar_names = vec.Vec::<u32>.from_slice(env.fvar_names.as_slice());
+    to.fvar_bis = vec.Vec::<u32>.from_slice(env.fvar_bis.as_slice());
+    to.max_steps = env.max_steps;
+}
+
+pub fn env_clear_caches(env: &mut Env) {
+    let mut i: usize = 0usize;
+    while i < CACHE_SIZE {
+        env.whnf_cache_keys[i] = NONE_ID;
+        env.whnf_cache_vals[i] = NONE_ID;
+        env.infer_cache_keys[i] = NONE_ID;
+        env.infer_cache_vals[i] = NONE_ID;
+        env.infer_only_cache_keys[i] = NONE_ID;
+        env.infer_only_cache_vals[i] = NONE_ID;
+        env.defeq_cache_keys[i] = 0u64;
+        env.defeq_cache_vals[i] = 0u8;
+        env.inst_cache_keys[i] = 0u64;
+        env.inst_cache_vals[i] = NONE_ID;
+        i = i + 1usize;
+    }
+    env.cache_touched.truncate(0usize);
+    env.eval_mem.stale = true;
+}
+
+pub fn env_mk_fvar(env: &mut Env, name_id: u32, bi: u32, ty: u32, val: u32) -> u32 {
+    let fid: u32 = env.next_fvar_id;
+    env.next_fvar_id = env.next_fvar_id + 1u32;
+    env.fvar_types.push(ty);
+    env.fvar_vals.push(val);
+    env.fvar_names.push(name_id);
+    env.fvar_bis.push(bi);
+    return ex_fvar(env, fid);
+}
+
+pub fn ex_get_app_fn(env: &Env, e: u32) -> u32 {
+    let mut cur: u32 = e;
+    while node(env, cur).kind == EK_APP {
+        cur = node(env, cur).a;
+    }
+    return cur;
+}
+
+pub fn ex_get_app_args(env: &Env, e: u32) -> (u32, vec.Vec<u32>) {
+    let mut n: usize = 0usize;
+    let mut cur: u32 = e;
+    while node(env, cur).kind == EK_APP {
+        n = n + 1usize;
+        cur = node(env, cur).a;
+    }
+    if n == 0usize {
+        return (cur, vec.Vec::<u32>.new());
+    }
+    // One allocation of the right size, filled from the last argument on
+    let mut args = vec.Vec::<u32>.filled(n, 0u32);
+    cur = e;
+    while n > 0usize {
+        n = n - 1usize;
+        args[n] = node(env, cur).b;
+        cur = node(env, cur).a;
+    }
+    return (cur, args);
+}
+
+pub fn ex_mk_apps(env: &mut Env, f: u32, args: &[u32]) -> u32 {
+    let mut cur: u32 = f;
+    for i in 0usize..args.len() {
+        cur = ex_app(env, cur, args[i]);
+    }
+    return cur;
+}
+
+pub fn ex_get_levels(env: &Env, e: u32) -> vec.Vec<u32> {
+    let s: usize = node(env, e).c as usize;
+    let n: usize = node(env, e).d as usize;
+    return vec.Vec::<u32>.from_slice(&env.level_lists[s..s + n]);
+}
+
+pub rec fn ex_append_pp(env: &Env, e: u32, out: &mut vec.Vec<u8>, depth: u32) {
+    if depth == 0u32 {
+        out.extend_from_slice(b"...");
+        return;
+    }
+    let k: u32 = node(env, e).kind;
+    let a: u32 = node(env, e).a;
+    let b: u32 = node(env, e).b;
+    let c: u32 = node(env, e).c;
+    let d: u32 = node(env, e).d;
+    let bi: u32 = node(env, e).binder_info;
+    if k == EK_BVAR {
+        out.push(35u8);
+        bytes_util.push_u32_dec(out, a);
+    } else if k == EK_FVAR {
+        let nm: u32 = env.fvar_names[a as usize];
+        name_append_bytes(env, nm, out);
+    } else if k == EK_SORT {
+        if lv_is_always_zero(env, a) {
+            out.extend_from_slice(b"Prop");
+        } else if env.levels[a as usize].kind == LK_SUCC && lv_is_always_zero(env, env.levels[a as usize].a) {
+            out.extend_from_slice(b"Type");
+        } else {
+            out.extend_from_slice(b"Sort");
+        }
+    } else if k == EK_CONST {
+        name_append_bytes(env, a, out);
+    } else if k == EK_APP {
+        out.push(40u8);
+        ex_append_pp(env, a, out, depth - 1u32);
+        out.push(32u8);
+        ex_append_pp(env, b, out, depth - 1u32);
+        out.push(41u8);
+    } else if k == EK_LAM {
+        out.extend_from_slice(b"(fun ");
+        name_append_bytes(env, a, out);
+        out.extend_from_slice(b" : ");
+        ex_append_pp(env, b, out, depth - 1u32);
+        out.extend_from_slice(b" => ");
+        ex_append_pp(env, c, out, depth - 1u32);
+        out.push(41u8);
+    } else if k == EK_FORALL {
+        if binder_bits.binder_is_implicit(bi) != 0u32 {
+            out.extend_from_slice(b"({");
+            name_append_bytes(env, a, out);
+            out.extend_from_slice(b" : ");
+            ex_append_pp(env, b, out, depth - 1u32);
+            out.extend_from_slice(b"} -> ");
+            ex_append_pp(env, c, out, depth - 1u32);
+            out.push(41u8);
+        } else if binder_bits.binder_is_strict_implicit(bi) != 0u32 {
+            out.extend_from_slice(b"({{");
+            name_append_bytes(env, a, out);
+            out.extend_from_slice(b" : ");
+            ex_append_pp(env, b, out, depth - 1u32);
+            out.extend_from_slice(b"}} -> ");
+            ex_append_pp(env, c, out, depth - 1u32);
+            out.push(41u8);
+        } else if binder_bits.binder_is_inst_implicit(bi) != 0u32 {
+            out.extend_from_slice(b"([");
+            name_append_bytes(env, a, out);
+            out.extend_from_slice(b" : ");
+            ex_append_pp(env, b, out, depth - 1u32);
+            out.extend_from_slice(b"] -> ");
+            ex_append_pp(env, c, out, depth - 1u32);
+            out.push(41u8);
+        } else if binder_bits.binder_is_explicit(bi) != 0u32 && ex_loose_bvar_range(env, c) == 0u32 {
+            out.push(40u8);
+            ex_append_pp(env, b, out, depth - 1u32);
+            out.extend_from_slice(b" -> ");
+            ex_append_pp(env, c, out, depth - 1u32);
+            out.push(41u8);
+        } else {
+            out.extend_from_slice(b"(forall ");
+            name_append_bytes(env, a, out);
+            out.extend_from_slice(b" : ");
+            ex_append_pp(env, b, out, depth - 1u32);
+            out.extend_from_slice(b", ");
+            ex_append_pp(env, c, out, depth - 1u32);
+            out.push(41u8);
+        }
+    } else if k == EK_LET {
+        out.extend_from_slice(b"(let ");
+        name_append_bytes(env, a, out);
+        out.extend_from_slice(b" := ");
+        ex_append_pp(env, c, out, depth - 1u32);
+        out.extend_from_slice(b"; ");
+        ex_append_pp(env, d, out, depth - 1u32);
+        out.push(41u8);
+    } else if k == EK_LIT_NAT {
+        let dec = bignat.bn_to_dec(&env.bignats[a as usize]);
+        out.extend_from_slice(dec.as_slice());
+    } else if k == EK_LIT_STR {
+        out.push(34u8);
+        out.extend_from_slice(env.strings[a as usize].as_slice());
+        out.push(34u8);
+    } else if k == EK_MDATA {
+        ex_append_pp(env, a, out, depth - 1u32);
+    } else if k == EK_PROJ {
+        ex_append_pp(env, c, out, depth - 1u32);
+        out.push(46u8);
+        bytes_util.push_u32_dec(out, b + 1u32);
+    }
+}
+
+pub fn pp_expr(env: &Env, e: u32) -> vec.Vec<u8> {
+    let mut out = vec.Vec::<u8>.new();
+    ex_append_pp(env, e, &mut out, 32u32);
+    return out;
+}

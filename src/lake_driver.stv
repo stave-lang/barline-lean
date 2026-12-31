@@ -1,0 +1,980 @@
+// The command lines of `lean` and `lake` (Lean 4.37.1, Lake 5.0.0). `lake build` itself is in `lake_build.stv`, what it
+// reads in `lake_config.stv`.
+
+import std.env;
+import std.io;
+import std.path;
+import std.process;
+import std.string;
+import std.time;
+import std.vec;
+import arena_ast;
+import audits;
+import bytes_util;
+import eval_meta;
+import frontend;
+import lake_build;
+import lake_config as conf;
+import lkernel;
+import olean_io;
+
+// `--version` answers as Lean does, since tools read it. This answer, of `lean` and `lake --barline-version`, says who it
+// really is: Lean refuses the option. The version is that of `stave.toml`.
+const BARLINE_VERSION: &str = "barline-lean 0.1.0 (Lean 4.37.1)\n";
+
+// ---- Local byte & path helpers ----
+
+fn bytes_find_byte_local(s: &[u8], needle: u8) -> Option<usize> {
+    for i in 0usize..s.len() {
+        if s[i] == needle {
+            return Option.Some(i);
+        }
+    }
+    return Option.None;
+}
+
+fn bytes_eq_any(xs: &[vec.Vec<u8>], target: &[u8]) -> bool {
+    for i in 0usize..xs.len() {
+        if bytes_util.bytes_eq(xs[i].as_slice(), target) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn clone_bytes_vec(xs: &[vec.Vec<u8>]) -> vec.Vec<vec.Vec<u8>> {
+    let mut out = vec.Vec::<vec.Vec<u8>>.new();
+    for i in 0usize..xs.len() {
+        out.push(bytes_util.clone_bytes(xs[i].as_slice()));
+    }
+    return out;
+}
+
+fn push_unique_path(dst: &mut vec.Vec<vec.Vec<u8>>, p: &[u8]) {
+    if p.len() == 0usize {
+        return;
+    }
+    let norm = path.normalize_bytes(p);
+    if !bytes_eq_any(dst.as_slice(), norm.as_slice()) {
+        dst.push(norm);
+    }
+}
+
+fn bytes_to_str_lossy(b: &[u8]) -> string.String {
+    return match string.String.from_utf8(bytes_util.clone_bytes(b)) {
+        Result.Ok(s) => s,
+        Result.Err(_) => string.String.new(),
+    };
+}
+
+fn ensure_parent_dirs(file_path: &[u8]) {
+    match path.parent_bytes(file_path) {
+        Option.Some(dir_b) => {
+            if dir_b.len() > 0usize {
+                let s = bytes_to_str_lossy(dir_b);
+                if s.len() > 0usize {
+                    let _ = io.create_dir_all(s.as_str());
+                }
+            }
+        }
+        Option.None => {}
+    }
+}
+
+fn mod_name_to_rel_path(mod_name: &[u8], ext: &[u8]) -> vec.Vec<u8> {
+    let mut out = vec.Vec::<u8>.new();
+    for i in 0usize..mod_name.len() {
+        if mod_name[i] == 46u8 {
+            out.push(47u8);
+        } else {
+            out.push(mod_name[i]);
+        }
+    }
+    out.extend_from_slice(ext);
+    return out;
+}
+
+fn join_colon_paths(paths: &[vec.Vec<u8>]) -> string.String {
+    let mut buf = vec.Vec::<u8>.new();
+    for i in 0usize..paths.len() {
+        if i > 0usize {
+            buf.push(58u8);
+        }
+        buf.extend_from_slice(paths[i].as_slice());
+    }
+    return bytes_to_str_lossy(buf.as_slice());
+}
+
+fn split_colon_paths(s: &[u8]) -> vec.Vec<vec.Vec<u8>> {
+    let mut out = vec.Vec::<vec.Vec<u8>>.new();
+    let mut start: usize = 0usize;
+    for i in 0usize..s.len() {
+        if s[i] == 58u8 {
+            if i > start {
+                out.push(bytes_util.clone_bytes(&s[start..i]));
+            }
+            start = i + 1usize;
+        }
+    }
+    if s.len() > start {
+        out.push(bytes_util.clone_bytes(&s[start..s.len()]));
+    }
+    return out;
+}
+
+// ---- Option value parsing helper for Lean CLI ----
+
+fn strip_prefix_val(arg: &[u8], prefix: &[u8]) -> Option<vec.Vec<u8>> {
+    if bytes_util.bytes_starts_with(arg, prefix) {
+        return Option.Some(bytes_util.clone_bytes(&arg[prefix.len()..arg.len()]));
+    }
+    return Option.None;
+}
+
+fn version_on_arm() -> &[u8] needs(neon) {
+    return b"Lean (version 4.37.1, aarch64-unknown-linux-gnu, commit 6be762c4573d467cf3159beda61a8e74cc269a36, Release)\n";
+}
+
+fn version_on_x86() -> &[u8] {
+    return b"Lean (version 4.37.1, x86_64-unknown-linux-gnu, commit 6be762c4573d467cf3159beda61a8e74cc269a36, Release)\n";
+}
+
+// The line of `lean --version`. It names the processor that this program was built for.
+dispatch fn version_line() -> &[u8] {
+    neon => version_on_arm,
+    _ => version_on_x86,
+}
+
+// The usage goes to stderr when the command line is wrong
+fn print_lean_usage(fd: i32) {
+    let lines: [&[u8]; 22] = [
+        version_line(),
+        b"  -h, --help                 display this message\n",
+        b"  -v, --version              display version information\n",
+        b"  -V, --short-version        display short version (4.37.1)\n",
+        b"  -g, --githash              display Lean 4.37.1 commit hash\n",
+        b"      --features             display features string\n",
+        b"      --print-prefix         print Lean sysroot prefix\n",
+        b"      --print-libdir         print Lean library directory\n",
+        b"  -o, --o=<file>             write .olean output file\n",
+        b"  -i, --i=<file>             write .ilean output file\n",
+        b"  -c, --c=<file>             write C stub output file\n",
+        b"      --setup=<file>         load module setup JSON\n",
+        b"      --json                 output diagnostics in JSON format\n",
+        b"      --profile              enable type-checking profiler\n",
+        b"      --deps                 print imported .olean dependencies\n",
+        b"      --src-deps             print imported source dependencies\n",
+        b"  -D <name>=<value>          set Lean option\n",
+        b"  -R, --root=<dir>           set source root directory\n",
+        b"  -t, --trust=<num>          set trust level\n",
+        b"  -q, --quiet                suppress non-error output\n",
+        b"      --run <file> [args...] compile and execute 'main'\n",
+        b"      --stdin                read Lean source from stdin\n",
+    ];
+    for i in 0usize..lines.len() {
+        let _ = io.write_all(fd, lines[i]);
+    }
+}
+
+// The messages in their order on stdout, as Lean prints them. `warnings_fail`: `-DwarningAsError=true`. Returns whether
+// one of them is an error.
+fn emit_diags(diags: &mut [eval_meta.DiagMsg], json_out: bool, warnings_fail: bool) -> bool {
+    let mut formatted = vec.Vec::<u8>.new();
+    let mut bad: bool = false;
+    for i in 0usize..diags.len() {
+        if warnings_fail && diags[i].severity == 1u32 {
+            diags[i].severity = 2u32;
+        }
+        bad = bad || diags[i].severity == 2u32;
+        if json_out {
+            eval_meta.format_diag_json(&diags[i], &mut formatted);
+        } else {
+            eval_meta.format_diag_plain(&diags[i], &mut formatted);
+        }
+    }
+    let _ = io.write_all(1i32, formatted.as_slice());
+    return bad;
+}
+
+// ---- Lean 4.37.1 CLI entry point (reused by `lake env lean ...` in-process) ----
+
+// Runs `main` of the file that was just compiled. `with_library` is false for a file without any import, not even `Init`:
+// there `main` is a term that is only reduced.
+fn run_main(lenv: &mut arena_ast.Env, opts: &frontend.CompileOptions, with_library: bool) -> i32 {
+    let nm = arena_ast.name_str(lenv, 0u32, b"main");
+    if arena_ast.env_find_decl(lenv, nm).is_none() {
+        io.eprint("(interpreter) unknown declaration 'main'\n");
+        return 1i32;
+    }
+    if !with_library {
+        let empty: [u32; 0] = [];
+        let c_main = arena_ast.ex_const(lenv, nm, &empty);
+        let val = lkernel.whnf(lenv, c_main, 0u32);
+        let mut text = vec.Vec::<u8>.new();
+        arena_ast.ex_append_pp(lenv, val, &mut text, 16u32);
+        text.push(10u8);
+        let _ = io.write_all(1i32, text.as_slice());
+        return 0i32;
+    }
+    let mut out = vec.Vec::<u8>.new();
+    let rc = eval_meta.run_main_io(lenv, nm, opts.run_args.as_slice(), &mut out);
+    let _ = io.write_all(1i32, out.as_slice());
+    match rc {
+        Result.Ok(code) => { return code; }
+        Result.Err(e) => {
+            let _ = io.write_all(2i32, conf.cat(&[e.as_slice(), b"\n"]).as_slice());
+            return 1i32;
+        }
+    }
+}
+
+// `-j4` as `-j 4`, up to `--run`: what follows its file is for the program
+fn split_short_options(args: &[vec.Vec<u8>]) -> vec.Vec<vec.Vec<u8>> {
+    let mut out = vec.Vec::<vec.Vec<u8>>.new();
+    for i in 0usize..args.len() {
+        let s: &[u8] = args[i].as_slice();
+        if bytes_util.bytes_eq(s, b"--run") {
+            conf.add_all(&mut out, &args[i..args.len()]);
+            return out;
+        }
+        if s.len() > 2usize && s[0] == 45u8 && s[2] != 61u8 && conf.find_byte(b"oicbRMTjstE", s[1]).is_some() {
+            out.push(bytes_util.clone_bytes(&s[0usize..2usize]));
+            out.push(bytes_util.clone_bytes(&s[2usize..s.len()]));
+        } else {
+            out.push(bytes_util.clone_bytes(s));
+        }
+    }
+    return out;
+}
+
+pub fn run_lean_cli_with_paths(
+    given_args: &[vec.Vec<u8>],
+    extra_search_paths: &[vec.Vec<u8>],
+    extra_src_paths: &[vec.Vec<u8>],
+) -> i32 {
+    let split = split_short_options(given_args);
+    let args: &[vec.Vec<u8>] = split.as_slice();
+    let mut opts = frontend.default_compile_options();
+    let mut is_stdin: bool = false;
+    let mut has_file: bool = false;
+    let mut file_path = vec.Vec::<u8>.new();
+    let mut olean_out = vec.Vec::<u8>.new();
+    let mut ilean_out = vec.Vec::<u8>.new();
+    let mut c_out = vec.Vec::<u8>.new();
+    let mut setup_path = vec.Vec::<u8>.new();
+    let mut root_dir = vec.Vec::<u8>.new();
+    let mut deps_only: bool = false;
+    let mut src_deps_only: bool = false;
+    let mut show_stats: bool = false;
+    let mut quiet: bool = false;
+    let mut json_out: bool = false;
+    let mut is_run: bool = false;
+    let mut warnings_fail: bool = false;
+
+    let mut i: usize = 0usize;
+    let argc: usize = args.len();
+    while i < argc {
+        let s: &[u8] = args[i].as_slice();
+        if bytes_util.bytes_eq(s, b"-h") || bytes_util.bytes_eq(s, b"--help") {
+            print_lean_usage(1i32);
+            return 0i32;
+        }
+        if bytes_util.bytes_eq(s, b"-v") || bytes_util.bytes_eq(s, b"--version") {
+            let _ = io.write_all(1i32, version_line());
+            return 0i32;
+        }
+        if bytes_util.bytes_eq(s, b"--barline-version") {
+            io.print(BARLINE_VERSION);
+            return 0i32;
+        }
+        if bytes_util.bytes_eq(s, b"-V") || bytes_util.bytes_eq(s, b"--short-version") {
+            io.print("4.37.1\n");
+            return 0i32;
+        }
+        if bytes_util.bytes_eq(s, b"-g") || bytes_util.bytes_eq(s, b"--githash") {
+            io.print("6be762c4573d467cf3159beda61a8e74cc269a36\n");
+            return 0i32;
+        }
+        if bytes_util.bytes_eq(s, b"--features") {
+            io.print("barline-lean (lean-4.37.1, lake-5.0.0, olean-v2, tactics, omega, verified-pure-core, lean4export-3.1.0)\n");
+            return 0i32;
+        }
+        if bytes_util.bytes_eq(s, b"--print-prefix") {
+            let p = olean_io.detect_sysroot_prefix();
+            let _ = io.write_all(1i32, p.as_slice());
+            let _ = io.write_all(1i32, b"\n");
+            return 0i32;
+        }
+        if bytes_util.bytes_eq(s, b"--print-libdir") {
+            let p = olean_io.detect_sysroot_libdir();
+            let _ = io.write_all(1i32, p.as_slice());
+            let _ = io.write_all(1i32, b"\n");
+            return 0i32;
+        }
+        if bytes_util.bytes_eq(s, b"-q") || bytes_util.bytes_eq(s, b"--quiet") {
+            quiet = true;
+            i = i + 1usize;
+            continue;
+        }
+        if bytes_util.bytes_eq(s, b"--json") {
+            json_out = true;
+            i = i + 1usize;
+            continue;
+        }
+        if bytes_util.bytes_eq(s, b"--profile") {
+            opts.profiler = true;
+            i = i + 1usize;
+            continue;
+        }
+        if bytes_util.bytes_eq(s, b"--stats") {
+            show_stats = true;
+            i = i + 1usize;
+            continue;
+        }
+        if bytes_util.bytes_eq(s, b"--deps") {
+            deps_only = true;
+            i = i + 1usize;
+            continue;
+        }
+        if bytes_util.bytes_eq(s, b"--src-deps") {
+            src_deps_only = true;
+            i = i + 1usize;
+            continue;
+        }
+        if bytes_util.bytes_eq(s, b"--stdin") {
+            is_stdin = true;
+            i = i + 1usize;
+            continue;
+        }
+        if bytes_util.bytes_eq(s, b"--run") {
+            is_run = true;
+            if i + 1usize < argc && !has_file {
+                file_path = bytes_util.clone_bytes(args[i + 1usize].as_slice());
+                has_file = true;
+                i = i + 2usize;
+                while i < argc {
+                    opts.run_args.push(bytes_util.clone_bytes(args[i].as_slice()));
+                    i = i + 1usize;
+                }
+                break;
+            }
+            i = i + 1usize;
+            continue;
+        }
+        // Output files: -o, -i, -c, -b, --bc, --setup
+        if (bytes_util.bytes_eq(s, b"-o") || bytes_util.bytes_eq(s, b"--o")) && i + 1usize < argc {
+            olean_out = bytes_util.clone_bytes(args[i + 1usize].as_slice());
+            i = i + 2usize;
+            continue;
+        }
+        match strip_prefix_val(s, b"-o=") {
+            Option.Some(v) => {
+                olean_out = v;
+                i = i + 1usize;
+                continue;
+            }
+            Option.None => {}
+        }
+        match strip_prefix_val(s, b"--o=") {
+            Option.Some(v) => {
+                olean_out = v;
+                i = i + 1usize;
+                continue;
+            }
+            Option.None => {}
+        }
+        if (bytes_util.bytes_eq(s, b"-i") || bytes_util.bytes_eq(s, b"--i")) && i + 1usize < argc {
+            ilean_out = bytes_util.clone_bytes(args[i + 1usize].as_slice());
+            i = i + 2usize;
+            continue;
+        }
+        match strip_prefix_val(s, b"-i=") {
+            Option.Some(v) => {
+                ilean_out = v;
+                i = i + 1usize;
+                continue;
+            }
+            Option.None => {}
+        }
+        match strip_prefix_val(s, b"--i=") {
+            Option.Some(v) => {
+                ilean_out = v;
+                i = i + 1usize;
+                continue;
+            }
+            Option.None => {}
+        }
+        if (bytes_util.bytes_eq(s, b"-c") || bytes_util.bytes_eq(s, b"--c")) && i + 1usize < argc {
+            c_out = bytes_util.clone_bytes(args[i + 1usize].as_slice());
+            i = i + 2usize;
+            continue;
+        }
+        match strip_prefix_val(s, b"-c=") {
+            Option.Some(v) => {
+                c_out = v;
+                i = i + 1usize;
+                continue;
+            }
+            Option.None => {}
+        }
+        match strip_prefix_val(s, b"--c=") {
+            Option.Some(v) => {
+                c_out = v;
+                i = i + 1usize;
+                continue;
+            }
+            Option.None => {}
+        }
+        if bytes_util.bytes_eq(s, b"-b") && i + 1usize < argc {
+            i = i + 2usize;
+            continue;
+        }
+        if bytes_util.bytes_starts_with(s, b"--bc=") || bytes_util.bytes_starts_with(s, b"-b=") {
+            i = i + 1usize;
+            continue;
+        }
+        if bytes_util.bytes_eq(s, b"--setup") && i + 1usize < argc {
+            setup_path = bytes_util.clone_bytes(args[i + 1usize].as_slice());
+            i = i + 2usize;
+            continue;
+        }
+        match strip_prefix_val(s, b"--setup=") {
+            Option.Some(v) => {
+                setup_path = v;
+                i = i + 1usize;
+                continue;
+            }
+            Option.None => {}
+        }
+        if bytes_util.bytes_starts_with(s, b"-D") && (s.len() > 2usize || i + 1usize < argc) {
+            let kv: &[u8] = if s.len() > 2usize then &s[2usize..s.len()] else args[i + 1usize].as_slice();
+            match lake_build.set_option(&mut opts, &mut warnings_fail, kv) {
+                Option.Some(e) => {
+                    // Lean finds a wrong value before it starts, and an unknown name after that
+                    if bytes_util.bytes_starts_with(e.as_slice(), b"invalid -D parameter, unknown") {
+                        let _ = io.write_all(1i32, conf.cat(&[b"<input>:1:0: error: ", e.as_slice(), b"\n"]).as_slice());
+                    } else {
+                        let _ = io.write_all(2i32, conf.cat(&[b"error: ", e.as_slice(), b"\n"]).as_slice());
+                    }
+                    return 1i32;
+                }
+                Option.None => {}
+            }
+            i = i + (if s.len() > 2usize then 1usize else 2usize);
+            continue;
+        }
+        if bytes_util.bytes_eq(s, b"-R") && i + 1usize < argc {
+            root_dir = bytes_util.clone_bytes(args[i + 1usize].as_slice());
+            i = i + 2usize;
+            continue;
+        }
+        match strip_prefix_val(s, b"--root=") {
+            Option.Some(v) => {
+                root_dir = v;
+                i = i + 1usize;
+                continue;
+            }
+            Option.None => {}
+        }
+        if bytes_util.bytes_eq(s, b"-t") && i + 1usize < argc {
+            opts.trust_level = bytes_util.parse_u32_dec(args[i + 1usize].as_slice()).unwrap_or(1024u32);
+            i = i + 2usize;
+            continue;
+        }
+        match strip_prefix_val(s, b"--trust=") {
+            Option.Some(v) => {
+                opts.trust_level = bytes_util.parse_u32_dec(v.as_slice()).unwrap_or(1024u32);
+                i = i + 1usize;
+                continue;
+            }
+            Option.None => {}
+        }
+        // Silently accepted tuning flags: -j/--threads, -M/--memory, -T/--timeout, -s/--tstack, -E/--error
+        if (bytes_util.bytes_eq(s, b"-j") || bytes_util.bytes_eq(s, b"-M") || bytes_util.bytes_eq(s, b"-T") || bytes_util.bytes_eq(s, b"-s") || bytes_util.bytes_eq(s, b"-E")) && i + 1usize < argc {
+            i = i + 2usize;
+            continue;
+        }
+        if bytes_util.bytes_starts_with(s, b"--threads=")
+            || bytes_util.bytes_starts_with(s, b"--memory=")
+            || bytes_util.bytes_starts_with(s, b"--timeout=")
+            || bytes_util.bytes_starts_with(s, b"--tstack=")
+            || bytes_util.bytes_starts_with(s, b"--error=") {
+            i = i + 1usize;
+            continue;
+        }
+        if s.len() > 1usize && s[0] == 45u8 {
+            let _ = io.write_all(2i32, conf.cat(&[b"lean: unrecognized option '", s, b"'\nUnknown command line option\n"]).as_slice());
+            print_lean_usage(2i32);
+            return 1i32;
+        }
+        if has_file {
+            io.eprint("Expected exactly one file name\n");
+            print_lean_usage(2i32);
+            return 1i32;
+        }
+        file_path = bytes_util.clone_bytes(s);
+        has_file = true;
+        i = i + 1usize;
+    }
+
+    // Build search paths: extra_search_paths + env LEAN_PATH + sysroot libdir
+    for k in 0usize..extra_search_paths.len() {
+        push_unique_path(&mut opts.search_paths, extra_search_paths[k].as_slice());
+    }
+    let sys_sp = olean_io.build_search_paths(b"");
+    for k in 0usize..sys_sp.len() {
+        push_unique_path(&mut opts.search_paths, sys_sp[k].as_slice());
+    }
+    for k in 0usize..extra_src_paths.len() {
+        push_unique_path(&mut opts.src_paths, extra_src_paths[k].as_slice());
+    }
+    if root_dir.len() > 0usize {
+        push_unique_path(&mut opts.src_paths, root_dir.as_slice());
+    }
+    let sys_src = olean_io.build_src_search_paths();
+    for k in 0usize..sys_src.len() {
+        push_unique_path(&mut opts.src_paths, sys_src[k].as_slice());
+    }
+
+    // Load setup JSON if requested
+    if setup_path.len() > 0usize {
+        let Result.Ok(setup_bytes) = io.read_file_bytes(setup_path.as_slice()) else {
+            io.eprint("barline-lean: failed to read setup JSON file\n");
+            return 1i32;
+        };
+        match olean_io.parse_setup_json(setup_bytes.as_slice()) {
+            Result.Ok(sc) => { opts.setup = sc; }
+            Result.Err(e) => {
+                let _ = io.write_all(2i32, b"barline-lean: invalid setup JSON: ");
+                let _ = io.write_all(2i32, e.as_slice());
+                let _ = io.write_all(2i32, b"\n");
+                return 1i32;
+            }
+        }
+    }
+
+    // Read source bytes
+    let mut src = vec.Vec::<u8>.new();
+    let mut display_name = bytes_util.clone_bytes(b"<stdin>");
+    if is_stdin {
+        let Result.Ok(bytes) = io.read_all(0i32) else {
+            io.eprint("barline-lean: failed to read stdin\n");
+            return 1i32;
+        };
+        src = bytes;
+    } else if has_file {
+        let Result.Ok(bytes) = io.read_file_bytes(file_path.as_slice()) else {
+            let _ = io.write_all(2i32, conf.cat(&[b"no such file or directory (error code: 2)\n  file: ", file_path.as_slice(), b"\n"]).as_slice());
+            return 1i32;
+        };
+        src = bytes;
+        display_name = bytes_util.clone_bytes(file_path.as_slice());
+    } else {
+        io.eprint("Expected exactly one file name\n");
+        print_lean_usage(2i32);
+        return 1i32;
+    }
+
+    // Handle --deps / --src-deps
+    if deps_only || src_deps_only {
+        let (has_prelude, imports) = frontend.scan_lean_imports(src.as_slice());
+        let mut all_mods = clone_bytes_vec(imports.as_slice());
+        if !has_prelude && !bytes_eq_any(all_mods.as_slice(), b"Init") {
+            match olean_io.find_olean_path(b"Init", &opts.setup, opts.search_paths.as_slice()) {
+                Option.Some(_) => {
+                    // Lean has it twice, for the program and for its macros
+                    all_mods.push(bytes_util.clone_bytes(b"Init"));
+                    all_mods.push(bytes_util.clone_bytes(b"Init"));
+                }
+                Option.None => {}
+            }
+        }
+        for mi in 0usize..all_mods.len() {
+            if deps_only {
+                match olean_io.find_olean_path(all_mods[mi].as_slice(), &opts.setup, opts.search_paths.as_slice()) {
+                    Option.Some(op) => {
+                        let _ = io.write_all(1i32, op.as_slice());
+                        let _ = io.write_all(1i32, b"\n");
+                    }
+                    Option.None => {}
+                }
+            } else {
+                let rel = mod_name_to_rel_path(all_mods[mi].as_slice(), b".lean");
+                let _ = io.write_all(1i32, rel.as_slice());
+                let _ = io.write_all(1i32, b"\n");
+            }
+        }
+        return 0i32;
+    }
+
+    let t0_ns: u64 = time.now_ns();
+    let mut lenv = arena_ast.env_new();
+    opts.json_out = true;
+    let mut res = audits.compile(&mut lenv, display_name.as_slice(), src.as_slice(), &opts);
+    let t1_ns: u64 = time.now_ns();
+
+    if res.stdout_bytes.len() > 0usize {
+        let _ = io.write_all(1i32, res.stdout_bytes.as_slice());
+    }
+    let bad: bool = emit_diags(res.diags.as_mut_slice(), json_out, warnings_fail);
+
+    let lenv_decls_len: usize = lenv.decls.len();
+    if show_stats && !quiet {
+        let ms: u64 = if t1_ns >= t0_ns then (t1_ns - t0_ns) / 1_000_000u64 else 0u64;
+        io.print(f"barline-lean: compiled in {ms}ms ({lenv_decls_len} decls)\n");
+    }
+
+    if !res.ok || bad {
+        return if res.exit_code != 0i32 then res.exit_code else 1i32;
+    }
+    if is_run {
+        // As in Lean, a program that runs writes no files
+        return run_main(&mut lenv, &opts, res.direct_imports.len() > 0usize);
+    }
+
+    if olean_out.len() > 0usize {
+        ensure_parent_dirs(olean_out.as_slice());
+        let olean_s = bytes_to_str_lossy(olean_out.as_slice());
+        match olean_io.write_olean_file(&lenv, olean_s.as_str(), res.is_module) {
+            Result.Ok(_) => {}
+            Result.Err(e) => {
+                let _ = io.write_all(2i32, b"barline-lean: failed to write .olean: ");
+                let _ = io.write_all(2i32, e.as_slice());
+                let _ = io.write_all(2i32, b"\n");
+                return 1i32;
+            }
+        }
+    }
+    if ilean_out.len() > 0usize {
+        ensure_parent_dirs(ilean_out.as_slice());
+        let ilean_s = bytes_to_str_lossy(ilean_out.as_slice());
+        let _ = olean_io.write_ilean_file(&lenv, display_name.as_slice(), ilean_s.as_str());
+    }
+    if c_out.len() > 0usize {
+        ensure_parent_dirs(c_out.as_slice());
+        let c_s = bytes_to_str_lossy(c_out.as_slice());
+        let _ = olean_io.write_c_stub_file(&lenv, display_name.as_slice(), c_s.as_str());
+    }
+    return 0i32;
+}
+
+// ---- `lake` CLI entry point ----
+
+struct LakeArgs {
+    dir: vec.Vec<u8>,
+    opts: lake_build.Options,
+    rest: vec.Vec<vec.Vec<u8>>,
+    err: vec.Vec<u8>,
+}
+
+fn level_arg(a: &mut LakeArgs, opt: &[u8], v: &[u8]) -> u32 {
+    let names: [&[u8]; 4] = [b"trace", b"info", b"warning", b"error"];
+    for i in 0usize..names.len() {
+        if bytes_util.bytes_eq(v, names[i]) {
+            return i as% u32;
+        }
+    }
+    a.err = conf.cat(&[b"invalid argument for ", opt, b"; expected log level"]);
+    return lake_build.L_ERROR;
+}
+
+// The options of Lake may stand before and after the command. What follows `env` or `exe` is for the program that these
+// start.
+fn read_lake_args(a: &mut LakeArgs, args: &[vec.Vec<u8>]) {
+    let mut i: usize = 0usize;
+    let mut out_set: bool = false;
+    while i < args.len() && a.err.len() == 0usize {
+        let s: &[u8] = args[i].as_slice();
+        i = i + 1usize;
+        if s.len() < 2usize || s[0] != 45u8 {
+            a.rest.push(bytes_util.clone_bytes(s));
+            if a.rest.len() == 1usize && is_wrapper(s) {
+                while i < args.len() {
+                    a.rest.push(bytes_util.clone_bytes(args[i].as_slice()));
+                    i = i + 1usize;
+                }
+            }
+            continue;
+        }
+        if bytes_util.bytes_eq(s, b"--") {
+            while i < args.len() {
+                a.rest.push(bytes_util.clone_bytes(args[i].as_slice()));
+                i = i + 1usize;
+            }
+            continue;
+        }
+        let cut: usize = conf.find_byte(s, 61u8).unwrap_or(s.len());
+        let opt: &[u8] = &s[0usize..cut];
+        let is_dir: bool = bytes_util.bytes_eq(opt, b"--dir") || bytes_util.bytes_eq(opt, b"-d");
+        let is_out: bool = bytes_util.bytes_eq(opt, b"--log-level");
+        let is_fail: bool = bytes_util.bytes_eq(opt, b"--fail-level");
+        if is_dir || is_out || is_fail {
+            let mut v = vec.Vec::<u8>.new();
+            if cut < s.len() {
+                v = bytes_util.clone_bytes(&s[cut + 1usize..s.len()]);
+            } else if i < args.len() {
+                v = bytes_util.clone_bytes(args[i].as_slice());
+                i = i + 1usize;
+            } else {
+                a.err = conf.cat(&[b"missing ", if is_dir then b"path" else b"log level", b" for ", opt]);
+                return;
+            }
+            if is_dir {
+                a.dir = v;
+            } else if is_out {
+                a.opts.out_level = level_arg(a, opt, v.as_slice());
+                out_set = true;
+            } else {
+                a.opts.fail_level = level_arg(a, opt, v.as_slice());
+            }
+            continue;
+        }
+        if bytes_util.bytes_eq(s, b"-q") || bytes_util.bytes_eq(s, b"--quiet") {
+            a.opts.quiet = true;
+            a.opts.verbose = false;
+            if !out_set {
+                a.opts.out_level = lake_build.L_WARNING;
+            }
+        } else if bytes_util.bytes_eq(s, b"-v") || bytes_util.bytes_eq(s, b"--verbose") {
+            a.opts.verbose = true;
+            a.opts.quiet = false;
+            if !out_set {
+                a.opts.out_level = lake_build.L_TRACE;
+            }
+        } else if bytes_util.bytes_eq(s, b"--no-build") {
+            a.opts.no_build = true;
+        } else if bytes_util.bytes_eq(s, b"--fail-fast") {
+            a.opts.fail_fast = true;
+        } else if bytes_util.bytes_eq(s, b"-H") || bytes_util.bytes_eq(s, b"--rehash") {
+            a.opts.rehash = true;
+        } else if bytes_util.bytes_eq(s, b"--allow-empty") {
+            a.opts.allow_empty = true;
+        } else if bytes_util.bytes_eq(s, b"--wfail") {
+            a.opts.fail_level = lake_build.L_WARNING;
+        } else if bytes_util.bytes_eq(s, b"--iofail") {
+            a.opts.fail_level = lake_build.L_INFO;
+        } else if bytes_util.bytes_eq(s, b"-R") || bytes_util.bytes_eq(s, b"--reconfigure") || bytes_util.bytes_eq(s, b"--no-cache")
+            || bytes_util.bytes_eq(s, b"--try-cache") || bytes_util.bytes_eq(s, b"--offline") || bytes_util.bytes_eq(s, b"--no-ansi")
+            || bytes_util.bytes_eq(s, b"--keep-toolchain") || bytes_util.bytes_eq(s, b"--text") {
+            // Nothing is configured, fetched, cached or coloured here
+        } else if bytes_util.bytes_eq(s, b"--help") || bytes_util.bytes_eq(s, b"-h") || bytes_util.bytes_eq(s, b"--version")
+            || bytes_util.bytes_eq(s, b"--barline-version") {
+            a.rest.push(bytes_util.clone_bytes(s));
+        } else if bytes_util.bytes_eq(s, b"--old") || bytes_util.bytes_eq(s, b"--json") || bytes_util.bytes_eq(s, b"-J")
+            || bytes_util.bytes_eq(s, b"--update") || bytes_util.bytes_eq(s, b"-U") || bytes_util.bytes_starts_with(s, b"-K")
+            || bytes_util.bytes_eq(opt, b"--file") || bytes_util.bytes_eq(opt, b"-f") || bytes_util.bytes_eq(opt, b"--packages") {
+            a.err = conf.cat(&[b"barline's lake does not support the option '", opt, b"'"]);
+        } else if s[1] == 45u8 {
+            a.err = conf.cat(&[b"unknown long option '", opt, b"'"]);
+        } else {
+            a.err = conf.cat(&[b"unknown short option '", &s[0usize..2usize], b"'"]);
+        }
+    }
+}
+
+// Commands whose further words are for another program
+fn is_wrapper(cmd: &[u8]) -> bool {
+    return bytes_util.bytes_eq(cmd, b"env") || bytes_util.bytes_eq(cmd, b"exe") || bytes_util.bytes_eq(cmd, b"exec");
+}
+
+// Recursively removes a directory tree for `lake clean`.
+rec fn remove_tree_bytes(p: &[u8]) {
+    let Result.Ok(k) = io.lkind_bytes(p) else {
+        return;
+    };
+    let s = bytes_to_str_lossy(p);
+    if !k.is_dir() {
+        let _ = io.remove_file(s.as_str());
+        return;
+    }
+    match io.read_dir_bytes(p) {
+        Result.Ok(entries) => {
+            for i in 0usize..entries.len() {
+                let child = path.join_bytes(p, entries[i].name.as_slice());
+                remove_tree_bytes(child.as_slice());
+            }
+        }
+        Result.Err(_) => {}
+    }
+    let _ = io.remove_dir(s.as_str());
+}
+
+fn find_exe_in_path(cmd: &[u8], dirs: &[vec.Vec<u8>]) -> Option<vec.Vec<u8>> {
+    if bytes_find_byte_local(cmd, 47u8).is_some() {
+        return if conf.is_file(cmd) then Option.Some(bytes_util.clone_bytes(cmd)) else Option.None;
+    }
+    for i in 0usize..dirs.len() {
+        let cand = path.join_bytes(dirs[i].as_slice(), cmd);
+        if conf.is_file(cand.as_slice()) {
+            return Option.Some(cand);
+        }
+    }
+    return Option.None;
+}
+
+fn env_dirs(name: &str) -> vec.Vec<vec.Vec<u8>> {
+    return match env.var(name) {
+        Option.Some(p) => split_colon_paths(p.as_bytes()),
+        Option.None => vec.Vec::<vec.Vec<u8>>.new(),
+    };
+}
+
+fn run_program(shown: &[u8], file: &[u8], args: &[vec.Vec<u8>], first: usize, extra_env: &[string.String]) -> i32 {
+    let Result.Ok(img) = io.read_file_bytes(file) else {
+        return lake_build.fail(conf.cat(&[b"cannot read ", file]).as_slice());
+    };
+    let mut child_args = vec.Vec::<string.String>.new();
+    for k in first..args.len() {
+        child_args.push(bytes_to_str_lossy(args[k].as_slice()));
+    }
+    let name_s = bytes_to_str_lossy(shown);
+    let Result.Ok(ran) = process.run_image_env(name_s.as_str(), img.as_slice(), child_args.as_slice(), "", extra_env, false, 0u64) else {
+        return lake_build.fail(conf.cat(&[b"cannot execute ", shown]).as_slice());
+    };
+    return ran.exit;
+}
+
+fn print_lake_help() {
+    io.print("Lake version 5.0.0-src+6be762c (Lean version 4.37.1)\n\nUSAGE:\n  lake [OPTIONS] <COMMAND>\n\nCOMMANDS of barline's lake:\n");
+    io.print("  build <targets>...    build targets\n  check-build           check if any default build targets are configured\n");
+    io.print("  clean                 remove build outputs\n  env <cmd> <args>...   execute a command in Lake's environment\n");
+    io.print("  exe <exe> <args>...   run a program that the lake of Lean built\n\nBASIC OPTIONS:\n");
+    io.print("  --version  --barline-version  --help  --dir, -d=file  --quiet, -q  --verbose, -v  --wfail  --iofail  --log-level=lv  --fail-level=lv\n");
+    io.print("  --rehash, -H  --no-build  --fail-fast\n\nIt reads `lakefile.toml` and `lake-manifest.json`, fetches nothing and makes no native code.\n");
+}
+
+pub fn run_lake_cli(args: &[vec.Vec<u8>]) -> i32 {
+    let mut a = LakeArgs.{ dir: bytes_util.clone_bytes(b"."), opts: lake_build.quiet_options(), rest: vec.Vec::<vec.Vec<u8>>.new(), err: vec.Vec::<u8>.new() };
+    a.opts.quiet = false;
+    read_lake_args(&mut a, args);
+    if a.err.len() > 0usize {
+        return lake_build.fail(a.err.as_slice());
+    }
+    let LakeArgs.{ dir, opts, rest, err: _ } = a;
+    if rest.len() == 0usize {
+        print_lake_help();
+        return 0i32;
+    }
+    let cmd: &[u8] = rest[0].as_slice();
+    if bytes_util.bytes_eq(cmd, b"--barline-version") {
+        io.print(BARLINE_VERSION);
+        return 0i32;
+    }
+    if bytes_util.bytes_eq(cmd, b"--version") {
+        io.print("Lake version 5.0.0-src+6be762c (Lean version 4.37.1)\n");
+        return 0i32;
+    }
+    for i in 0usize..rest.len() {
+        if (i == 0usize || !is_wrapper(cmd)) && (bytes_util.bytes_eq(rest[i].as_slice(), b"--help") || bytes_util.bytes_eq(rest[i].as_slice(), b"-h")) {
+            print_lake_help();
+            return 0i32;
+        }
+    }
+    let is_build: bool = bytes_util.bytes_eq(cmd, b"build");
+    let is_clean: bool = bytes_util.bytes_eq(cmd, b"clean");
+    let is_check: bool = bytes_util.bytes_eq(cmd, b"check-build");
+    if !is_build && !is_clean && !is_check && !is_wrapper(cmd) {
+        let known: [&[u8]; 24] = [b"new", b"init", b"update", b"upgrade", b"add", b"query", b"query-kind", b"pack", b"unpack", b"upload", b"cache", b"test",
+            b"check-test", b"lint", b"check-lint", b"script", b"scripts", b"run", b"serve", b"lean", b"shake", b"translate-config", b"reservoir-config", b"check"];
+        for i in 0usize..known.len() {
+            if bytes_util.bytes_eq(cmd, known[i]) {
+                return lake_build.fail(conf.cat(&[b"barline's lake does not support the command '", cmd, b"'"]).as_slice());
+            }
+        }
+        return lake_build.fail(conf.cat(&[b"unknown command '", cmd, b"'"]).as_slice());
+    }
+    let mut ws = conf.Workspace.{ packages: vec.Vec::<conf.Package>.new(), warnings: vec.Vec::<vec.Vec<u8>>.new() };
+    match conf.load(dir.as_slice()) {
+        Result.Ok(w) => { ws = w; }
+        Result.Err(e) => { return lake_build.fail(e.as_slice()); }
+    }
+    for i in 0usize..ws.warnings.len() {
+        let _ = io.write_all(2i32, conf.cat(&[b"warning: ", ws.warnings[i].as_slice(), b"\n"]).as_slice());
+    }
+    if is_check {
+        return if ws.packages[0].defaults.len() > 0usize then 0i32 else 1i32;
+    }
+    if is_clean {
+        if rest.len() == 1usize {
+            remove_tree_bytes(ws.packages[0].build.as_slice());
+            return 0i32;
+        }
+        for i in 1usize..rest.len() {
+            for p in 0usize..ws.packages.len() {
+                if bytes_util.bytes_eq(ws.packages[p].name.as_slice(), rest[i].as_slice()) {
+                    remove_tree_bytes(ws.packages[p].build.as_slice());
+                    break;
+                }
+                if p + 1usize == ws.packages.len() {
+                    return lake_build.fail(conf.cat(&[b"unknown package `", rest[i].as_slice(), b"`"]).as_slice());
+                }
+            }
+        }
+        return 0i32;
+    }
+    if is_build {
+        return lake_build.build(ws, &rest.as_slice()[1usize..rest.len()], opts);
+    }
+
+    // The environment of `lake env`: the packages first, then what is set, then Lean's own library
+    let mut search_paths = lake_build.lean_path(&ws);
+    let sys_sp = olean_io.build_search_paths(b"");
+    for k in 0usize..sys_sp.len() {
+        push_unique_path(&mut search_paths, sys_sp[k].as_slice());
+    }
+    let mut src_paths = vec.Vec::<vec.Vec<u8>>.new();
+    let mut bin_paths = vec.Vec::<vec.Vec<u8>>.new();
+    let mut p: usize = ws.packages.len();
+    while p > 0usize {
+        p = p - 1usize;
+        push_unique_path(&mut src_paths, ws.packages[p].dir.as_slice());
+        bin_paths.push(path.join_bytes(ws.packages[p].build.as_slice(), b"bin"));
+    }
+    conf.add_all(&mut src_paths, env_dirs("LEAN_SRC_PATH").as_slice());
+    let prefix = olean_io.detect_sysroot_prefix();
+    src_paths.push(path.join_bytes(prefix.as_slice(), b"src/lean/lake"));
+    conf.add_all(&mut bin_paths, env_dirs("PATH").as_slice());
+    let mut extra = vec.Vec::<string.String>.new();
+    extra.push(bytes_to_str_lossy(conf.cat(&[b"LEAN_SYSROOT=", prefix.as_slice()]).as_slice()));
+    let names: [&[u8]; 3] = [b"LEAN_PATH=", b"LEAN_SRC_PATH=", b"PATH="];
+    let lists: [&[vec.Vec<u8>]; 3] = [search_paths.as_slice(), src_paths.as_slice(), bin_paths.as_slice()];
+    for k in 0usize..names.len() {
+        extra.push(bytes_to_str_lossy(conf.cat(&[names[k], join_colon_paths(lists[k]).as_bytes()]).as_slice()));
+    }
+
+    if !bytes_util.bytes_eq(cmd, b"env") {
+        if rest.len() == 1usize {
+            return lake_build.fail(b"missing executable target");
+        }
+        let mut pkg: usize = 0usize;
+        let mut lib: usize = 0usize;
+        match lake_build.find_program(&ws, rest[1].as_slice()) {
+            Result.Ok((p1, l1)) => {
+                pkg = p1;
+                lib = l1;
+            }
+            Result.Err(e) => { return lake_build.fail(e.as_slice()); }
+        }
+        match lake_build.check_program(&ws, pkg, lib, opts.rehash) {
+            Option.Some(why) => { return lake_build.fail(why.as_slice()); }
+            Option.None => {}
+        }
+        return run_program(rest[1].as_slice(), lake_build.program_file(&ws, pkg, lib).as_slice(), rest.as_slice(), 2usize, extra.as_slice());
+    }
+    if rest.len() == 1usize {
+        for k in 0usize..extra.len() {
+            let _ = io.write_all(1i32, conf.cat(&[extra[k].as_bytes(), b"\n"]).as_slice());
+        }
+        return 0i32;
+    }
+    let tool: &[u8] = rest[1].as_slice();
+    if bytes_util.bytes_eq(tool, b"lean") || bytes_util.bytes_eq(tool, b"barline-lean") {
+        let mut lean_args = vec.Vec::<vec.Vec<u8>>.new();
+        conf.add_all(&mut lean_args, &rest.as_slice()[2usize..rest.len()]);
+        return run_lean_cli_with_paths(lean_args.as_slice(), search_paths.as_slice(), src_paths.as_slice());
+    }
+    let Option.Some(file) = find_exe_in_path(tool, bin_paths.as_slice()) else {
+        return lake_build.fail(conf.cat(&[b"no such file or directory (error code: 2)\n  file: ", tool]).as_slice());
+    };
+    return run_program(tool, file.as_slice(), rest.as_slice(), 2usize, extra.as_slice());
+}

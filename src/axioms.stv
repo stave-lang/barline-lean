@@ -1,0 +1,285 @@
+// The order of names, the walk for axioms, and Lean's way to print a list: what `#print axioms` and the audits share.
+
+import std.vec;
+import arena_ast;
+import bignat;
+import bytes_util;
+import delab;
+import lkernel;
+import olean_io;
+
+const NONE: u32 = arena_ast.NONE_ID;
+
+// Text with places where Lean may start a new line. A `[a, b]` that does not fit in 120 columns has one entry on each.
+pub struct Layout {
+    pub text: vec.Vec<u8>,
+    // Columns used on the last line
+    pub col: usize,
+}
+
+pub fn find(env: &mut arena_ast.Env, nm: u32) -> Option<usize> {
+    let Option.Some(di) = olean_io.env_ensure_decl(env, nm) else {
+        return Option.None;
+    };
+    return Option.Some(di as usize);
+}
+
+pub fn name_text(env: &arena_ast.Env, nm: u32) -> vec.Vec<u8> {
+    let mut out = vec.Vec::<u8>.new();
+    delab.push_name(env, nm, &mut out);
+    return out;
+}
+
+pub fn has(xs: &[u32], v: u32) -> bool {
+    for i in 0usize..xs.len() {
+        if xs[i] == v {
+            return true;
+        }
+    }
+    return false;
+}
+
+// `Name.cmp`: part by part from the root, numbers before strings
+pub fn name_cmp(env: &arena_ast.Env, a: u32, b: u32) -> i32 {
+    let mut pa = vec.Vec::<u32>.new();
+    let mut pb = vec.Vec::<u32>.new();
+    let mut x: u32 = a;
+    let mut y: u32 = b;
+    // From the last parts to the first: the shorter name is less, and a number is less than a word
+    while x != 0u32 || y != 0u32 {
+        if x == 0u32 || y == 0u32 {
+            return if x == 0u32 then -1i32 else 1i32;
+        }
+        if env.names[x as usize].kind != env.names[y as usize].kind {
+            return if env.names[x as usize].kind == arena_ast.NK_NUM then -1i32 else 1i32;
+        }
+        pa.push(x);
+        pb.push(y);
+        x = env.names[x as usize].parent;
+        y = env.names[y as usize].parent;
+    }
+    // Then from the first part on
+    let mut i: usize = pa.len();
+    while i > 0usize {
+        i = i - 1usize;
+        let na: usize = pa[i] as usize;
+        let nb: usize = pb[i] as usize;
+        let r: i32 = if na == nb then 0i32 else if env.names[na].kind == arena_ast.NK_NUM
+            then bignat.bn_cmp(&env.bignats[env.names[na].num_idx as usize], &env.bignats[env.names[nb].num_idx as usize])
+            else bytes_cmp(env.strings[env.names[na].str_idx as usize].as_slice(), env.strings[env.names[nb].str_idx as usize].as_slice());
+        if r != 0i32 {
+            return r;
+        }
+    }
+    return 0i32;
+}
+
+pub fn bytes_cmp(a: &[u8], b: &[u8]) -> i32 {
+    let mut i: usize = 0usize;
+    while i < a.len() && i < b.len() {
+        if a[i] != b[i] {
+            return if a[i] < b[i] then -1i32 else 1i32;
+        }
+        i = i + 1usize;
+    }
+    return if a.len() == b.len() then 0i32 else if a.len() < b.len() then -1i32 else 1i32;
+}
+
+// `Name.quickCmp`: the order of a `NameSet`
+pub fn quick_less(env: &arena_ast.Env, a: u32, b: u32) -> bool {
+    let ha: u64 = env.name_hash64[a as usize];
+    let hb: u64 = env.name_hash64[b as usize];
+    return if ha != hb then ha < hb else name_cmp(env, a, b) < 0i32;
+}
+
+// Sorts and drops what is there twice
+pub fn sort_set(env: &arena_ast.Env, xs: &mut vec.Vec<u32>, quick: bool) {
+    // Bottom-up merge sort: a theorem may name some hundred constants
+    let n: usize = xs.len();
+    let mut src = lkernel.clone_u32_vec(xs.as_slice());
+    let mut width: usize = 1usize;
+    while width < n {
+        let mut dst = vec.Vec::<u32>.with_capacity(n);
+        let mut lo: usize = 0usize;
+        while lo < n {
+            let mid: usize = if lo + width < n then lo + width else n;
+            let hi: usize = if lo + 2usize * width < n then lo + 2usize * width else n;
+            let mut i: usize = lo;
+            let mut j: usize = mid;
+            while i < mid || j < hi {
+                let left: bool = if i >= mid then false else if j >= hi then true
+                    else if quick then !quick_less(env, src[j], src[i]) else name_cmp(env, src[j], src[i]) >= 0i32;
+                if left {
+                    dst.push(src[i]);
+                    i = i + 1usize;
+                } else {
+                    dst.push(src[j]);
+                    j = j + 1usize;
+                }
+            }
+            lo = hi;
+        }
+        src = dst;
+        width = width * 2usize;
+    }
+    xs.clear();
+    for i in 0usize..n {
+        if i == 0usize || src[i] != src[i - 1usize] {
+            xs.push(src[i]);
+        }
+    }
+}
+
+// The constants of an expression, each once
+pub fn consts_of(env: &mut arena_ast.Env, e: u32, out: &mut vec.Vec<u32>) {
+    if e == NONE {
+        return;
+    }
+    let mut stack = vec.Vec::<u32>.new();
+    stack.push(e);
+    lkernel.walk_start(env);
+    loop {
+        let Option.Some(x) = stack.pop() else {
+            return;
+        };
+        let nd: arena_ast.ExprNode = *arena_ast.node(env, x);
+        let k: u32 = nd.kind;
+        if k == arena_ast.EK_BVAR || k == arena_ast.EK_FVAR || k == arena_ast.EK_SORT || k == arena_ast.EK_LIT_NAT || k == arena_ast.EK_LIT_STR {
+            continue;
+        }
+        if !lkernel.walk_first(env, x) {
+            continue;
+        }
+        if k == arena_ast.EK_CONST {
+            out.push(nd.a);
+        } else if k == arena_ast.EK_APP {
+            stack.push(nd.a);
+            stack.push(nd.b);
+        } else if k == arena_ast.EK_LAM || k == arena_ast.EK_FORALL {
+            stack.push(nd.b);
+            stack.push(nd.c);
+        } else if k == arena_ast.EK_LET {
+            stack.push(nd.b);
+            stack.push(nd.c);
+            stack.push(nd.d);
+        } else if k == arena_ast.EK_MDATA {
+            stack.push(nd.a);
+        } else if k == arena_ast.EK_PROJ {
+            stack.push(nd.c);
+        }
+    }
+}
+
+pub fn columns(s: &[u8]) -> usize {
+    let mut n: usize = 0usize;
+    for i in 0usize..s.len() {
+        if (s[i] & 0xC0u8) != 0x80u8 {
+            n = n + 1usize;
+        }
+    }
+    return n;
+}
+
+pub fn put(l: &mut Layout, s: &[u8]) {
+    l.text.extend_from_slice(s);
+    for i in 0usize..s.len() {
+        if (s[i] & 0xC0u8) != 0x80u8 {
+            l.col = l.col + 1usize;
+        }
+    }
+}
+
+// `after` is the text that follows up to the next place for a new line
+pub fn put_list(l: &mut Layout, items: &[vec.Vec<u8>], after: usize) {
+    let mut flat: usize = 2usize;
+    for i in 0usize..items.len() {
+        flat = flat + columns(items[i].as_slice()) + (if i > 0usize then 2usize else 0usize);
+    }
+    let fits: bool = l.col + flat + after <= 120usize;
+    put(l, b"[");
+    for i in 0usize..items.len() {
+        if i > 0usize {
+            put(l, b",");
+            if fits {
+                put(l, b" ");
+            } else {
+                // `Format.sbracket` indents by the width of `[`
+                l.text.push(10u8);
+                l.col = 0usize;
+                put(l, b" ");
+            }
+        }
+        put(l, items[i].as_slice());
+    }
+    put(l, b"]");
+}
+
+pub fn text_of(l: Layout) -> vec.Vec<u8> {
+    let Layout.{ text, col: _ } = l;
+    return text;
+}
+
+// `collectAxioms`: also through the types of axioms, not through quotients
+pub fn collect(env: &mut arena_ast.Env, roots: &[u32]) -> vec.Vec<u32> {
+    let mut out = vec.Vec::<u32>.new();
+    let mut seen = vec.Vec::<bool>.new();
+    let mut stack = lkernel.clone_u32_vec(roots);
+    loop {
+        let Option.Some(c) = stack.pop() else {
+            break;
+        };
+        while seen.len() <= (c as usize) {
+            seen.push(false);
+        }
+        if seen[c as usize] {
+            continue;
+        }
+        seen[c as usize] = true;
+        let Option.Some(di) = find(env, c) else {
+            continue;
+        };
+        let k: u32 = env.decls[di].kind;
+        if k == arena_ast.DK_QUOT {
+            continue;
+        }
+        if k == arena_ast.DK_AXIOM {
+            out.push(c);
+        }
+        let ty: u32 = env.decls[di].ty;
+        let val: u32 = env.decls[di].value;
+        consts_of(env, ty, &mut stack);
+        if k == arena_ast.DK_DEF || k == arena_ast.DK_THM || k == arena_ast.DK_OPAQUE {
+            consts_of(env, val, &mut stack);
+        } else if k == arena_ast.DK_IND {
+            stack.extend_from_slice(env.decls[di].ctors.as_slice());
+        }
+    }
+    sort_set(env, &mut out, false);
+    return out;
+}
+
+// What `#print axioms` says
+pub fn print_axioms(env: &mut arena_ast.Env, name: u32) -> vec.Vec<u8> {
+    let mut l = Layout.{ text: vec.Vec::<u8>.new(), col: 0usize };
+    if find(env, name).is_none() {
+        put(&mut l, b"Unknown constant `");
+        put(&mut l, name_text(env, name).as_slice());
+        put(&mut l, b"`");
+        return text_of(l);
+    }
+    let one: [u32; 1] = [name];
+    let axs = collect(env, &one);
+    put(&mut l, b"'");
+    put(&mut l, name_text(env, name).as_slice());
+    if axs.len() == 0usize {
+        put(&mut l, b"' does not depend on any axioms");
+        return text_of(l);
+    }
+    put(&mut l, b"' depends on axioms: ");
+    let mut items = vec.Vec::<vec.Vec<u8>>.new();
+    for i in 0usize..axs.len() {
+        items.push(name_text(env, axs[i]));
+    }
+    put_list(&mut l, items.as_slice(), 0usize);
+    return text_of(l);
+}

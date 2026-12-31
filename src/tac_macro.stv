@@ -1,0 +1,477 @@
+// Macros of the form `macro "name" args : tactic => `(tactic| ..)`: their pattern, and the text that
+// a use stands for. A body that computes is run only where it takes the arguments of `simp` apart.
+
+import std.vec;
+import arena_ast;
+import bytes_util;
+
+// An entry of `param_names` is a literal `"[`, or the name of an argument, a byte 1 and its kind
+const MARK: u8 = 1u8;
+const QUOTE: u8 = 34u8;
+const K_TERM: u8 = 116u8; // t: a term, up to what comes next in the pattern
+const K_ATOM: u8 = 109u8; // m: one name, number, string or bracket
+const K_LIST: u8 = 115u8; // s: with commas between
+const K_SIMP: u8 = 97u8;  // a: `[..]`, or nothing
+const K_REST: u8 = 113u8; // q: everything that is left
+
+fn is_space(c: u8) -> bool {
+    return c == 32u8 || c == 10u8 || c == 9u8 || c == 13u8;
+}
+
+fn is_word(c: u8) -> bool {
+    return (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 95u8 || c == 39u8 || c == 33u8 || c == 63u8;
+}
+
+// A letter of a name at `i`: also Greek letters and subscripts, but not `⟩` or an arrow
+fn word_at(s: &[u8], i: usize) -> bool {
+    if s[i] < 128u8 { return is_word(s[i]); }
+    let mut k: usize = i;
+    while k > 0usize && (s[k] & 0xC0u8) == 0x80u8 { k = k - 1usize; }
+    if s[k] < 0xE2u8 { return s[k] != 0xC2u8 && !starts_at(s, k, b"\xC3\x97"); }
+    return starts_at(s, k, b"\xE2\x82") || starts_at(s, k, b"\xE2\x84");
+}
+
+fn skip_space(s: &[u8], at: usize) -> usize {
+    let mut i: usize = at;
+    while i < s.len() {
+        if is_space(s[i]) {
+            i = i + 1usize;
+        } else if s[i] == 45u8 && i + 1usize < s.len() && s[i + 1usize] == 45u8 {
+            // A comment to the end of the line
+            while i < s.len() && s[i] != 10u8 { i = i + 1usize; }
+        } else {
+            return i;
+        }
+    }
+    return i;
+}
+
+fn trim_end(s: &[u8], lo: usize, hi: usize) -> usize {
+    let mut i: usize = hi;
+    while i > lo && is_space(s[i - 1usize]) { i = i - 1usize; }
+    return i;
+}
+
+fn starts_at(s: &[u8], at: usize, w: &[u8]) -> bool {
+    return at + w.len() <= s.len() && bytes_util.bytes_eq(&s[at..at + w.len()], w);
+}
+
+// How many bytes at `at` open or close a bracket, and which of the two
+fn bracket_at(s: &[u8], at: usize) -> (usize, i32) {
+    let c: u8 = s[at];
+    if c == 40u8 || c == 91u8 || c == 123u8 { return (1usize, 1i32); }
+    if c == 41u8 || c == 93u8 || c == 125u8 { return (1usize, -1i32); }
+    if starts_at(s, at, b"\xE2\x9F\xA8") { return (3usize, 1i32); }
+    if starts_at(s, at, b"\xE2\x9F\xA9") { return (3usize, -1i32); }
+    return (0usize, 0i32);
+}
+
+// The end of the string that begins at `at`
+fn string_end(s: &[u8], at: usize) -> usize {
+    let mut i: usize = at + 1usize;
+    while i < s.len() && s[i] != QUOTE {
+        if s[i] == 92u8 { i = i + 1usize; }
+        i = i + 1usize;
+    }
+    return (i + 1usize).min(s.len());
+}
+
+// The first place from `at` on, outside of brackets and strings, where `w` stands, or a bracket closes
+fn find_outside(s: &[u8], at: usize, w: &[u8]) -> usize {
+    let mut depth: i32 = 0i32;
+    let mut i: usize = at;
+    while i < s.len() {
+        if s[i] == QUOTE {
+            i = string_end(s, i);
+            continue;
+        }
+        if depth == 0i32 && w.len() > 0usize && starts_at(s, i, w) && (!is_word(w[0usize]) || i == 0usize || !word_at(s, i - 1usize)) { return i; }
+        let (n, step) = bracket_at(s, i);
+        if n > 0usize {
+            if step < 0i32 && depth == 0i32 { return i; }
+            depth = depth + step;
+            i = i + n;
+        } else {
+            i = i + 1usize;
+        }
+    }
+    return s.len();
+}
+
+fn fail(msg: &[u8], what: &[u8]) -> vec.Vec<u8> {
+    let mut m = bytes_util.clone_bytes(msg);
+    m.extend_from_slice(b" `");
+    m.extend_from_slice(what);
+    m.push(96u8);
+    return m;
+}
+
+fn param(name: &[u8], kind: u8) -> vec.Vec<u8> {
+    let mut v = bytes_util.clone_bytes(name);
+    v.push(MARK);
+    v.push(kind);
+    return v;
+}
+
+fn word_end(s: &[u8], at: usize) -> usize {
+    let mut i: usize = at;
+    while i < s.len() && (word_at(s, i) || s[i] == 46u8) { i = i + 1usize; }
+    return i;
+}
+
+fn kind_of(k: &[u8]) -> Option<u8> {
+    // `Lean.Parser.Tactic.simpLemma`: only the last part tells
+    let mut from_: usize = 0usize;
+    for i in 0usize..k.len() {
+        if k[i] == 46u8 { from_ = i + 1usize; }
+    }
+    let w: &[u8] = &k[from_..k.len()];
+    if bytes_util.bytes_eq(w, b"term") { return Option.Some(K_TERM); }
+    if bytes_util.bytes_eq(w, b"ident") || bytes_util.bytes_eq(w, b"num") || bytes_util.bytes_eq(w, b"str") || bytes_util.bytes_eq(w, b"scientific") || bytes_util.bytes_eq(w, b"char") {
+        return Option.Some(K_ATOM);
+    }
+    if bytes_util.bytes_eq(w, b"tacticSeq") || bytes_util.bytes_eq(w, b"tactic") { return Option.Some(K_REST); }
+    if bytes_util.bytes_eq(w, b"simpLemma") || bytes_util.bytes_eq(w, b"rwRule") { return Option.Some(K_TERM); }
+    return Option.None;
+}
+
+// `src` is what stands after the word `macro`, up to the end of the command
+pub fn read(src: &[u8]) -> Result<arena_ast.TacticMacro, vec.Vec<u8>> {
+    let mut i: usize = skip_space(src, 0usize);
+    while i < src.len() && src[i] == 40u8 {
+        // `(name := x)`, `(priority := x)`
+        i = skip_space(src, find_outside(src, i + 1usize, b"") + 1usize);
+    }
+    if i >= src.len() || src[i] != QUOTE { return Result.Err(bytes_util.clone_bytes(b"barline supports only macros that begin with a word in quotes")); }
+    let e0: usize = string_end(src, i);
+    let mut t_lo: usize = i + 1usize;
+    let t_hi: usize = trim_end(src, t_lo, e0 - 1usize);
+    t_lo = skip_space(src, t_lo);
+    let trigger = bytes_util.clone_bytes(&src[t_lo..t_hi]);
+    i = skip_space(src, e0);
+    let mut params = vec.Vec::<vec.Vec<u8>>.new();
+    while i < src.len() && src[i] != 58u8 {
+        if src[i] == QUOTE {
+            let e: usize = string_end(src, i);
+            let mut lit = vec.Vec::<u8>.new();
+            lit.push(QUOTE);
+            let lo: usize = skip_space(src, i + 1usize);
+            lit.extend_from_slice(&src[lo..trim_end(src, lo, e - 1usize)]);
+            params.push(lit);
+            i = skip_space(src, e);
+            continue;
+        }
+        let n_end: usize = word_end(src, i);
+        if n_end == i || n_end >= src.len() || src[n_end] != 58u8 {
+            return Result.Err(fail(b"barline does not know this part of a macro pattern:", &src[i..find_outside(src, i, b" ").max(i + 1usize).min(src.len())]));
+        }
+        let name: &[u8] = &src[i..n_end];
+        let mut k: usize = n_end + 1usize;
+        if k < src.len() && src[k] == 40u8 {
+            // An optional group
+            let close: usize = find_outside(src, k + 1usize, b"");
+            let inner: &[u8] = &src[k + 1usize..close.min(src.len())];
+            if close + 1usize >= src.len() || src[close + 1usize] != 63u8 || !bytes_util.bytes_eq(inner, b"Lean.Parser.Tactic.simpArgs") {
+                return Result.Err(fail(b"barline does not know this part of a macro pattern:", &src[i..(close + 2usize).min(src.len())]));
+            }
+            params.push(param(name, K_SIMP));
+            i = skip_space(src, close + 2usize);
+            continue;
+        }
+        let k_end: usize = word_end(src, k);
+        let Option.Some(kind0) = kind_of(&src[k..k_end]) else {
+            return Result.Err(fail(b"barline does not know this kind of macro argument:", &src[k..k_end]));
+        };
+        let mut kind: u8 = kind0;
+        k = k_end;
+        if starts_at(src, k, b":max") {
+            kind = K_ATOM;
+            k = k + 4usize;
+        }
+        if starts_at(src, k, b",*") || starts_at(src, k, b",+") {
+            kind = K_LIST;
+            k = k + 2usize;
+            if k < src.len() && src[k] == 63u8 { k = k + 1usize; }
+        }
+        if k < src.len() && !is_space(src[k]) && src[k] != 58u8 {
+            return Result.Err(fail(b"barline does not know this part of a macro pattern:", &src[i..word_end(src, k + 1usize)]));
+        }
+        params.push(param(name, kind));
+        i = skip_space(src, k);
+    }
+    i = skip_space(src, i + 1usize);
+    let c_end: usize = word_end(src, i.min(src.len()));
+    if i >= src.len() || !bytes_util.bytes_eq(&src[i..c_end], b"tactic") {
+        return Result.Err(bytes_util.clone_bytes(b"barline supports only macros for tactics"));
+    }
+    i = skip_space(src, c_end);
+    if !starts_at(src, i, b"=>") { return Result.Err(bytes_util.clone_bytes(b"expected '=>' in the macro")); }
+    i = skip_space(src, i + 2usize);
+    let mut alias = vec.Vec::<(vec.Vec<u8>, vec.Vec<u8>)>.new();
+    if starts_at(src, i, b"do") && i + 2usize < src.len() && is_space(src[i + 2usize]) {
+        i = read_lets(src, skip_space(src, i + 2usize), &mut alias)?;
+    }
+    if !starts_at(src, i, b"`(tactic|") { return Result.Err(bytes_util.clone_bytes(b"barline runs no program in a macro, the body must be a quotation `(tactic| ..)")); }
+    let b_lo: usize = skip_space(src, i + 9usize);
+    let b_hi: usize = find_outside(src, i + 9usize, b"");
+    if skip_space(src, (b_hi + 1usize).min(src.len())) < src.len() || b_hi >= src.len() {
+        return Result.Err(bytes_util.clone_bytes(b"barline runs no program in a macro, the body must be one quotation `(tactic| ..)"));
+    }
+    // The first line keeps its column, so that the others still fit
+    let mut line: usize = b_lo;
+    while line > 0usize && src[line - 1usize] != 10u8 { line = line - 1usize; }
+    let mut body = vec.Vec::<u8>.new();
+    for k in line..b_lo {
+        if (src[k] & 0xC0u8) != 0x80u8 { body.push(32u8); }
+    }
+    body.extend_from_slice(rename(&src[b_lo..trim_end(src, b_lo, b_hi)], alias).as_slice());
+    let m = arena_ast.TacticMacro.{ trigger: trigger, param_names: params, body_src: body };
+    check_splices(&m)?;
+    return Result.Ok(m);
+}
+
+// The two lines that take `simpArgs` apart, in the words that Lean's own tactics use for it:
+// `let more := match ts with | some ts => ts.raw[1].getSepArgs | none => #[]` and
+// `let more : Syntax.TSepArray [..] "," := ⟨mkSepArray more (mkAtom ",")⟩`.
+fn read_lets(src: &[u8], from_: usize, alias: &mut vec.Vec<(vec.Vec<u8>, vec.Vec<u8>)>) -> Result<usize, vec.Vec<u8>> {
+    let mut i: usize = from_;
+    while starts_at(src, i, b"let ") {
+        let n_lo: usize = skip_space(src, i + 4usize);
+        let n_hi: usize = word_end(src, n_lo);
+        let mut end: usize = i;
+        while end < src.len() && src[end] != 10u8 { end = end + 1usize; }
+        let mut asg: usize = n_hi;
+        while asg < end && !starts_at(src, asg, b":=") { asg = asg + 1usize; }
+        let flat = squeeze(&src[(asg + 2usize).min(end)..end]);
+        let rhs: &[u8] = flat.as_slice();
+        let mut old: Option<vec.Vec<u8>> = Option.None;
+        if bytes_util.bytes_starts_with(rhs, b"match ") {
+            let v_hi: usize = word_end(rhs, 6usize);
+            let v: &[u8] = &rhs[6usize..v_hi];
+            let mut want = bytes_util.clone_bytes(b"match ");
+            want.extend_from_slice(v);
+            want.extend_from_slice(b" with | some ");
+            let w_lo: usize = want.len();
+            if bytes_util.bytes_starts_with(rhs, want.as_slice()) {
+                let w: &[u8] = &rhs[w_lo..word_end(rhs, w_lo)];
+                want.extend_from_slice(w);
+                want.extend_from_slice(b" => ");
+                want.extend_from_slice(w);
+                want.extend_from_slice(b".raw[1].getSepArgs | none => #[]");
+                if bytes_util.bytes_eq(rhs, want.as_slice()) { old = Option.Some(bytes_util.clone_bytes(v)); }
+            }
+        } else if bytes_util.bytes_starts_with(rhs, b"\xE2\x9F\xA8mkSepArray ") {
+            let v_hi: usize = word_end(rhs, 14usize);
+            if bytes_util.bytes_eq(&rhs[v_hi..rhs.len()], b" (mkAtom \",\")\xE2\x9F\xA9") { old = Option.Some(bytes_util.clone_bytes(&rhs[14usize..v_hi])); }
+        }
+        let Option.Some(v) = old else {
+            return Result.Err(fail(b"barline runs no program in a macro:", &src[i..end]));
+        };
+        let real = resolve(alias, v.as_slice());
+        alias.push((bytes_util.clone_bytes(&src[n_lo..n_hi]), real));
+        i = skip_space(src, end);
+    }
+    return Result.Ok(i);
+}
+
+fn resolve(alias: &vec.Vec<(vec.Vec<u8>, vec.Vec<u8>)>, v: &[u8]) -> vec.Vec<u8> {
+    let mut k: usize = alias.len();
+    while k > 0usize {
+        k = k - 1usize;
+        if bytes_util.bytes_eq(alias[k].0.as_slice(), v) { return bytes_util.clone_bytes(alias[k].1.as_slice()); }
+    }
+    return bytes_util.clone_bytes(v);
+}
+
+fn squeeze(s: &[u8]) -> vec.Vec<u8> {
+    let mut out = vec.Vec::<u8>.new();
+    for i in 0usize..s.len() {
+        if is_space(s[i]) {
+            if out.len() > 0usize && out[out.len() - 1usize] != 32u8 { out.push(32u8); }
+        } else {
+            out.push(s[i]);
+        }
+    }
+    while out.len() > 0usize && out[out.len() - 1usize] == 32u8 { let _ = out.pop(); }
+    return out;
+}
+
+// `$more` with the name of the argument that it stands for
+fn rename(s: &[u8], alias: vec.Vec<(vec.Vec<u8>, vec.Vec<u8>)>) -> vec.Vec<u8> {
+    let mut out = vec.Vec::<u8>.new();
+    let mut i: usize = 0usize;
+    while i < s.len() {
+        out.push(s[i]);
+        i = i + 1usize;
+        if s[i - 1usize] == 36u8 {
+            let e: usize = plain_end(s, i);
+            out.extend_from_slice(resolve(&alias, &s[i..e]).as_slice());
+            i = e;
+        }
+    }
+    return out;
+}
+
+fn plain_end(s: &[u8], at: usize) -> usize {
+    let mut i: usize = at;
+    while i < s.len() && word_at(s, i) { i = i + 1usize; }
+    return i;
+}
+
+// A splice at `at`, a `$`: number of the argument, whether it is a list, and the end
+fn splice_at(m: &arena_ast.TacticMacro, s: &[u8], at: usize) -> Option<(usize, bool, usize)> {
+    let grouped: bool = starts_at(s, at, b"$[$");
+    let n_lo: usize = if grouped then at + 3usize else at + 1usize;
+    let mut e: usize = plain_end(s, n_lo);
+    let mut found: Option<usize> = Option.None;
+    for k in 0usize..m.param_names.len() {
+        let p: &[u8] = m.param_names[k].as_slice();
+        if p.len() > 2usize && p[p.len() - 2usize] == MARK && bytes_util.bytes_eq(&p[0usize..p.len() - 2usize], &s[n_lo..e]) { found = Option.Some(k); }
+    }
+    let k: usize = found?;
+    if e < s.len() && s[e] == 58u8 && e + 1usize < s.len() && word_at(s, e + 1usize) { e = word_end(s, e + 1usize); }
+    if grouped {
+        if e >= s.len() || s[e] != 93u8 { return Option.None; }
+        e = e + 1usize;
+    }
+    let list: bool = starts_at(s, e, b",*");
+    if grouped && !list { return Option.None; }
+    let kind: u8 = m.param_names[k][m.param_names[k].len() - 1usize];
+    if list != (kind == K_LIST || kind == K_SIMP) { return Option.None; }
+    return Option.Some((k, list, if list then e + 2usize else e));
+}
+
+fn check_splices(m: &arena_ast.TacticMacro) -> Result<(), vec.Vec<u8>> {
+    let s: &[u8] = m.body_src.as_slice();
+    for i in 0usize..s.len() {
+        if s[i] == 36u8 && (i == 0usize || s[i - 1usize] != 91u8 || i < 2usize || s[i - 2usize] != 36u8) && splice_at(m, s, i).is_none() {
+            return Result.Err(fail(b"barline does not know this splice in a macro:", &s[i..word_end(s, i + 1usize).max(i + 1usize)]));
+        }
+    }
+    return Result.Ok(());
+}
+
+fn push_flat(s: &[u8], out: &mut vec.Vec<u8>) {
+    out.extend_from_slice(squeeze(s).as_slice());
+}
+
+fn atom_end(s: &[u8], at: usize) -> usize {
+    if at >= s.len() { return at; }
+    if s[at] == QUOTE { return string_end(s, at); }
+    let mut i: usize = at;
+    let (n, step) = bracket_at(s, at);
+    let hash: bool = s[at] == 35u8;
+    if step > 0i32 || hash {
+        let open: usize = if hash then at + 2usize else at + n;
+        let close: usize = find_outside(s, open.min(s.len()), b"");
+        if close >= s.len() { return s.len(); }
+        i = close + bracket_at(s, close).0;
+    } else {
+        if s[i] == 64u8 || s[i] == 46u8 || s[i] == 45u8 { i = i + 1usize; }
+        i = word_end(s, i);
+    }
+    while i < s.len() && s[i] == 46u8 { i = word_end(s, i + 1usize); }
+    return i;
+}
+
+// The text that the macro stands for when `args` comes after its name
+pub fn expand(m: &arena_ast.TacticMacro, args: &[u8]) -> Result<vec.Vec<u8>, vec.Vec<u8>> {
+    let mut vals = vec.Vec::<vec.Vec<vec.Vec<u8>>>.new();
+    let mut i: usize = skip_space(args, 0usize);
+    for k in 0usize..m.param_names.len() {
+        let p: &[u8] = m.param_names[k].as_slice();
+        let mut val = vec.Vec::<vec.Vec<u8>>.new();
+        if p.len() > 0usize && p[0usize] == QUOTE {
+            let lit: &[u8] = &p[1usize..p.len()];
+            if !starts_at(args, i, lit) { return Result.Err(fail3(m.trigger.as_slice(), b": expected `", lit)); }
+            i = skip_space(args, i + lit.len());
+            vals.push(val);
+            continue;
+        }
+        let kind: u8 = p[p.len() - 1usize];
+        if kind == K_SIMP {
+            if i < args.len() && args[i] == 91u8 {
+                let close: usize = find_outside(args, i + 1usize, b"");
+                if close >= args.len() { return Result.Err(fail3(m.trigger.as_slice(), b": expected `", b"]")); }
+                split_list(&args[i + 1usize..close], &mut val);
+                i = skip_space(args, close + 1usize);
+            }
+            vals.push(val);
+            continue;
+        }
+        let mut end: usize = args.len();
+        if kind == K_ATOM {
+            end = atom_end(args, i);
+        } else if kind != K_REST && k + 1usize < m.param_names.len() {
+            let next: &[u8] = m.param_names[k + 1usize].as_slice();
+            end = if next[0usize] == QUOTE then find_outside(args, i, &next[1usize..next.len()]) else atom_end(args, i);
+        }
+        if kind == K_LIST {
+            split_list(&args[i..end], &mut val);
+        } else {
+            let t_end: usize = trim_end(args, i, end);
+            if t_end <= i { return Result.Err(fail3(m.trigger.as_slice(), b": missing argument `", &p[0usize..p.len() - 2usize])); }
+            let mut v = vec.Vec::<u8>.new();
+            if kind == K_REST {
+                v.extend_from_slice(&args[i..t_end]);
+            } else {
+                let one: bool = atom_end(args, i) == t_end;
+                if !one { v.push(40u8); }
+                push_flat(&args[i..t_end], &mut v);
+                if !one { v.push(41u8); }
+            }
+            val.push(v);
+        }
+        i = skip_space(args, end);
+        vals.push(val);
+    }
+    if i < args.len() { return Result.Err(fail3(m.trigger.as_slice(), b": unexpected `", &args[i..args.len()])); }
+    let s: &[u8] = m.body_src.as_slice();
+    let mut out = vec.Vec::<u8>.new();
+    let mut at: usize = 0usize;
+    while at < s.len() {
+        if s[at] != 36u8 {
+            out.push(s[at]);
+            at = at + 1usize;
+            continue;
+        }
+        let Option.Some((k, list, end)) = splice_at(m, s, at) else {
+            return Result.Err(fail3(m.trigger.as_slice(), b": unknown splice `", &s[at..word_end(s, at + 1usize)]));
+        };
+        at = end;
+        if !list {
+            out.extend_from_slice(vals[k][0usize].as_slice());
+            continue;
+        }
+        for j in 0usize..vals[k].len() {
+            if j > 0usize { out.extend_from_slice(b", "); }
+            out.extend_from_slice(vals[k][j].as_slice());
+        }
+        if vals[k].len() == 0usize {
+            // No comma before a list that is empty
+            let mut t: usize = trim_end(out.as_slice(), 0usize, out.len());
+            if t > 0usize && out[t - 1usize] == 44u8 { t = t - 1usize; }
+            out.truncate(t);
+        }
+    }
+    return Result.Ok(out);
+}
+
+fn fail3(name: &[u8], msg: &[u8], what: &[u8]) -> vec.Vec<u8> {
+    let mut m = bytes_util.clone_bytes(name);
+    m.extend_from_slice(msg);
+    m.extend_from_slice(what);
+    m.push(96u8);
+    return m;
+}
+
+fn split_list(s: &[u8], out: &mut vec.Vec<vec.Vec<u8>>) {
+    let mut i: usize = skip_space(s, 0usize);
+    while i < s.len() {
+        let e: usize = find_outside(s, i, b",");
+        let mut v = vec.Vec::<u8>.new();
+        push_flat(&s[i..e], &mut v);
+        if v.len() > 0usize { out.push(v); }
+        i = skip_space(s, (e + 1usize).min(s.len()));
+    }
+}

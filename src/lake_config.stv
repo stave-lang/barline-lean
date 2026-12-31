@@ -1,0 +1,938 @@
+// What Lake reads before it builds: `lakefile.toml`, `lake-manifest.json` and the packages they name. Both formats are
+// flattened to a list of keys and values (`lean_lib[2].name`), which is all that the build needs of them.
+
+import std.env;
+import std.io;
+import std.path;
+import std.string;
+import std.vec;
+import bytes_util;
+
+pub const V_STRING: u32 = 0u32;
+// Numbers, `true`, `false`, `null`, dates: as written
+pub const V_WORD: u32 = 1u32;
+
+pub struct Setting {
+    pub key: vec.Vec<u8>,
+    pub kind: u32,
+    pub text: vec.Vec<u8>,
+}
+
+pub fn eq(a: &[u8], b: &[u8]) -> bool {
+    return bytes_util.bytes_eq(a, b);
+}
+
+pub fn own(b: &[u8]) -> vec.Vec<u8> {
+    return bytes_util.clone_bytes(b);
+}
+
+pub fn cat(parts: &[&[u8]]) -> vec.Vec<u8> {
+    let mut out = vec.Vec::<u8>.new();
+    for i in 0usize..parts.len() {
+        out.extend_from_slice(parts[i]);
+    }
+    return out;
+}
+
+pub fn text(b: &[u8]) -> string.String {
+    return string.String.from_utf8(own(b)).unwrap_or(string.String.new());
+}
+
+pub fn find_byte(s: &[u8], c: u8) -> Option<usize> {
+    for i in 0usize..s.len() {
+        if s[i] == c {
+            return Option.Some(i);
+        }
+    }
+    return Option.None;
+}
+
+pub fn ends_with(s: &[u8], end: &[u8]) -> bool {
+    return s.len() >= end.len() && eq(&s[s.len() - end.len()..s.len()], end);
+}
+
+pub fn get(xs: &[Setting], key: &[u8]) -> Option<usize> {
+    for i in 0usize..xs.len() {
+        if eq(xs[i].key.as_slice(), key) {
+            return Option.Some(i);
+        }
+    }
+    return Option.None;
+}
+
+// The value of a key, empty if there is none
+pub fn value(xs: &[Setting], key: &[u8]) -> vec.Vec<u8> {
+    return match get(xs, key) {
+        Option.Some(i) => own(xs[i].text.as_slice()),
+        Option.None => vec.Vec::<u8>.new(),
+    };
+}
+
+fn index_key(key: &[u8], i: usize) -> vec.Vec<u8> {
+    let mut k = own(key);
+    k.push(91u8);
+    bytes_util.push_u64_dec(&mut k, i as u64);
+    k.push(93u8);
+    return k;
+}
+
+pub fn values(xs: &[Setting], key: &[u8]) -> vec.Vec<vec.Vec<u8>> {
+    let mut out = vec.Vec::<vec.Vec<u8>>.new();
+    loop {
+        let k = index_key(key, out.len());
+        match get(xs, k.as_slice()) {
+            Option.Some(i) => { out.push(own(xs[i].text.as_slice())); }
+            Option.None => { break; }
+        }
+    }
+    return out;
+}
+
+pub fn add_all(out: &mut vec.Vec<vec.Vec<u8>>, xs: &[vec.Vec<u8>]) {
+    for i in 0usize..xs.len() {
+        out.push(own(xs[i].as_slice()));
+    }
+}
+
+fn copy_list(xs: &vec.Vec<vec.Vec<u8>>) -> vec.Vec<vec.Vec<u8>> {
+    let mut out = vec.Vec::<vec.Vec<u8>>.new();
+    add_all(&mut out, xs.as_slice());
+    return out;
+}
+
+pub fn has_under(xs: &[Setting], prefix: &[u8]) -> bool {
+    for i in 0usize..xs.len() {
+        if bytes_util.bytes_starts_with(xs[i].key.as_slice(), prefix) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// ---- Reader for both formats ----
+
+view struct Reader {
+    s: &[u8],
+    pos: usize,
+    json: bool,
+}
+
+fn peek(r: &Reader) -> u8 {
+    return if r.pos < r.s.len() then r.s[r.pos] else 0u8;
+}
+
+// Blanks and comments; the ends of lines too with `lines`
+fn skip(r: &mut Reader, lines: bool) {
+    while r.pos < r.s.len() {
+        let c: u8 = r.s[r.pos];
+        if c == 32u8 || c == 9u8 || (lines && (c == 10u8 || c == 13u8)) {
+            r.pos = r.pos + 1usize;
+        } else if c == 35u8 && !r.json {
+            while r.pos < r.s.len() && r.s[r.pos] != 10u8 {
+                r.pos = r.pos + 1usize;
+            }
+        } else {
+            return;
+        }
+    }
+}
+
+fn read_string(r: &mut Reader) -> Option<vec.Vec<u8>> {
+    let q: u8 = peek(r);
+    let mut out = vec.Vec::<u8>.new();
+    let mut n: usize = 1usize;
+    if !r.json && r.pos + 2usize < r.s.len() && r.s[r.pos + 1usize] == q && r.s[r.pos + 2usize] == q {
+        n = 3usize;
+    }
+    r.pos = r.pos + n;
+    if n == 3usize && peek(r) == 10u8 {
+        r.pos = r.pos + 1usize;
+    }
+    while r.pos < r.s.len() {
+        let c: u8 = r.s[r.pos];
+        if c == q && (n == 1usize || (r.pos + 2usize < r.s.len() && r.s[r.pos + 1usize] == q && r.s[r.pos + 2usize] == q)) {
+            r.pos = r.pos + n;
+            return Option.Some(out);
+        }
+        if c == 10u8 && n == 1usize {
+            return Option.None;
+        }
+        r.pos = r.pos + 1usize;
+        if c != 92u8 || q == 39u8 {
+            out.push(c);
+            continue;
+        }
+        let e: u8 = peek(r);
+        r.pos = r.pos + 1usize;
+        if e == 110u8 {
+            out.push(10u8);
+        } else if e == 116u8 {
+            out.push(9u8);
+        } else if e == 114u8 {
+            out.push(13u8);
+        } else if e == 98u8 {
+            out.push(8u8);
+        } else if e == 102u8 {
+            out.push(12u8);
+        } else if e == 34u8 || e == 92u8 || e == 47u8 {
+            out.push(e);
+        } else if e == 117u8 || e == 85u8 {
+            let len: usize = if e == 117u8 then 4usize else 8usize;
+            let mut cp: u32 = 0u32;
+            for _ in 0usize..len {
+                let h: u8 = peek(r);
+                r.pos = r.pos + 1usize;
+                cp = (cp <<% 4u32) | (hex_digit(h)? as u32);
+            }
+            push_char(&mut out, cp);
+        } else {
+            return Option.None;
+        }
+    }
+    return Option.None;
+}
+
+pub fn hex_digit(c: u8) -> Option<u8> {
+    if c >= 48u8 && c <= 57u8 {
+        return Option.Some(c - 48u8);
+    }
+    if c >= 97u8 && c <= 102u8 {
+        return Option.Some(c - 87u8);
+    }
+    return if c >= 65u8 && c <= 70u8 then Option.Some(c - 55u8) else Option.None;
+}
+
+fn push_char(out: &mut vec.Vec<u8>, cp: u32) {
+    if cp < 0x80u32 {
+        out.push(cp as% u8);
+    } else if cp < 0x800u32 {
+        out.push((0xC0u32 | (cp >>% 6u32)) as% u8);
+        out.push((0x80u32 | (cp & 0x3Fu32)) as% u8);
+    } else if cp < 0x10000u32 {
+        out.push((0xE0u32 | (cp >>% 12u32)) as% u8);
+        out.push((0x80u32 | ((cp >>% 6u32) & 0x3Fu32)) as% u8);
+        out.push((0x80u32 | (cp & 0x3Fu32)) as% u8);
+    } else {
+        out.push((0xF0u32 | ((cp >>% 18u32) & 7u32)) as% u8);
+        out.push((0x80u32 | ((cp >>% 12u32) & 0x3Fu32)) as% u8);
+        out.push((0x80u32 | ((cp >>% 6u32) & 0x3Fu32)) as% u8);
+        out.push((0x80u32 | (cp & 0x3Fu32)) as% u8);
+    }
+}
+
+fn is_word_byte(c: u8) -> bool {
+    return (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 95u8 || c == 45u8;
+}
+
+// `a.b."c d"`, joined with points
+fn read_key(r: &mut Reader) -> Option<vec.Vec<u8>> {
+    let mut out = vec.Vec::<u8>.new();
+    loop {
+        skip(r, false);
+        let c: u8 = peek(r);
+        if c == 34u8 || c == 39u8 {
+            out.extend_from_slice(read_string(r)?.as_slice());
+        } else {
+            let start: usize = r.pos;
+            while is_word_byte(peek(r)) {
+                r.pos = r.pos + 1usize;
+            }
+            if r.pos == start {
+                return Option.None;
+            }
+            out.extend_from_slice(&r.s[start..r.pos]);
+        }
+        skip(r, false);
+        if r.json || peek(r) != 46u8 {
+            return Option.Some(out);
+        }
+        r.pos = r.pos + 1usize;
+        out.push(46u8);
+    }
+}
+
+pub fn under(key: &[u8], part: &[u8]) -> vec.Vec<u8> {
+    return if key.len() == 0usize then own(part) else cat(&[key, b".", part]);
+}
+
+rec fn read_value(r: &mut Reader, key: &[u8], out: &mut vec.Vec<Setting>, depth: u32) -> Option<()> {
+    if depth > 64u32 {
+        return Option.None;
+    }
+    let json: bool = r.json;
+    skip(r, json);
+    let c: u8 = peek(r);
+    if c == 34u8 || (c == 39u8 && !r.json) {
+        let t = read_string(r)?;
+        out.push(Setting.{ key: own(key), kind: V_STRING, text: t });
+        return Option.Some(());
+    }
+    if c == 91u8 {
+        r.pos = r.pos + 1usize;
+        let mut n: usize = 0usize;
+        loop {
+            skip(r, true);
+            if peek(r) == 93u8 {
+                r.pos = r.pos + 1usize;
+                return Option.Some(());
+            }
+            let k = index_key(key, n);
+            read_value(r, k.as_slice(), out, depth + 1u32)?;
+            n = n + 1usize;
+            skip(r, true);
+            if peek(r) == 44u8 {
+                r.pos = r.pos + 1usize;
+            } else if peek(r) != 93u8 {
+                return Option.None;
+            }
+        }
+    }
+    if c == 123u8 {
+        r.pos = r.pos + 1usize;
+        loop {
+            skip(r, true);
+            if peek(r) == 125u8 {
+                r.pos = r.pos + 1usize;
+                return Option.Some(());
+            }
+            let part = read_key(r)?;
+            if peek(r) != (if r.json then 58u8 else 61u8) {
+                return Option.None;
+            }
+            r.pos = r.pos + 1usize;
+            let k = under(key, part.as_slice());
+            read_value(r, k.as_slice(), out, depth + 1u32)?;
+            skip(r, true);
+            if peek(r) == 44u8 {
+                r.pos = r.pos + 1usize;
+            } else if peek(r) != 125u8 {
+                return Option.None;
+            }
+        }
+    }
+    let start: usize = r.pos;
+    while is_word_byte(peek(r)) || peek(r) == 46u8 || peek(r) == 43u8 || peek(r) == 58u8 {
+        r.pos = r.pos + 1usize;
+    }
+    if r.pos == start {
+        return Option.None;
+    }
+    out.push(Setting.{ key: own(key), kind: V_WORD, text: own(&r.s[start..r.pos]) });
+    return Option.Some(());
+}
+
+pub fn read_json(s: &[u8]) -> Option<vec.Vec<Setting>> {
+    let mut r = Reader.{ s: s, pos: 0usize, json: true };
+    let mut out = vec.Vec::<Setting>.new();
+    read_value(&mut r, b"", &mut out, 0u32)?;
+    return Option.Some(out);
+}
+
+fn line_of(s: &[u8], pos: usize) -> u32 {
+    let mut n: u32 = 1u32;
+    for i in 0usize..s.len() {
+        if i >= pos {
+            break;
+        }
+        if s[i] == 10u8 {
+            n = n + 1u32;
+        }
+    }
+    return n;
+}
+
+// The settings, or the line that is not understood
+pub fn read_toml(s: &[u8]) -> Result<vec.Vec<Setting>, u32> {
+    let mut r = Reader.{ s: s, pos: 0usize, json: false };
+    let mut out = vec.Vec::<Setting>.new();
+    // How often each `[[table]]` came
+    let mut tables = vec.Vec::<(vec.Vec<u8>, usize)>.new();
+    let mut table = vec.Vec::<u8>.new();
+    loop {
+        skip(&mut r, true);
+        if r.pos >= s.len() {
+            return Result.Ok(out);
+        }
+        let at: usize = r.pos;
+        if peek(&r) == 91u8 {
+            let many: bool = r.pos + 1usize < s.len() && s[r.pos + 1usize] == 91u8;
+            r.pos = r.pos + (if many then 2usize else 1usize);
+            let Option.Some(k) = read_key(&mut r) else {
+                return Result.Err(line_of(s, at));
+            };
+            for _ in 0usize..(if many then 2usize else 1usize) {
+                if peek(&r) != 93u8 {
+                    return Result.Err(line_of(s, at));
+                }
+                r.pos = r.pos + 1usize;
+            }
+            if many {
+                let mut n: usize = 0usize;
+                let mut known: bool = false;
+                for i in 0usize..tables.len() {
+                    if eq(tables[i].0.as_slice(), k.as_slice()) {
+                        tables[i].1 = tables[i].1 + 1usize;
+                        n = tables[i].1;
+                        known = true;
+                    }
+                }
+                table = index_key(k.as_slice(), n);
+                out.push(Setting.{ key: own(table.as_slice()), kind: V_WORD, text: vec.Vec::<u8>.new() });
+                if !known {
+                    tables.push((k, 0usize));
+                }
+            } else {
+                // `[lean_lib.x]` below `[[lean_lib]]` belongs to the last one
+                table = k;
+                for i in 0usize..tables.len() {
+                    let head = cat(&[tables[i].0.as_slice(), b"."]);
+                    if bytes_util.bytes_starts_with(table.as_slice(), head.as_slice()) {
+                        let mut t = index_key(tables[i].0.as_slice(), tables[i].1);
+                        t.extend_from_slice(&table.as_slice()[tables[i].0.len()..table.len()]);
+                        table = t;
+                        break;
+                    }
+                }
+            }
+        } else {
+            let Option.Some(k) = read_key(&mut r) else {
+                return Result.Err(line_of(s, at));
+            };
+            if peek(&r) != 61u8 {
+                return Result.Err(line_of(s, at));
+            }
+            r.pos = r.pos + 1usize;
+            let full = under(table.as_slice(), k.as_slice());
+            if read_value(&mut r, full.as_slice(), &mut out, 0u32).is_none() {
+                return Result.Err(line_of(s, at));
+            }
+        }
+        skip(&mut r, false);
+        if r.pos < s.len() && peek(&r) != 10u8 && peek(&r) != 13u8 {
+            return Result.Err(line_of(s, at));
+        }
+    }
+}
+
+// ---- Paths ----
+
+pub fn is_file(p: &[u8]) -> bool {
+    return match io.metadata_bytes(p) {
+        Result.Ok(m) => m.kind.is_file(),
+        Result.Err(_) => false,
+    };
+}
+
+pub fn is_dir(p: &[u8]) -> bool {
+    return match io.metadata_bytes(p) {
+        Result.Ok(m) => m.kind.is_dir(),
+        Result.Err(_) => false,
+    };
+}
+
+// The absolute path without links
+pub fn real_path(p: &[u8]) -> vec.Vec<u8> {
+    let mut whole = own(p);
+    if !path.is_absolute_bytes(p) {
+        let mut cwd = vec.Vec::<u8>.new();
+        match io.read_link_bytes(b"/proc/self/cwd") {
+            Result.Ok(Option.Some(c)) => { cwd = c; }
+            _ => {
+                match env.var("PWD") {
+                    Option.Some(w) => { cwd = own(w.as_bytes()); }
+                    Option.None => {}
+                }
+            }
+        }
+        whole = path.join_bytes(cwd.as_slice(), p);
+    }
+    // The parts that are left, the next one last
+    let mut left = vec.Vec::<vec.Vec<u8>>.new();
+    push_parts(whole.as_slice(), &mut left);
+    let mut done = vec.Vec::<u8>.new();
+    let mut links: u32 = 0u32;
+    loop {
+        let Option.Some(part) = left.pop() else {
+            break;
+        };
+        if eq(part.as_slice(), b".") {
+            continue;
+        }
+        if eq(part.as_slice(), b"..") {
+            while done.len() > 0usize {
+                if done.pop().unwrap_or(47u8) == 47u8 {
+                    break;
+                }
+            }
+            continue;
+        }
+        let next = cat(&[done.as_slice(), b"/", part.as_slice()]);
+        match io.read_link_bytes(next.as_slice()) {
+            Result.Ok(Option.Some(target)) => {
+                links = links + 1u32;
+                if links > 40u32 {
+                    return whole;
+                }
+                if path.is_absolute_bytes(target.as_slice()) {
+                    done.clear();
+                }
+                push_parts(target.as_slice(), &mut left);
+            }
+            _ => { done = next; }
+        }
+    }
+    return if done.len() == 0usize then own(b"/") else done;
+}
+
+fn push_parts(p: &[u8], left: &mut vec.Vec<vec.Vec<u8>>) {
+    let mut end: usize = p.len();
+    let mut i: usize = p.len();
+    while i > 0usize {
+        i = i - 1usize;
+        if p[i] == 47u8 {
+            if end > i + 1usize {
+                left.push(own(&p[i + 1usize..end]));
+            }
+            end = i;
+        }
+    }
+    if end > 0usize {
+        left.push(own(&p[0usize..end]));
+    }
+}
+
+// ---- Packages ----
+
+pub struct Lib {
+    pub name: vec.Vec<u8>,
+    // A program: its one root is the file with `main`
+    pub is_exe: bool,
+    pub roots: vec.Vec<vec.Vec<u8>>,
+    pub globs: vec.Vec<vec.Vec<u8>>,
+    pub src: vec.Vec<u8>,
+    // `-Dname=value`, in the order in which Lake hashes them
+    pub options: vec.Vec<vec.Vec<u8>>,
+    pub args: vec.Vec<vec.Vec<u8>>,
+    pub weak_args: vec.Vec<vec.Vec<u8>>,
+}
+
+pub struct Need {
+    pub name: vec.Vec<u8>,
+    pub dir: vec.Vec<u8>,
+    pub git: vec.Vec<u8>,
+    pub rev: vec.Vec<u8>,
+}
+
+pub struct Package {
+    // The name that others use for it, and its own one
+    pub name: vec.Vec<u8>,
+    pub id: vec.Vec<u8>,
+    pub dir: vec.Vec<u8>,
+    pub build: vec.Vec<u8>,
+    pub libs: vec.Vec<Lib>,
+    pub defaults: vec.Vec<vec.Vec<u8>>,
+    pub wanted: vec.Vec<Need>,
+}
+
+pub struct Workspace {
+    pub packages: vec.Vec<Package>,
+    pub warnings: vec.Vec<vec.Vec<u8>>,
+}
+
+// Settings that change what is built and that this program does not know how to follow
+fn refused(xs: &[Setting], at: &[u8]) -> Option<vec.Vec<u8>> {
+    let names: [&[u8]; 12] = [b"precompileModules", b"preferReleaseBuild", b"extraDepTargets", b"needs", b"plugins", b"dynlibs", b"buildType",
+        b"defaultFacets", b"leanLibDir", b"irDir", b"binDir", b"bootstrap"];
+    for i in 0usize..names.len() {
+        let k = under(at, names[i]);
+        let first = cat(&[k.as_slice(), b"[0]"]);
+        if get(xs, first.as_slice()).is_some() {
+            return Option.Some(k);
+        }
+        match get(xs, k.as_slice()) {
+            Option.Some(j) => {
+                let v: &[u8] = xs[j].text.as_slice();
+                if !eq(v, b"false") && !eq(v, b"release") {
+                    return Option.Some(k);
+                }
+            }
+            Option.None => {}
+        }
+    }
+    return Option.None;
+}
+
+// Lake's hash of a name with these parts
+pub fn name_hash(name: &[u8]) -> u64 {
+    let mut h: u64 = 1723u64;
+    let mut start: usize = 0usize;
+    for i in 0usize..name.len() + 1usize {
+        if i == name.len() || name[i] == 46u8 {
+            h = bytes_util.lean_mix_hash64(h, bytes_util.lean_string_hash64(&name[start..i]));
+            start = i + 1usize;
+        }
+    }
+    return h;
+}
+
+// Adds the options below `at`; later ones replace earlier ones. Lake keeps them by the hash of the name.
+fn add_options(xs: &[Setting], at: &[u8], out: &mut vec.Vec<(vec.Vec<u8>, vec.Vec<u8>)>) {
+    let head = cat(&[at, b"."]);
+    for i in 0usize..xs.len() {
+        if !bytes_util.bytes_starts_with(xs[i].key.as_slice(), head.as_slice()) {
+            continue;
+        }
+        let name = own(&xs[i].key.as_slice()[head.len()..xs[i].key.len()]);
+        let mut at_i: usize = 0usize;
+        while at_i < out.len() && name_hash(out[at_i].0.as_slice()) < name_hash(name.as_slice()) {
+            at_i = at_i + 1usize;
+        }
+        let v = own(xs[i].text.as_slice());
+        if at_i < out.len() && eq(out[at_i].0.as_slice(), name.as_slice()) {
+            out[at_i].1 = v;
+            continue;
+        }
+        out.push((name, v));
+        let mut j: usize = out.len() - 1usize;
+        while j > at_i {
+            out.swap(j, j - 1usize);
+            j = j - 1usize;
+        }
+    }
+}
+
+fn or_dot(p: vec.Vec<u8>) -> vec.Vec<u8> {
+    return if p.len() == 0usize then own(b".") else p;
+}
+
+// A package from its `lakefile.toml`. `known_as` is the name that others use for it.
+fn load_package(dir: &[u8], known_as: &[u8]) -> Result<Package, vec.Vec<u8>> {
+    let show: &[u8] = if known_as.len() > 0usize then known_as else b"[root]";
+    let lean_file = path.join_bytes(dir, b"lakefile.lean");
+    if is_file(lean_file.as_slice()) {
+        return Result.Err(cat(&[show, b": barline's lake reads `lakefile.toml` only; `lake translate-config toml` of Lean makes one from `",
+            lean_file.as_slice(), b"`"]));
+    }
+    let file = path.join_bytes(dir, b"lakefile.toml");
+    let Result.Ok(data) = io.read_file_bytes(file.as_slice()) else {
+        return Result.Err(cat(&[show, b": no configuration file with a supported extension:\n", lean_file.as_slice(), b"\n", file.as_slice()]));
+    };
+    let mut xs = vec.Vec::<Setting>.new();
+    match read_toml(data.as_slice()) {
+        Result.Ok(got) => { xs = got; }
+        Result.Err(line) => {
+            let mut m = cat(&[file.as_slice(), b":"]);
+            bytes_util.push_u32_dec(&mut m, line);
+            m.extend_from_slice(b": barline's lake does not understand this line");
+            return Result.Err(m);
+        }
+    }
+    let s: &[Setting] = xs.as_slice();
+    let name = value(s, b"name");
+    if name.len() == 0usize {
+        return Result.Err(cat(&[file.as_slice(), b": missing required key: name"]));
+    }
+    let mut bad = refused(s, b"");
+    let mut opts = vec.Vec::<(vec.Vec<u8>, vec.Vec<u8>)>.new();
+    add_options(s, b"leanOptions", &mut opts);
+    let src = path.join_bytes(dir, or_dot(value(s, b"srcDir")).as_slice());
+    let build_rel = value(s, b"buildDir");
+    let mut libs = vec.Vec::<Lib>.new();
+    let kinds: [&[u8]; 2] = [b"lean_lib", b"lean_exe"];
+    for k in 0usize..2usize {
+        let mut i: usize = 0usize;
+        loop {
+            let at = index_key(kinds[k], i);
+            if get(s, at.as_slice()).is_none() {
+                break;
+            }
+            i = i + 1usize;
+            if bad.is_none() {
+                bad = refused(s, at.as_slice());
+            }
+            let a: &[u8] = at.as_slice();
+            let nm = value(s, under(a, b"name").as_slice());
+            if nm.len() == 0usize {
+                return Result.Err(cat(&[file.as_slice(), b": ", a, b": missing required key: name"]));
+            }
+            let mut roots = values(s, under(a, b"roots").as_slice());
+            if k == 1usize {
+                let r = value(s, under(a, b"root").as_slice());
+                roots.clear();
+                roots.push(if r.len() > 0usize then r else own(nm.as_slice()));
+            } else if roots.len() == 0usize {
+                roots.push(own(nm.as_slice()));
+            }
+            let mut globs = values(s, under(a, b"globs").as_slice());
+            let one = value(s, under(a, b"globs").as_slice());
+            if one.len() > 0usize {
+                globs.push(one);
+            }
+            if globs.len() == 0usize {
+                for j in 0usize..roots.len() {
+                    globs.push(own(roots[j].as_slice()));
+                }
+            }
+            let mut mine = vec.Vec::<(vec.Vec<u8>, vec.Vec<u8>)>.new();
+            for j in 0usize..opts.len() {
+                mine.push((own(opts[j].0.as_slice()), own(opts[j].1.as_slice())));
+            }
+            add_options(s, under(a, b"leanOptions").as_slice(), &mut mine);
+            let mut options = vec.Vec::<vec.Vec<u8>>.new();
+            for j in 0usize..mine.len() {
+                options.push(cat(&[b"-D", mine[j].0.as_slice(), b"=", mine[j].1.as_slice()]));
+            }
+            let mut args = values(s, b"moreLeanArgs");
+            add_all(&mut args, values(s, under(a, b"moreLeanArgs").as_slice()).as_slice());
+            let mut weak = values(s, b"weakLeanArgs");
+            add_all(&mut weak, values(s, under(a, b"weakLeanArgs").as_slice()).as_slice());
+            libs.push(Lib.{
+                name: nm,
+                is_exe: k == 1usize,
+                roots: roots,
+                globs: globs,
+                src: path.normalize_bytes(path.join_bytes(src.as_slice(), or_dot(value(s, under(a, b"srcDir").as_slice())).as_slice()).as_slice()),
+                options: options,
+                args: args,
+                weak_args: weak,
+            });
+        }
+    }
+    match bad {
+        Option.Some(k) => { return Result.Err(cat(&[file.as_slice(), b": barline's lake does not support `", k.as_slice(), b"`"])); }
+        Option.None => {}
+    }
+    if has_under(s, b"extern_lib") || has_under(s, b"target") {
+        return Result.Err(cat(&[file.as_slice(), b": barline's lake builds `lean_lib` targets only"]));
+    }
+    let mut wanted = vec.Vec::<Need>.new();
+    loop {
+        let at = index_key(b"require", wanted.len());
+        if get(s, at.as_slice()).is_none() {
+            break;
+        }
+        let a: &[u8] = at.as_slice();
+        let mut git = value(s, under(a, b"git").as_slice());
+        if git.len() == 0usize {
+            git = value(s, under(a, b"git.url").as_slice());
+        }
+        wanted.push(Need.{
+            name: value(s, under(a, b"name").as_slice()),
+            dir: value(s, under(a, b"path").as_slice()),
+            git: git,
+            rev: value(s, under(a, b"rev").as_slice()),
+        });
+    }
+    return Result.Ok(Package.{
+        name: own(name.as_slice()),
+        id: name,
+        dir: own(dir),
+        build: path.normalize_bytes(path.join_bytes(dir, (if build_rel.len() > 0usize then build_rel.as_slice() else b".lake/build")).as_slice()),
+        libs: libs,
+        defaults: values(s, b"defaultTargets"),
+        wanted: wanted,
+    });
+}
+
+// The commit that a checkout is at, if it is one
+fn head_of(dir: &[u8]) -> Option<vec.Vec<u8>> {
+    let mut git = path.join_bytes(dir, b".git");
+    if is_file(git.as_slice()) {
+        // A worktree or submodule: `gitdir: <path>`
+        let link = io.read_file_bytes(git.as_slice()).ok()?;
+        let l: &[u8] = first_line(link.as_slice());
+        if !bytes_util.bytes_starts_with(l, b"gitdir: ") {
+            return Option.None;
+        }
+        git = path.join_bytes(dir, &l[8usize..l.len()]);
+    }
+    let head = io.read_file_bytes(path.join_bytes(git.as_slice(), b"HEAD").as_slice()).ok()?;
+    let h: &[u8] = first_line(head.as_slice());
+    if !bytes_util.bytes_starts_with(h, b"ref: ") {
+        return Option.Some(own(h));
+    }
+    let name: &[u8] = &h[5usize..h.len()];
+    match io.read_file_bytes(path.join_bytes(git.as_slice(), name).as_slice()) {
+        Result.Ok(r) => { return Option.Some(own(first_line(r.as_slice()))); }
+        Result.Err(_) => {}
+    }
+    let packed = io.read_file_bytes(path.join_bytes(git.as_slice(), b"packed-refs").as_slice()).ok()?;
+    let mut at: usize = 0usize;
+    while at < packed.len() {
+        let l: &[u8] = first_line(&packed.as_slice()[at..packed.len()]);
+        if l.len() > 41usize && eq(&l[41usize..l.len()], name) {
+            return Option.Some(own(&l[0usize..40usize]));
+        }
+        at = at + l.len() + 1usize;
+    }
+    return Option.None;
+}
+
+fn first_line(s: &[u8]) -> &[u8] from s {
+    return &s[0usize..find_byte(s, 10u8).unwrap_or(s.len())];
+}
+
+// The package in `dir` and all that it needs, in Lake's order: the dependencies of a package from the last to the first,
+// then those of the next package. Nothing is fetched: a dependency is there, or this is an error.
+pub fn load(dir_in: &[u8]) -> Result<Workspace, vec.Vec<u8>> {
+    if !is_dir(dir_in) {
+        return Result.Err(cat(&[b"workspace directory not found: ", dir_in]));
+    }
+    let dir = real_path(dir_in);
+    let mut ws = Workspace.{ packages: vec.Vec::<Package>.new(), warnings: vec.Vec::<vec.Vec<u8>>.new() };
+    ws.packages.push(load_package(dir.as_slice(), b"")?);
+    let manifest_file = path.join_bytes(dir.as_slice(), b"lake-manifest.json");
+    let mut manifest = vec.Vec::<Setting>.new();
+    let mut has_manifest: bool = false;
+    match io.read_file_bytes(manifest_file.as_slice()) {
+        Result.Ok(data) => {
+            has_manifest = true;
+            let Option.Some(m) = read_json(data.as_slice()) else {
+                return Result.Err(cat(&[manifest_file.as_slice(), b": invalid JSON"]));
+            };
+            manifest = m;
+        }
+        Result.Err(_) => {}
+    }
+    let pkgs_dir = value(manifest.as_slice(), b"packagesDir");
+    let mut i: usize = 0usize;
+    while i < ws.packages.len() {
+        let mut k: usize = ws.packages[i].wanted.len();
+        while k > 0usize {
+            k = k - 1usize;
+            let name = own(ws.packages[i].wanted[k].name.as_slice());
+            let mut known: bool = false;
+            for j in 0usize..ws.packages.len() {
+                known = known || (j > 0usize && eq(ws.packages[j].name.as_slice(), name.as_slice()));
+            }
+            if known {
+                continue;
+            }
+            let at = locate(&mut ws, i, k, dir.as_slice(), manifest.as_slice(), has_manifest, pkgs_dir.as_slice())?;
+            let mut p = load_package(at.as_slice(), name.as_slice())?;
+            p.name = name;
+            ws.packages.push(p);
+        }
+        i = i + 1usize;
+    }
+    return Result.Ok(ws);
+}
+
+// The directory of the `k`th dependency of package `i`
+fn locate(ws: &mut Workspace, i: usize, k: usize, dir: &[u8], manifest: &[Setting], has_manifest: bool, pkgs_dir: &[u8]) -> Result<vec.Vec<u8>, vec.Vec<u8>> {
+    let name = own(ws.packages[i].wanted[k].name.as_slice());
+    let nm: &[u8] = name.as_slice();
+    if !has_manifest {
+        if ws.packages[i].wanted[k].dir.len() == 0usize {
+            return Result.Err(cat(&[nm, b": there is no `lake-manifest.json`, and barline's lake does not fetch packages; run `lake update` of Lean once"]));
+        }
+        let p = real_path(path.join_bytes(ws.packages[i].dir.as_slice(), ws.packages[i].wanted[k].dir.as_slice()).as_slice());
+        if !is_dir(p.as_slice()) {
+            return Result.Err(cat(&[nm, b": package directory not found: ", p.as_slice()]));
+        }
+        return Result.Ok(p);
+    }
+    let mut e: usize = 0usize;
+    loop {
+        let at = cat(&[index_key(b"packages", e).as_slice(), b"."]);
+        if !has_under(manifest, at.as_slice()) {
+            if i == 0usize {
+                return Result.Err(cat(&[b"dependency '", nm, b"' not in manifest; use `lake update ", nm, b"` to add it"]));
+            }
+            return Result.Err(cat(&[b"dependency '", nm, b"' of '", ws.packages[i].name.as_slice(),
+                b"' not in manifest; this suggests that the manifest is corrupt; use `lake update` to generate a new, complete file (warning: this will update ALL workspace dependencies)"]));
+        }
+        if eq(value(manifest, cat(&[at.as_slice(), b"name"]).as_slice()).as_slice(), nm) {
+            break;
+        }
+        e = e + 1usize;
+    }
+    let base = index_key(b"packages", e);
+    let b: &[u8] = base.as_slice();
+    let kind = value(manifest, under(b, b"type").as_slice());
+    let is_git: bool = ws.packages[i].wanted[k].git.len() > 0usize;
+    if i == 0usize {
+        let mut what: &[u8] = b"";
+        if eq(kind.as_slice(), b"git") != is_git {
+            what = b"source kind (git/path)";
+        } else if is_git && !eq(value(manifest, under(b, b"url").as_slice()).as_slice(), ws.packages[i].wanted[k].git.as_slice()) {
+            what = b"git url";
+        } else if is_git && !eq(value(manifest, under(b, b"inputRev").as_slice()).as_slice(), rev_text(ws.packages[i].wanted[k].rev.as_slice())) {
+            what = b"git revision";
+        }
+        if what.len() > 0usize {
+            ws.warnings.push(cat(&[b"manifest out of date: ", what, b" of dependency '", nm, b"' changed; use `lake update ", nm, b"` to update it"]));
+        }
+    }
+    if eq(kind.as_slice(), b"path") {
+        let p = real_path(path.join_bytes(dir, value(manifest, under(b, b"dir").as_slice()).as_slice()).as_slice());
+        if !is_dir(p.as_slice()) {
+            return Result.Err(cat(&[nm, b": package directory not found: ", p.as_slice()]));
+        }
+        return Result.Ok(p);
+    }
+    if !eq(kind.as_slice(), b"git") {
+        return Result.Err(cat(&[nm, b": barline's lake does not know the source kind '", kind.as_slice(), b"' in the manifest"]));
+    }
+    let rel: &[u8] = if pkgs_dir.len() > 0usize then pkgs_dir else b".lake/packages";
+    let checkout = path.join_bytes(path.join_bytes(dir, rel).as_slice(), nm);
+    let rev = value(manifest, under(b, b"rev").as_slice());
+    if !is_dir(checkout.as_slice()) {
+        return Result.Err(cat(&[nm, b": barline's lake does not fetch packages, and there is no checkout of revision '", rev.as_slice(), b"' in\n  ",
+            checkout.as_slice(), b"\nfrom\n  ", value(manifest, under(b, b"url").as_slice()).as_slice()]));
+    }
+    match head_of(checkout.as_slice()) {
+        Option.Some(h) => {
+            if !eq(h.as_slice(), rev.as_slice()) {
+                return Result.Err(cat(&[nm, b": the checkout in\n  ", checkout.as_slice(), b"\nis at revision '", h.as_slice(),
+                    b"', the manifest wants '", rev.as_slice(), b"'; barline's lake does not run git"]));
+            }
+        }
+        Option.None => {
+            ws.warnings.push(cat(&[nm, b": no git checkout, so its revision is not known:\n  ", checkout.as_slice()]));
+        }
+    }
+    let sub = value(manifest, under(b, b"subDir").as_slice());
+    let sub_dir = if eq(sub.as_slice(), b"null") then own(b".") else or_dot(sub);
+    let p = path.join_bytes(checkout.as_slice(), sub_dir.as_slice());
+    if !is_dir(p.as_slice()) {
+        return Result.Err(cat(&[nm, b": package directory not found: ", p.as_slice()]));
+    }
+    return Result.Ok(real_path(p.as_slice()));
+}
+
+pub fn copy_workspace(ws: &Workspace) -> Workspace {
+    let mut out = Workspace.{ packages: vec.Vec::<Package>.new(), warnings: vec.Vec::<vec.Vec<u8>>.new() };
+    for i in 0usize..ws.packages.len() {
+        let p: &Package = &ws.packages[i];
+        let mut libs = vec.Vec::<Lib>.new();
+        for j in 0usize..p.libs.len() {
+            let l: &Lib = &p.libs[j];
+            libs.push(Lib.{
+                name: own(l.name.as_slice()),
+                is_exe: l.is_exe,
+                roots: copy_list(&l.roots),
+                globs: copy_list(&l.globs),
+                src: own(l.src.as_slice()),
+                options: copy_list(&l.options),
+                args: copy_list(&l.args),
+                weak_args: copy_list(&l.weak_args),
+            });
+        }
+        out.packages.push(Package.{
+            name: own(p.name.as_slice()),
+            id: own(p.id.as_slice()),
+            dir: own(p.dir.as_slice()),
+            build: own(p.build.as_slice()),
+            libs: libs,
+            defaults: copy_list(&p.defaults),
+            wanted: vec.Vec::<Need>.new(),
+        });
+    }
+    return out;
+}
+
+// The manifest writes `null` for a dependency without `rev`
+fn rev_text(rev: &[u8]) -> &[u8] from rev {
+    return if rev.len() == 0usize then b"null" else rev;
+}

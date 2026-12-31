@@ -1,0 +1,39 @@
+// Pure-core Lean 4.37.1 BinderInfo hashing and classification.
+// Matches uint8_t ABI by masking to the low 8 bits.
+
+pub fn binder_info_hash(bi: u32) -> u64 without(trap) {
+    let b: u32 = bi & 255u32;
+    if b == 0u32 {
+        return 947u64;
+    }
+    if b == 1u32 {
+        return 1019u64;
+    }
+    if b == 2u32 {
+        return 1087u64;
+    }
+    return 1153u64;
+}
+
+pub fn binder_is_explicit(bi: u32) -> u32 without(trap) {
+    let b: u32 = bi & 255u32;
+    if b == 1u32 || b == 2u32 || b == 3u32 {
+        return 0u32;
+    }
+    return 1u32;
+}
+
+pub fn binder_is_implicit(bi: u32) -> u32 without(trap) {
+    let b: u32 = bi & 255u32;
+    return (b == 1u32).select(1u32, 0u32);
+}
+
+pub fn binder_is_strict_implicit(bi: u32) -> u32 without(trap) {
+    let b: u32 = bi & 255u32;
+    return (b == 2u32).select(1u32, 0u32);
+}
+
+pub fn binder_is_inst_implicit(bi: u32) -> u32 without(trap) {
+    let b: u32 = bi & 255u32;
+    return (b == 3u32).select(1u32, 0u32);
+}

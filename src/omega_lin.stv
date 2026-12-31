@@ -1,0 +1,2930 @@
+// `omega`: linear arithmetic over `Nat`, `Int` and `Fin n`, with `/` and `%` by literals, and a
+// proof term for the kernel. Numbers have any size, so the arithmetic never overflows.
+
+import std.mem;
+import std.vec;
+import arena_ast;
+import olean_io;
+import lkernel;
+import bignat;
+import bytes_util;
+
+const KERNEL_DEPTH: u32 = 0u32;
+
+// ---------------------------------------------------------------------------
+// Overflow-free signed BigInt built on bignat.BigNat
+// Invariant: if mag is zero, neg is always false.
+// ---------------------------------------------------------------------------
+
+struct BigInt {
+    neg: bool,
+    mag: bignat.BigNat,
+}
+
+fn bi_zero() -> BigInt {
+    return BigInt.{ neg: false, mag: bignat.bn_zero() };
+}
+
+fn bi_one() -> BigInt {
+    return BigInt.{ neg: false, mag: bignat.bn_from_u64(1u64) };
+}
+
+fn bi_neg_one() -> BigInt {
+    return BigInt.{ neg: true, mag: bignat.bn_from_u64(1u64) };
+}
+
+fn bi_from_bn(neg: bool, mag: bignat.BigNat) -> BigInt {
+    let mut m = mag;
+    bignat.bn_norm(&mut m);
+    if bignat.bn_is_zero(&m) {
+        return BigInt.{ neg: false, mag: m };
+    }
+    return BigInt.{ neg: neg, mag: m };
+}
+
+fn bi_from_u64(v: u64) -> BigInt {
+    if v == 0u64 {
+        return bi_zero();
+    }
+    return BigInt.{ neg: false, mag: bignat.bn_from_u64(v) };
+}
+
+fn bi_from_i64(v: i64) -> BigInt {
+    if v == 0i64 {
+        return bi_zero();
+    }
+    if v > 0i64 {
+        return BigInt.{ neg: false, mag: bignat.bn_from_u64(v as% u64) };
+    }
+    // Avoid overflow on i64::MIN by wrapping negation as u64.
+    let uv: u64 = 0u64 -% (v as% u64);
+    return BigInt.{ neg: true, mag: bignat.bn_from_u64(uv) };
+}
+
+fn bi_clone(a: &BigInt) -> BigInt {
+    return BigInt.{ neg: a.neg, mag: bignat.bn_clone(&a.mag) };
+}
+
+fn bi_is_zero(a: &BigInt) -> bool {
+    return bignat.bn_is_zero(&a.mag);
+}
+
+fn bi_is_pos(a: &BigInt) -> bool {
+    return !a.neg && !bignat.bn_is_zero(&a.mag);
+}
+
+fn bi_is_neg(a: &BigInt) -> bool {
+    return a.neg && !bignat.bn_is_zero(&a.mag);
+}
+
+fn bi_neg(a: &BigInt) -> BigInt {
+    if bignat.bn_is_zero(&a.mag) {
+        return bi_zero();
+    }
+    return BigInt.{ neg: !a.neg, mag: bignat.bn_clone(&a.mag) };
+}
+
+fn bi_abs(a: &BigInt) -> BigInt {
+    return BigInt.{ neg: false, mag: bignat.bn_clone(&a.mag) };
+}
+
+fn bi_cmp(a: &BigInt, b: &BigInt) -> i32 {
+    if a.neg && !b.neg {
+        return -1i32;
+    }
+    if !a.neg && b.neg {
+        return 1i32;
+    }
+    let c: i32 = bignat.bn_cmp(&a.mag, &b.mag);
+    if a.neg {
+        return 0i32 - c;
+    }
+    return c;
+}
+
+fn bi_eq(a: &BigInt, b: &BigInt) -> bool {
+    return a.neg == b.neg && bignat.bn_eq(&a.mag, &b.mag);
+}
+
+fn bi_add(a: &BigInt, b: &BigInt) -> BigInt {
+    if bi_is_zero(a) {
+        return bi_clone(b);
+    }
+    if bi_is_zero(b) {
+        return bi_clone(a);
+    }
+    if a.neg == b.neg {
+        return bi_from_bn(a.neg, bignat.bn_add(&a.mag, &b.mag));
+    }
+    let c: i32 = bignat.bn_cmp(&a.mag, &b.mag);
+    if c == 0i32 {
+        return bi_zero();
+    }
+    if c > 0i32 {
+        return bi_from_bn(a.neg, bignat.bn_sub_sat(&a.mag, &b.mag));
+    }
+    return bi_from_bn(b.neg, bignat.bn_sub_sat(&b.mag, &a.mag));
+}
+
+fn bi_sub(a: &BigInt, b: &BigInt) -> BigInt {
+    let nb = bi_neg(b);
+    return bi_add(a, &nb);
+}
+
+fn bi_mul(a: &BigInt, b: &BigInt) -> BigInt {
+    if bi_is_zero(a) || bi_is_zero(b) {
+        return bi_zero();
+    }
+    return bi_from_bn(a.neg != b.neg, bignat.bn_mul(&a.mag, &b.mag));
+}
+
+fn bi_gcd_mag(a: &BigInt, b: &BigInt) -> BigInt {
+    return bi_from_bn(false, bignat.bn_gcd(&a.mag, &b.mag));
+}
+
+// Euclidean division by positive divisor d > 0: a = d * q + r with 0 <= r < d.
+fn bi_div_rem_euclid(a: &BigInt, d: &BigInt) -> (BigInt, BigInt) {
+    let (q0, r0) = bignat.bn_div_rem(&a.mag, &d.mag);
+    if !a.neg {
+        return (bi_from_bn(false, q0), bi_from_bn(false, r0));
+    }
+    if bignat.bn_is_zero(&r0) {
+        return (bi_from_bn(true, q0), bi_zero());
+    }
+    let one = bignat.bn_from_u64(1u64);
+    let q1 = bignat.bn_add(&q0, &one);
+    let r1 = bignat.bn_sub_sat(&d.mag, &r0);
+    return (bi_from_bn(true, q1), bi_from_bn(false, r1));
+}
+
+fn bi_pow2(bits: u32) -> BigInt {
+    let one = bignat.bn_from_u64(1u64);
+    return bi_from_bn(false, bignat.bn_shl(&one, bits as usize));
+}
+
+fn bi_to_u64_opt(a: &BigInt) -> Option<u64> {
+    if a.neg {
+        return Option.None;
+    }
+    return bignat.bn_to_u64_opt(&a.mag);
+}
+
+// ---------------------------------------------------------------------------
+// Environment & kernel error save/restore helpers
+// ---------------------------------------------------------------------------
+
+struct SavedErr {
+    has_err: bool,
+    err_msg: vec.Vec<u8>,
+}
+
+fn save_err(env: &mut arena_ast.Env) -> SavedErr {
+    let h: bool = env.has_err;
+    let m = bytes_util.clone_bytes(env.err_msg.as_slice());
+    env.has_err = false;
+    env.err_msg.clear();
+    return SavedErr.{ has_err: h, err_msg: m };
+}
+
+fn restore_err(env: &mut arena_ast.Env, s: SavedErr) {
+    env.has_err = s.has_err;
+    env.err_msg = bytes_util.clone_bytes(s.err_msg.as_slice());
+}
+
+// While a script runs, the kernel remembers nothing about terms with local variables: their types
+// change when a metavariable gets its value. During one question nothing changes, and there it has to
+// remember, or comparing two terms takes exponential time. `forget_results` ends the question.
+fn remember_results(env: &mut arena_ast.Env) -> (bool, usize) {
+    let before: bool = env.kernel_cache_fvars;
+    env.kernel_cache_fvars = true;
+    return (before, env.cache_touched.len());
+}
+
+const CACHE_SLOTS: usize = 65536usize; // as in `arena_ast`: with more slots written, the list has not all
+
+fn forget_results(env: &mut arena_ast.Env, state: (bool, usize)) {
+    let (before, start) = state;
+    env.kernel_cache_fvars = before;
+    if before {
+        return;
+    }
+    if env.cache_touched.len() > CACHE_SLOTS {
+        arena_ast.env_clear_caches(env);
+        return;
+    }
+    for i in start..env.cache_touched.len() {
+        let at: usize = env.cache_touched[i] as usize;
+        let k1: u32 = env.whnf_cache_keys[at];
+        if k1 != arena_ast.NONE_ID && arena_ast.ex_has_fvar(env, k1) {
+            env.whnf_cache_keys[at] = arena_ast.NONE_ID;
+        }
+        let k2: u32 = env.infer_cache_keys[at];
+        if k2 != arena_ast.NONE_ID && arena_ast.ex_has_fvar(env, k2) {
+            env.infer_cache_keys[at] = arena_ast.NONE_ID;
+        }
+        let k3: u32 = env.infer_only_cache_keys[at];
+        if k3 != arena_ast.NONE_ID && arena_ast.ex_has_fvar(env, k3) {
+            env.infer_only_cache_keys[at] = arena_ast.NONE_ID;
+        }
+        let pair: u64 = env.defeq_cache_keys[at];
+        if pair != 0u64 && (arena_ast.ex_has_fvar(env, (pair >>% 32u64) as% u32) || arena_ast.ex_has_fvar(env, pair as% u32)) {
+            env.defeq_cache_keys[at] = 0u64;
+            env.defeq_cache_vals[at] = 0u8;
+        }
+    }
+}
+
+// The type of `e`, with every part of `e` checked
+fn infer_ty_full_opt(env: &mut arena_ast.Env, e: u32) -> Option<u32> {
+    let sv = save_err(env);
+    let st = remember_results(env);
+    let ty: u32 = lkernel.infer_type(env, e, false, KERNEL_DEPTH);
+    forget_results(env, st);
+    let failed: bool = env.has_err;
+    restore_err(env, sv);
+    return if failed then Option.None else Option.Some(ty);
+}
+
+fn infer_ty_opt(env: &mut arena_ast.Env, e: u32) -> Option<u32> {
+    let sv = save_err(env);
+    let st = remember_results(env);
+    let ty: u32 = lkernel.infer_type(env, e, true, KERNEL_DEPTH);
+    forget_results(env, st);
+    let failed: bool = env.has_err;
+    restore_err(env, sv);
+    if failed {
+        return Option.None;
+    }
+    return Option.Some(ty);
+}
+
+fn whnf_safe(env: &mut arena_ast.Env, e: u32) -> u32 {
+    let sv = save_err(env);
+    let st = remember_results(env);
+    let w: u32 = lkernel.whnf(env, e, KERNEL_DEPTH);
+    forget_results(env, st);
+    let failed: bool = env.has_err;
+    restore_err(env, sv);
+    if failed {
+        return e;
+    }
+    return w;
+}
+
+fn def_eq_safe(env: &mut arena_ast.Env, a: u32, b: u32) -> bool {
+    if a == b {
+        return true;
+    }
+    let sv = save_err(env);
+    let st = remember_results(env);
+    let eq: bool = lkernel.is_def_eq(env, a, b, KERNEL_DEPTH);
+    forget_results(env, st);
+    let failed: bool = env.has_err;
+    restore_err(env, sv);
+    return !failed && eq;
+}
+
+fn infer_sort_lv_opt(env: &mut arena_ast.Env, ty: u32) -> Option<u32> {
+    let Option.Some(st) = infer_ty_opt(env, ty) else {
+        return Option.None;
+    };
+    let w: u32 = whnf_safe(env, st);
+    if arena_ast.node(env, w).kind != arena_ast.EK_SORT {
+        return Option.None;
+    }
+    return Option.Some(arena_ast.node(env, w).a);
+}
+
+fn is_prop_safe(env: &mut arena_ast.Env, ty: u32) -> bool {
+    let Option.Some(lv) = infer_sort_lv_opt(env, ty) else {
+        return false;
+    };
+    return arena_ast.lv_is_zero(env, lv);
+}
+
+fn name_eq_str(env: &arena_ast.Env, name_id: u32, target: &[u8]) -> bool {
+    let s = arena_ast.name_to_string(env, name_id);
+    return bytes_util.bytes_eq(s.as_slice(), target);
+}
+
+fn mk_app2(env: &mut arena_ast.Env, f: u32, a: u32, b: u32) -> u32 {
+    let fa: u32 = arena_ast.ex_app(env, f, a);
+    return arena_ast.ex_app(env, fa, b);
+}
+
+fn mk_app3(env: &mut arena_ast.Env, f: u32, a: u32, b: u32, c: u32) -> u32 {
+    let fab: u32 = mk_app2(env, f, a, b);
+    return arena_ast.ex_app(env, fab, c);
+}
+
+fn mk_app4(env: &mut arena_ast.Env, f: u32, a: u32, b: u32, c: u32, d: u32) -> u32 {
+    let fabc: u32 = mk_app3(env, f, a, b, c);
+    return arena_ast.ex_app(env, fabc, d);
+}
+
+fn mk_false_elim(env: &mut arena_ast.Env, goal_ty: u32, h_false: u32) -> Option<u32> {
+    let Option.Some(lv) = infer_sort_lv_opt(env, goal_ty) else {
+        return Option.None;
+    };
+    let c: u32 = cst1(env, b"False.elim", lv);
+    return Option.Some(mk_app2(env, c, goal_ty, h_false));
+}
+
+// ---------------------------------------------------------------------------
+// The algorithm is the one of Lean's `omega` (Lean/Elab/Tactic/Omega): the same facts are read from
+// the hypotheses, the same terms are atoms, equalities are solved exactly, inequalities by
+// Fourier-Motzkin with rounding, then disjunctions are split. The proof goes through the
+// certificates of `Int.Internal.Linear`, which the kernel evaluates fast.
+// ---------------------------------------------------------------------------
+
+const NOJ: usize = 0xFFFFFFFFusize;
+// More constraints than this at one time: give up instead of filling the memory
+const MAX_CONSTRAINTS: usize = 6000usize;
+const MAX_CASE_SPLITS: u32 = 4096u32;
+// Steps for one comparison of two atoms that differ in an instance
+const ATOM_BUDGET: u64 = 2000u64;
+
+const OP_NONE: u32 = 0u32;
+const OP_ADD: u32 = 1u32;
+const OP_SUB: u32 = 2u32;
+const OP_MUL: u32 = 3u32;
+const OP_DIV: u32 = 4u32;
+const OP_MOD: u32 = 5u32;
+const OP_NEG: u32 = 6u32;
+const OP_POW: u32 = 7u32;
+const OP_SUCC: u32 = 8u32;
+const OP_ZERO: u32 = 9u32;
+const OP_OFNAT: u32 = 10u32;
+const OP_CAST: u32 = 11u32;
+const OP_INT_OFNAT: u32 = 12u32;
+const OP_NEGSUCC: u32 = 13u32;
+const OP_TONAT: u32 = 14u32;
+const OP_NATABS: u32 = 15u32;
+const OP_MIN: u32 = 16u32;
+const OP_MAX: u32 = 17u32;
+const OP_SHL: u32 = 18u32;
+const OP_SHR: u32 = 19u32;
+const OP_FIN_VAL: u32 = 20u32;
+const OP_BV_TONAT: u32 = 21u32;
+const OP_PROJ: u32 = 22u32;
+const OP_ITE: u32 = 23u32;
+const OP_EQ: u32 = 30u32;
+const OP_NE: u32 = 31u32;
+const OP_LE: u32 = 32u32;
+const OP_LT: u32 = 33u32;
+const OP_GE: u32 = 34u32;
+const OP_GT: u32 = 35u32;
+const OP_NAT_LE: u32 = 36u32;
+const OP_NAT_LT: u32 = 37u32;
+const OP_INT_LE: u32 = 38u32;
+const OP_INT_LT: u32 = 39u32;
+const OP_DVD: u32 = 40u32;
+const OP_NOT: u32 = 41u32;
+const OP_AND: u32 = 42u32;
+const OP_OR: u32 = 43u32;
+const OP_IFF: u32 = 44u32;
+const OP_EXISTS: u32 = 45u32;
+const OP_SUBTYPE: u32 = 46u32;
+const OP_FALSE: u32 = 47u32;
+const OP_NAT: u32 = 50u32;
+const OP_INT: u32 = 51u32;
+const OP_FIN: u32 = 52u32;
+
+// One `k * x_v`
+struct Mono {
+    v: u32,
+    k: BigInt,
+}
+
+// A linear form, highest variable first, no coefficient zero
+struct Pol {
+    ms: vec.Vec<Mono>,
+    c: BigInt,
+}
+
+// What an `Int` term `e` is as a linear form: `rx` is it as an `Int.Internal.Linear.Expr`, `ie` the
+// term that `rx` stands for, `pf` a proof of `lhs = ie` where `lhs` is `e` up to computation
+// (`NONE_ID`: `ie` is `e` up to computation)
+struct Lin {
+    p: Pol,
+    rx: u32,
+    lhs: u32,
+    ie: u32,
+    pf: u32,
+}
+
+struct Atom {
+    e: u32,
+    on: bool,
+    // The case hypothesis that the atom speaks of
+    of_case: u32,
+}
+
+const JN_FACT: u32 = 0u32;  // `pf : lhs <= rhs` or `lhs = rhs`
+const JN_DIV: u32 = 1u32;   // `a` divided by `ka`, the constant of an inequality rounded
+const JN_COMB: u32 = 2u32;  // `ka * a + kb * b`
+const JN_SUBST: u32 = 3u32; // the same for the equality `a`, solved for `v`, and the inequality `b`
+const JN_BOTH: u32 = 4u32;  // equality from the inequalities `a` and `b`
+const JN_LE: u32 = 5u32;    // inequality from the equality `a`, `kb` is 1 or -1
+const JN_FALSE: u32 = 6u32; // `pf : False`
+
+// Why `p <= 0` or `p = 0` holds
+struct Just {
+    op: u32,
+    is_eq: bool,
+    p: Pol,
+    a: usize,
+    b: usize,
+    ka: BigInt,
+    kb: BigInt,
+    v: u32,
+    lhs: u32,
+    rhs: u32,
+    pf: u32,
+    // The case hypotheses that it uses, one bit for each level
+    deps: u64,
+}
+
+// `lo <= ms <= hi`, the first coefficient of `ms` positive
+struct Con {
+    ms: vec.Vec<Mono>,
+    hash: u64,
+    lo: BigInt,
+    hi: BigInt,
+    lo_j: usize,
+    hi_j: usize,
+    eq_j: usize,
+}
+
+struct Cons {
+    cons: vec.Vec<Con>,
+    // Equalities solved so far, with their variable
+    elims: vec.Vec<(usize, u32)>,
+    clash: usize,
+}
+
+struct Prob {
+    cs: Cons,
+    // Disjunctions to split: type, proof, dependencies
+    ors: vec.Vec<(u32, u32, u64)>,
+    done: vec.Vec<u32>,
+}
+
+struct Om {
+    ops: vec.Vec<(u32, u32)>,
+    atoms: vec.Vec<Atom>,
+    lins: vec.Vec<Lin>,
+    seen: vec.Vec<(u32, usize)>,
+    justs: vec.Vec<Just>,
+    // Facts to look at, last first: type, proof, dependencies
+    facts: vec.Vec<(u32, u32, u64)>,
+    // The hypotheses of the open cases
+    cases: vec.Vec<u32>,
+    // The message about the case where the search ended
+    open: vec.Vec<u8>,
+    splits: u32,
+}
+
+// How the cases are refuted: a contradiction, or two subtrees under `Or.elim`
+struct Tree {
+    j: usize,
+    or_pf: u32,
+    left_ty: u32,
+    right_ty: u32,
+    left_h: u32,
+    right_h: u32,
+    left: usize,
+    right: usize,
+    deps: u64,
+}
+
+fn om_new(env: &mut arena_ast.Env) -> Om {
+    let names: [(&[u8], u32); 74] = [
+        (b"HAdd.hAdd", OP_ADD), (b"Add.add", OP_ADD), (b"Nat.add", OP_ADD), (b"Int.add", OP_ADD),
+        (b"HSub.hSub", OP_SUB), (b"Sub.sub", OP_SUB), (b"Nat.sub", OP_SUB), (b"Int.sub", OP_SUB),
+        (b"HMul.hMul", OP_MUL), (b"Mul.mul", OP_MUL), (b"Nat.mul", OP_MUL), (b"Int.mul", OP_MUL),
+        (b"HDiv.hDiv", OP_DIV), (b"Div.div", OP_DIV), (b"Nat.div", OP_DIV), (b"Int.ediv", OP_DIV),
+        (b"HMod.hMod", OP_MOD), (b"Mod.mod", OP_MOD), (b"Nat.mod", OP_MOD), (b"Int.emod", OP_MOD),
+        (b"Neg.neg", OP_NEG), (b"Int.neg", OP_NEG),
+        (b"HPow.hPow", OP_POW), (b"Pow.pow", OP_POW), (b"Nat.pow", OP_POW), (b"Int.pow", OP_POW),
+        (b"Nat.succ", OP_SUCC), (b"Nat.zero", OP_ZERO), (b"OfNat.ofNat", OP_OFNAT),
+        (b"Nat.cast", OP_CAST), (b"NatCast.natCast", OP_CAST), (b"IntCast.intCast", OP_NONE),
+        (b"Int.ofNat", OP_INT_OFNAT), (b"Int.negSucc", OP_NEGSUCC), (b"Int.toNat", OP_TONAT), (b"Int.natAbs", OP_NATABS),
+        (b"Min.min", OP_MIN), (b"Max.max", OP_MAX), (b"Nat.min", OP_MIN), (b"Nat.max", OP_MAX),
+        (b"HShiftLeft.hShiftLeft", OP_SHL), (b"Nat.shiftLeft", OP_SHL),
+        (b"HShiftRight.hShiftRight", OP_SHR), (b"Nat.shiftRight", OP_SHR),
+        (b"Fin.val", OP_FIN_VAL), (b"BitVec.toNat", OP_BV_TONAT),
+        (b"Prod.fst", OP_PROJ), (b"Prod.snd", OP_PROJ), (b"ite", OP_ITE),
+        (b"Eq", OP_EQ), (b"Ne", OP_NE), (b"LE.le", OP_LE), (b"LT.lt", OP_LT), (b"GE.ge", OP_GE), (b"GT.gt", OP_GT),
+        (b"Nat.le", OP_NAT_LE), (b"Nat.lt", OP_NAT_LT), (b"Int.le", OP_INT_LE), (b"Int.lt", OP_INT_LT),
+        (b"Dvd.dvd", OP_DVD), (b"Not", OP_NOT), (b"And", OP_AND), (b"Or", OP_OR), (b"Iff", OP_IFF),
+        (b"Exists", OP_EXISTS), (b"Subtype", OP_SUBTYPE), (b"False", OP_FALSE),
+        (b"Nat", OP_NAT), (b"Int", OP_INT), (b"Fin", OP_FIN),
+        (b"Nat.ble", OP_NONE), (b"Nat.beq", OP_NONE), (b"True", OP_NONE), (b"Bool", OP_NONE),
+    ];
+    let mut ops = vec.Vec::<(u32, u32)>.with_capacity(names.len());
+    for i in 0usize..names.len() {
+        if names[i].1 != OP_NONE {
+            ops.push((arena_ast.parse_dotted_name(env, names[i].0), names[i].1));
+        }
+    }
+    return Om.{
+        ops: ops,
+        atoms: vec.Vec::<Atom>.new(),
+        lins: vec.Vec::<Lin>.new(),
+        seen: vec.Vec::<(u32, usize)>.new(),
+        justs: vec.Vec::<Just>.new(),
+        facts: vec.Vec::<(u32, u32, u64)>.new(),
+        cases: vec.Vec::<u32>.new(),
+        splits: 0u32,
+        open: vec.Vec::<u8>.new(),
+    };
+}
+
+fn op_of(om: &Om, env: &arena_ast.Env, h: u32) -> u32 {
+    if arena_ast.node(env, h).kind != arena_ast.EK_CONST {
+        return OP_NONE;
+    }
+    let nm: u32 = arena_ast.node(env, h).a;
+    for i in 0usize..om.ops.len() {
+        if om.ops[i].0 == nm {
+            return om.ops[i].1;
+        }
+    }
+    return OP_NONE;
+}
+
+// The constant `name` without universe levels; the kernel complains when there is none
+fn cst(env: &mut arena_ast.Env, name: &[u8]) -> u32 {
+    let nid: u32 = arena_ast.parse_dotted_name(env, name);
+    let none: [u32; 0] = [];
+    return arena_ast.ex_const(env, nid, &none);
+}
+
+fn cst1(env: &mut arena_ast.Env, name: &[u8], lv: u32) -> u32 {
+    let nid: u32 = arena_ast.parse_dotted_name(env, name);
+    let lvs: [u32; 1] = [lv];
+    return arena_ast.ex_const(env, nid, &lvs);
+}
+
+fn call1(env: &mut arena_ast.Env, name: &[u8], a: u32) -> u32 {
+    let c: u32 = cst(env, name);
+    return arena_ast.ex_app(env, c, a);
+}
+
+fn call2(env: &mut arena_ast.Env, name: &[u8], a: u32, b: u32) -> u32 {
+    let c: u32 = cst(env, name);
+    return mk_app2(env, c, a, b);
+}
+
+fn call3(env: &mut arena_ast.Env, name: &[u8], a: u32, b: u32, x: u32) -> u32 {
+    let c: u32 = cst(env, name);
+    return mk_app3(env, c, a, b, x);
+}
+
+fn call4(env: &mut arena_ast.Env, name: &[u8], a: u32, b: u32, x: u32, y: u32) -> u32 {
+    let c: u32 = cst(env, name);
+    return mk_app4(env, c, a, b, x, y);
+}
+
+fn mk_apps(env: &mut arena_ast.Env, name: &[u8], args: &[u32]) -> u32 {
+    let c: u32 = cst(env, name);
+    return arena_ast.ex_mk_apps(env, c, args);
+}
+
+fn mk_nat_bn(env: &mut arena_ast.Env, bn: bignat.BigNat) -> u32 {
+    let bi: u32 = arena_ast.intern_bignat(env, bn);
+    return arena_ast.ex_lit_nat(env, bi);
+}
+
+fn mk_nat_u64(env: &mut arena_ast.Env, v: u64) -> u32 {
+    let bi: u32 = arena_ast.intern_u64_nat(env, v);
+    return arena_ast.ex_lit_nat(env, bi);
+}
+
+// An integer as a constructor on a literal, which needs no unfolding
+fn mk_int_lit(env: &mut arena_ast.Env, v: &BigInt) -> u32 {
+    if v.neg {
+        let one = bignat.bn_from_u64(1u64);
+        let n: u32 = mk_nat_bn(env, bignat.bn_sub_sat(&v.mag, &one));
+        return call1(env, b"Int.negSucc", n);
+    }
+    let n: u32 = mk_nat_bn(env, bignat.bn_clone(&v.mag));
+    return call1(env, b"Int.ofNat", n);
+}
+
+fn mk_eq_l1(env: &mut arena_ast.Env, ty: u32, a: u32, b: u32) -> u32 {
+    let one: u32 = env.l_one;
+    let c: u32 = cst1(env, b"Eq", one);
+    return mk_app3(env, c, ty, a, b);
+}
+
+fn mk_eq_refl_l1(env: &mut arena_ast.Env, ty: u32, a: u32) -> u32 {
+    let one: u32 = env.l_one;
+    let c: u32 = cst1(env, b"Eq.refl", one);
+    return mk_app2(env, c, ty, a);
+}
+
+fn int_refl(env: &mut arena_ast.Env, a: u32) -> u32 {
+    let ty: u32 = cst(env, b"Int");
+    return mk_eq_refl_l1(env, ty, a);
+}
+
+fn int_symm(env: &mut arena_ast.Env, a: u32, b: u32, pf: u32) -> u32 {
+    let one: u32 = env.l_one;
+    let ty: u32 = cst(env, b"Int");
+    let c: u32 = cst1(env, b"Eq.symm", one);
+    return mk_app4(env, c, ty, a, b, pf);
+}
+
+fn int_trans(env: &mut arena_ast.Env, a: u32, b: u32, x: u32, p1: u32, p2: u32) -> u32 {
+    let one: u32 = env.l_one;
+    let ty: u32 = cst(env, b"Int");
+    let c: u32 = cst1(env, b"Eq.trans", one);
+    let args: [u32; 6] = [ty, a, b, x, p1, p2];
+    return arena_ast.ex_mk_apps(env, c, &args);
+}
+
+// ---------------------------------------------------------------------------
+// Linear forms
+// ---------------------------------------------------------------------------
+
+fn ms_clone(xs: &[Mono]) -> vec.Vec<Mono> {
+    let mut out = vec.Vec::<Mono>.with_capacity(xs.len());
+    for i in 0usize..xs.len() {
+        out.push(Mono.{ v: xs[i].v, k: bi_clone(&xs[i].k) });
+    }
+    return out;
+}
+
+fn pol_clone(p: &Pol) -> Pol {
+    return Pol.{ ms: ms_clone(p.ms.as_slice()), c: bi_clone(&p.c) };
+}
+
+fn pol_const(v: BigInt) -> Pol {
+    return Pol.{ ms: vec.Vec::<Mono>.new(), c: v };
+}
+
+fn pol_var(v: u32) -> Pol {
+    let mut ms = vec.Vec::<Mono>.new();
+    ms.push(Mono.{ v: v, k: bi_one() });
+    return Pol.{ ms: ms, c: bi_zero() };
+}
+
+// `kp * p + kq * q`
+fn pol_comb(p: &Pol, kp: &BigInt, q: &Pol, kq: &BigInt) -> Pol {
+    let mut ms = vec.Vec::<Mono>.with_capacity(p.ms.len() + q.ms.len());
+    let mut i: usize = 0usize;
+    let mut j: usize = 0usize;
+    while i < p.ms.len() || j < q.ms.len() {
+        let take_p: bool = i < p.ms.len() && (j >= q.ms.len() || p.ms[i].v >= q.ms[j].v);
+        let take_q: bool = j < q.ms.len() && (i >= p.ms.len() || q.ms[j].v >= p.ms[i].v);
+        let v: u32 = if take_p then p.ms[i].v else q.ms[j].v;
+        let mut k = if take_p then bi_mul(&p.ms[i].k, kp) else bi_zero();
+        if take_q {
+            k = bi_add(&k, &bi_mul(&q.ms[j].k, kq));
+            j = j + 1usize;
+        }
+        if take_p {
+            i = i + 1usize;
+        }
+        if !bi_is_zero(&k) {
+            ms.push(Mono.{ v: v, k: k });
+        }
+    }
+    return Pol.{ ms: ms, c: bi_add(&bi_mul(&p.c, kp), &bi_mul(&q.c, kq)) };
+}
+
+fn ms_coeff(ms: &[Mono], v: u32) -> BigInt {
+    for i in 0usize..ms.len() {
+        if ms[i].v == v {
+            return bi_clone(&ms[i].k);
+        }
+    }
+    return bi_zero();
+}
+
+fn ms_gcd(ms: &[Mono]) -> BigInt {
+    let mut g = bi_zero();
+    let one = bi_one();
+    for i in 0usize..ms.len() {
+        g = bi_gcd_mag(&g, &ms[i].k);
+        if bi_eq(&g, &one) {
+            break;
+        }
+    }
+    return g;
+}
+
+// `a / b` rounded up, for `b > 0`
+fn bi_cdiv(a: &BigInt, b: &BigInt) -> BigInt {
+    let (q, _) = bi_div_rem_euclid(&bi_neg(a), b);
+    return bi_neg(&q);
+}
+
+// ---------------------------------------------------------------------------
+// Terms as linear forms
+// ---------------------------------------------------------------------------
+
+fn no_pf(pf: u32) -> bool {
+    return pf == arena_ast.NONE_ID;
+}
+
+fn whnf_core_safe(env: &mut arena_ast.Env, e: u32) -> u32 {
+    let sv = save_err(env);
+    let w: u32 = lkernel.whnf_core(env, e, KERNEL_DEPTH);
+    let failed: bool = env.has_err;
+    restore_err(env, sv);
+    return if failed then e else w;
+}
+
+// The value of a literal computation on naturals, as Lean's `groundNat?` reads it
+rec fn ground_nat(om: &Om, env: &arena_ast.Env, e0: u32) -> Option<bignat.BigNat> {
+    let e: u32 = arena_ast.ex_consume_mdata(env, e0);
+    if arena_ast.node(env, e).kind == arena_ast.EK_LIT_NAT {
+        return Option.Some(bignat.bn_clone(&env.bignats[arena_ast.node(env, e).a as usize]));
+    }
+    let op: u32 = op_of(om, env, arena_ast.ex_get_app_fn(env, e));
+    if op == OP_NONE || op > OP_INT_OFNAT {
+        return Option.None;
+    }
+    let (_, args) = arena_ast.ex_get_app_args(env, e);
+    let n: usize = args.len();
+    if op == OP_ZERO {
+        return if n == 0usize then Option.Some(bignat.bn_zero()) else Option.None;
+    }
+    if n == 0usize {
+        return Option.None;
+    }
+    if op == OP_OFNAT {
+        return if n >= 2usize then ground_nat(om, env, args[1usize]) else Option.None;
+    }
+    let Option.Some(y) = ground_nat(om, env, args[n - 1usize]) else {
+        return Option.None;
+    };
+    if op == OP_CAST || op == OP_INT_OFNAT {
+        return Option.Some(y);
+    }
+    if op == OP_SUCC {
+        return Option.Some(bignat.bn_add(&y, &bignat.bn_from_u64(1u64)));
+    }
+    if n < 2usize || op == OP_NEG || op == OP_MOD {
+        return Option.None;
+    }
+    let Option.Some(x) = ground_nat(om, env, args[n - 2usize]) else {
+        return Option.None;
+    };
+    if op == OP_ADD { return Option.Some(bignat.bn_add(&x, &y)); }
+    if op == OP_SUB { return Option.Some(bignat.bn_sub_sat(&x, &y)); }
+    if op == OP_MUL { return Option.Some(bignat.bn_mul(&x, &y)); }
+    if op == OP_DIV {
+        if bignat.bn_is_zero(&y) {
+            return Option.Some(bignat.bn_zero());
+        }
+        let (q, _) = bignat.bn_div_rem(&x, &y);
+        return Option.Some(q);
+    }
+    if op == OP_POW {
+        return ground_pow(&x, &y);
+    }
+    return Option.None;
+}
+
+fn ground_pow(x: &bignat.BigNat, y: &bignat.BigNat) -> Option<bignat.BigNat> {
+    let Option.Some(k) = bignat.bn_to_u64_opt(y) else {
+        return Option.None;
+    };
+    // Lean's `exponentiation.threshold`
+    return if k <= 256u64 then bignat.bn_pow(x, k) else Option.None;
+}
+
+rec fn ground_int(om: &Om, env: &arena_ast.Env, e0: u32) -> Option<BigInt> {
+    let e: u32 = arena_ast.ex_consume_mdata(env, e0);
+    let op: u32 = op_of(om, env, arena_ast.ex_get_app_fn(env, e));
+    if op == OP_NONE || op > OP_NEGSUCC || op == OP_SUCC || op == OP_ZERO || op == OP_MOD {
+        return Option.None;
+    }
+    let (_, args) = arena_ast.ex_get_app_args(env, e);
+    let n: usize = args.len();
+    if n == 0usize {
+        return Option.None;
+    }
+    if op == OP_OFNAT || op == OP_CAST || op == OP_INT_OFNAT || op == OP_NEGSUCC {
+        let at: usize = if op == OP_OFNAT then 1usize else n - 1usize;
+        if at >= n {
+            return Option.None;
+        }
+        let Option.Some(m) = ground_nat(om, env, args[at]) else {
+            return Option.None;
+        };
+        if op == OP_NEGSUCC {
+            return Option.Some(bi_from_bn(true, bignat.bn_add(&m, &bignat.bn_from_u64(1u64))));
+        }
+        return Option.Some(bi_from_bn(false, m));
+    }
+    if op == OP_NEG {
+        let Option.Some(x) = ground_int(om, env, args[n - 1usize]) else {
+            return Option.None;
+        };
+        return Option.Some(bi_neg(&x));
+    }
+    if n < 2usize {
+        return Option.None;
+    }
+    let Option.Some(x) = ground_int(om, env, args[n - 2usize]) else {
+        return Option.None;
+    };
+    if op == OP_POW {
+        let Option.Some(k) = ground_nat(om, env, args[n - 1usize]) else {
+            return Option.None;
+        };
+        let Option.Some(r) = ground_pow(&x.mag, &k) else {
+            return Option.None;
+        };
+        return Option.Some(bi_from_bn(x.neg && bignat.bn_test_bit(&k, 0usize), r));
+    }
+    let Option.Some(y) = ground_int(om, env, args[n - 1usize]) else {
+        return Option.None;
+    };
+    if op == OP_ADD { return Option.Some(bi_add(&x, &y)); }
+    if op == OP_SUB { return Option.Some(bi_sub(&x, &y)); }
+    if op == OP_MUL { return Option.Some(bi_mul(&x, &y)); }
+    if op == OP_DIV {
+        if bi_is_zero(&y) {
+            return Option.Some(bi_zero());
+        }
+        let (q, _) = bi_div_rem_euclid(&x, &bi_abs(&y));
+        return Option.Some(if y.neg then bi_neg(&q) else q);
+    }
+    return Option.None;
+}
+
+fn push_lin(om: &mut Om, l: Lin) -> usize {
+    om.lins.push(l);
+    return om.lins.len() - 1usize;
+}
+
+fn lin_num(om: &mut Om, env: &mut arena_ast.Env, v: BigInt) -> usize {
+    let ie: u32 = mk_int_lit(env, &v);
+    let rx: u32 = call1(env, b"Int.Internal.Linear.Expr.num", ie);
+    return push_lin(om, Lin.{ p: pol_const(v), rx: rx, lhs: ie, ie: ie, pf: arena_ast.NONE_ID });
+}
+
+// `e = ie` for a side whose equality is needed as a term
+fn lin_pf(env: &mut arena_ast.Env, l: &Lin) -> u32 {
+    return if no_pf(l.pf) then int_refl(env, l.ie) else l.pf;
+}
+
+fn lin_sum(om: &mut Om, env: &mut arena_ast.Env, a: usize, b: usize, sub: bool) -> usize {
+    let one = bi_one();
+    let kb = if sub then bi_neg_one() else bi_one();
+    let p = pol_comb(&om.lins[a].p, &one, &om.lins[b].p, &kb);
+    let (ra, ia) = (om.lins[a].rx, om.lins[a].ie);
+    let (rb, ib) = (om.lins[b].rx, om.lins[b].ie);
+    let rx: u32 = call2(env, if sub then b"Int.Internal.Linear.Expr.sub" else b"Int.Internal.Linear.Expr.add", ra, rb);
+    let ie: u32 = call2(env, if sub then b"Int.sub" else b"Int.add", ia, ib);
+    let (lhs, pf) = congr2(om, env, a, b, if sub then b"Int.sub" else b"Int.add", if sub then b"Lean.Omega.Int.sub_congr" else b"Lean.Omega.Int.add_congr", ie);
+    return push_lin(om, Lin.{ p: p, rx: rx, lhs: lhs, ie: ie, pf: pf });
+}
+
+// `op a b = op a' b'` from the equations of the two sides, with its left side
+fn congr2(om: &Om, env: &mut arena_ast.Env, a: usize, b: usize, op: &[u8], lemma: &[u8], ie: u32) -> (u32, u32) {
+    if no_pf(om.lins[a].pf) && no_pf(om.lins[b].pf) {
+        return (ie, arena_ast.NONE_ID);
+    }
+    let pa: u32 = lin_pf(env, &om.lins[a]);
+    let pb: u32 = lin_pf(env, &om.lins[b]);
+    let (sa, sb) = (om.lins[a].lhs, om.lins[b].lhs);
+    let args: [u32; 6] = [sa, om.lins[a].ie, sb, om.lins[b].ie, pa, pb];
+    return (call2(env, op, sa, sb), mk_apps(env, lemma, &args));
+}
+
+fn lin_neg(om: &mut Om, env: &mut arena_ast.Env, a: usize) -> usize {
+    let p = pol_comb(&om.lins[a].p, &bi_neg_one(), &pol_const(bi_zero()), &bi_zero());
+    let (ra, ia, pa) = (om.lins[a].rx, om.lins[a].ie, om.lins[a].pf);
+    let rx: u32 = call1(env, b"Int.Internal.Linear.Expr.neg", ra);
+    let ie: u32 = call1(env, b"Int.neg", ia);
+    if no_pf(pa) {
+        return push_lin(om, Lin.{ p: p, rx: rx, lhs: ie, ie: ie, pf: pa });
+    }
+    let sa: u32 = om.lins[a].lhs;
+    let lhs: u32 = call1(env, b"Int.neg", sa);
+    let pf: u32 = call3(env, b"Lean.Omega.Int.neg_congr", sa, ia, pa);
+    return push_lin(om, Lin.{ p: p, rx: rx, lhs: lhs, ie: ie, pf: pf });
+}
+
+// A product of which one side is a constant
+fn lin_mul(om: &mut Om, env: &mut arena_ast.Env, a: usize, b: usize) -> usize {
+    let left: bool = om.lins[a].p.ms.len() == 0usize;
+    let k = if left then bi_clone(&om.lins[a].p.c) else bi_clone(&om.lins[b].p.c);
+    let p = pol_comb(if left then &om.lins[b].p else &om.lins[a].p, &k, &pol_const(bi_zero()), &bi_zero());
+    let ke: u32 = mk_int_lit(env, &k);
+    let (ra, ia) = (om.lins[a].rx, om.lins[a].ie);
+    let (rb, ib) = (om.lins[b].rx, om.lins[b].ie);
+    let rx: u32 = if left then call2(env, b"Int.Internal.Linear.Expr.mulL", ke, rb) else call2(env, b"Int.Internal.Linear.Expr.mulR", ra, ke);
+    let ie: u32 = call2(env, b"Int.mul", ia, ib);
+    let (lhs, pf) = congr2(om, env, a, b, b"Int.mul", b"Lean.Omega.Int.mul_congr", ie);
+    return push_lin(om, Lin.{ p: p, rx: rx, lhs: lhs, ie: ie, pf: pf });
+}
+
+// `s.1` as the function `S.field` applied to `s`, the form that Lean writes
+fn proj_as_fn(env: &mut arena_ast.Env, e: u32) -> u32 {
+    if arena_ast.node(env, e).kind != arena_ast.EK_PROJ {
+        return e;
+    }
+    let s_nm: u32 = arena_ast.node(env, e).a;
+    let at: u32 = arena_ast.node(env, e).b;
+    let base: u32 = arena_ast.node(env, e).c;
+    let Option.Some(di) = olean_io.env_ensure_decl(env, s_nm) else {
+        return e;
+    };
+    if env.decls[di as usize].ctors.len() != 1usize {
+        return e;
+    }
+    let ctor: u32 = env.decls[di as usize].ctors[0usize];
+    let Option.Some(ci) = olean_io.env_ensure_decl(env, ctor) else {
+        return e;
+    };
+    let mut ty: u32 = env.decls[ci as usize].ty;
+    let skip: u32 = env.decls[ci as usize].num_params + at;
+    for _ in 0u32..skip {
+        if arena_ast.node(env, ty).kind != arena_ast.EK_FORALL {
+            return e;
+        }
+        ty = arena_ast.node(env, ty).c;
+    }
+    if arena_ast.node(env, ty).kind != arena_ast.EK_FORALL {
+        return e;
+    }
+    let last = arena_ast.name_last_str(env, arena_ast.node(env, ty).a);
+    let fn_nm: u32 = arena_ast.name_str(env, s_nm, last.as_slice());
+    let Option.Some(_) = olean_io.env_ensure_decl(env, fn_nm) else {
+        return e;
+    };
+    let Option.Some(bty0) = infer_ty_opt(env, base) else {
+        return e;
+    };
+    let bty: u32 = whnf_safe(env, bty0);
+    let (h, args) = arena_ast.ex_get_app_args(env, bty);
+    if arena_ast.node(env, h).kind != arena_ast.EK_CONST || arena_ast.node(env, h).a != s_nm {
+        return e;
+    }
+    let lvs = arena_ast.ex_get_levels(env, h);
+    let c: u32 = arena_ast.ex_const(env, fn_nm, lvs.as_slice());
+    let f: u32 = arena_ast.ex_mk_apps(env, c, args.as_slice());
+    return arena_ast.ex_app(env, f, base);
+}
+
+// The definition behind a reducible constant, put in place of it; `e` itself when there is none
+fn open_reducible(env: &mut arena_ast.Env, e: u32) -> u32 {
+    let h: u32 = arena_ast.ex_get_app_fn(env, e);
+    if arena_ast.node(env, h).kind != arena_ast.EK_CONST {
+        return e;
+    }
+    let nm: u32 = arena_ast.node(env, h).a;
+    let Option.Some(di) = olean_io.env_ensure_decl(env, nm) else {
+        return e;
+    };
+    if env.decls[di as usize].kind != arena_ast.DK_DEF || env.decls[di as usize].hint_kind != arena_ast.HINT_ABBREV {
+        return e;
+    }
+    let val: u32 = env.decls[di as usize].value;
+    let params = lkernel.clone_u32_vec(env.decls[di as usize].lparams.as_slice());
+    let lvs = arena_ast.ex_get_levels(env, h);
+    if val == arena_ast.NONE_ID || params.len() != lvs.len() {
+        return e;
+    }
+    let body: u32 = lkernel.inst_level_params(env, val, params.as_slice(), lvs.as_slice());
+    let (_, args) = arena_ast.ex_get_app_args(env, e);
+    let opened: u32 = arena_ast.ex_mk_apps(env, body, args.as_slice());
+    return whnf_core_safe(env, opened);
+}
+
+// Whether the argument `i` of the constant `h` is an instance
+pub fn is_inst_arg(env: &mut arena_ast.Env, h: u32, i: usize) -> bool {
+    if arena_ast.node(env, h).kind != arena_ast.EK_CONST {
+        return false;
+    }
+    let nm: u32 = arena_ast.node(env, h).a;
+    let Option.Some(di) = olean_io.env_ensure_decl(env, nm) else {
+        return false;
+    };
+    let mut ty: u32 = env.decls[di as usize].ty;
+    for _ in 0usize..i {
+        if arena_ast.node(env, ty).kind != arena_ast.EK_FORALL {
+            return false;
+        }
+        ty = arena_ast.node(env, ty).c;
+    }
+    return arena_ast.node(env, ty).kind == arena_ast.EK_FORALL && arena_ast.node(env, ty).binder_info == arena_ast.BI_INST_IMPLICIT;
+}
+
+// The same term up to reducible definitions and the way in which instances are written
+rec fn same_term(om: &Om, env: &mut arena_ast.Env, a0: u32, b0: u32, depth: u32) -> bool {
+    let am: u32 = arena_ast.ex_consume_mdata(env, a0);
+    let bm: u32 = arena_ast.ex_consume_mdata(env, b0);
+    if am == bm {
+        return true;
+    }
+    if depth > 64u32 {
+        return false;
+    }
+    let a: u32 = proj_as_fn(env, am);
+    let b: u32 = proj_as_fn(env, bm);
+    if a == b {
+        return true;
+    }
+    let ka: u32 = arena_ast.node(env, a).kind;
+    let kb: u32 = arena_ast.node(env, b).kind;
+    if ka == kb && (ka == arena_ast.EK_LAM || ka == arena_ast.EK_FORALL) {
+        let (da, ba) = (arena_ast.node(env, a).b, arena_ast.node(env, a).c);
+        let (db, bb) = (arena_ast.node(env, b).b, arena_ast.node(env, b).c);
+        return same_term(om, env, da, db, depth + 1u32) && same_term(om, env, ba, bb, depth + 1u32);
+    }
+    let (ha, xs) = arena_ast.ex_get_app_args(env, a);
+    let (hb, ys) = arena_ast.ex_get_app_args(env, b);
+    if ha == hb && xs.len() == ys.len() && xs.len() > 0usize {
+        let mut all: bool = true;
+        for i in 0usize..xs.len() {
+            if xs[i] == ys[i] {
+                continue;
+            }
+            let closed: bool = arena_ast.ex_loose_bvar_range(env, xs[i]) == 0u32 && arena_ast.ex_loose_bvar_range(env, ys[i]) == 0u32;
+            all = if closed && is_inst_arg(env, ha, i)
+                then lkernel.is_def_eq_within(env, xs[i], ys[i], ATOM_BUDGET)
+                else same_term(om, env, xs[i], ys[i], depth + 1u32);
+            if !all {
+                break;
+            }
+        }
+        if all {
+            return true;
+        }
+    }
+    match (ground_nat(om, env, a), ground_nat(om, env, b)) {
+        (Option.Some(x), Option.Some(y)) => {
+            return bignat.bn_eq(&x, &y);
+        }
+        _ => {}
+    }
+    let a2: u32 = open_reducible(env, a);
+    if a2 != a {
+        return same_term(om, env, a2, b, depth + 1u32);
+    }
+    let b2: u32 = open_reducible(env, b);
+    return b2 != b && same_term(om, env, a, b2, depth + 1u32);
+}
+
+fn mentions(env: &mut arena_ast.Env, e: u32, fv: u32) -> bool {
+    let arr: [u32; 1] = [fv];
+    return arena_ast.ex_has_fvar(env, e) && lkernel.abstract_fvars_at(env, e, &arr, 0u32) != e;
+}
+
+fn case_bit(level: usize) -> u64 {
+    return 1u64 << (if level < 63usize then level as% u64 else 63u64);
+}
+
+fn lin_atom(om: &mut Om, env: &mut arena_ast.Env, e: u32) -> usize {
+    let mut at: usize = om.atoms.len();
+    for i in 0usize..om.atoms.len() {
+        if om.atoms[i].on && om.atoms[i].e == e {
+            at = i;
+            break;
+        }
+    }
+    if at == om.atoms.len() {
+        for i in 0usize..om.atoms.len() {
+            if om.atoms[i].on && same_term(om, env, om.atoms[i].e, e, 0u32) {
+                at = i;
+                break;
+            }
+        }
+    }
+    if at == om.atoms.len() {
+        // One that another case has used
+        for i in 0usize..om.atoms.len() {
+            if om.atoms[i].e == e {
+                at = i;
+                break;
+            }
+        }
+    }
+    let is_new: bool = at == om.atoms.len();
+    if is_new {
+        let mut of_case: u32 = arena_ast.NONE_ID;
+        for i in 0usize..om.cases.len() {
+            if mentions(env, e, om.cases[i]) {
+                of_case = om.cases[i];
+            }
+        }
+        om.atoms.push(Atom.{ e: e, on: false, of_case: of_case });
+    }
+    if !om.atoms[at].on {
+        om.atoms[at].on = true;
+        let known: u32 = om.atoms[at].e;
+        atom_facts(om, env, known);
+    }
+    let v: u32 = at as% u32;
+    let ve: u32 = mk_nat_u64(env, v as u64);
+    let rx: u32 = call1(env, b"Int.Internal.Linear.Expr.var", ve);
+    let ie: u32 = om.atoms[at].e;
+    return push_lin(om, Lin.{ p: pol_var(v), rx: rx, lhs: ie, ie: ie, pf: arena_ast.NONE_ID });
+}
+
+fn push_fact(om: &mut Om, env: &mut arena_ast.Env, pf: u32) {
+    let Option.Some(ty) = infer_ty_opt(env, pf) else {
+        return;
+    };
+    let mut deps: u64 = 0u64;
+    for i in 0usize..om.cases.len() {
+        if mentions(env, pf, om.cases[i]) {
+            deps = deps | case_bit(i);
+        }
+    }
+    om.facts.push((ty, pf, deps));
+}
+
+// `0 < n` for a natural literal `n > 0`
+fn nat_lit_pos(env: &mut arena_ast.Env, n: &bignat.BigNat) -> u32 {
+    let one = bignat.bn_from_u64(1u64);
+    let pred: u32 = mk_nat_bn(env, bignat.bn_sub_sat(n, &one));
+    return call1(env, b"Nat.zero_lt_succ", pred);
+}
+
+// What Lean knows about a new atom (`analyzeAtom`)
+fn atom_facts(om: &mut Om, env: &mut arena_ast.Env, e: u32) {
+    let (h, args) = arena_ast.ex_get_app_args(env, e);
+    let op: u32 = op_of(om, env, h);
+    let n: usize = args.len();
+    if op == OP_INT_OFNAT && n == 1usize {
+        let x: u32 = args[0usize];
+        let nn: u32 = call1(env, b"Int.natCast_nonneg", x);
+        push_fact(om, env, nn);
+        let (h2, xs) = arena_ast.ex_get_app_args(env, x);
+        let op2: u32 = op_of(om, env, h2);
+        if op2 == OP_SUB && xs.len() >= 2usize {
+            let pf: u32 = call2(env, b"Lean.Omega.Int.ofNat_sub_dichotomy", xs[xs.len() - 2usize], xs[xs.len() - 1usize]);
+            push_fact(om, env, pf);
+        } else if op2 == OP_FIN_VAL && xs.len() == 2usize {
+            let pf: u32 = call2(env, b"Fin.isLt", xs[0usize], xs[1usize]);
+            push_fact(om, env, pf);
+        } else if op2 == OP_BV_TONAT && xs.len() == 2usize {
+            let pf: u32 = call2(env, b"BitVec.isLt", xs[0usize], xs[1usize]);
+            push_fact(om, env, pf);
+        }
+        return;
+    }
+    if op == OP_DIV && n == 2usize {
+        let x: u32 = args[0usize];
+        let k: u32 = args[1usize];
+        let Option.Some(kv) = ground_nat(om, env, k) else {
+            return;
+        };
+        if bignat.bn_is_zero(&kv) {
+            return;
+        }
+        // `k * (x / k) <= x < k * (x / k) + k`
+        let kn: u32 = mk_nat_bn(env, bignat.bn_clone(&kv));
+        let npos: u32 = nat_lit_pos(env, &kv);
+        let pos: u32 = call2(env, b"Lean.Omega.Int.ofNat_pos_of_pos", kn, npos);
+        let zero: u32 = mk_int_lit(env, &bi_zero());
+        let ne: u32 = call3(env, b"Int.ne_of_gt", k, zero, pos);
+        let lo: u32 = call3(env, b"Int.mul_ediv_self_le", x, k, ne);
+        push_fact(om, env, lo);
+        let hi: u32 = call3(env, b"Int.lt_mul_ediv_self_add", x, k, pos);
+        push_fact(om, env, hi);
+        return;
+    }
+    if op == OP_MOD && n == 2usize {
+        mod_facts(om, env, args[0usize], args[1usize]);
+        return;
+    }
+    if op == OP_ITE && n == 5usize {
+        let lz: u32 = env.l_zero;
+        let c: u32 = cst1(env, b"Lean.Omega.ite_disjunction", lz);
+        let pf: u32 = arena_ast.ex_mk_apps(env, c, args.as_slice());
+        push_fact(om, env, pf);
+    }
+}
+
+// `0 <= x % k < k` for a power `k` of a positive literal, `0 <= x % k` for a natural `x`
+fn mod_facts(om: &mut Om, env: &mut arena_ast.Env, x: u32, k: u32) {
+    let (hk, ks) = arena_ast.ex_get_app_args(env, k);
+    let opk: u32 = op_of(om, env, hk);
+    let mut pos: u32 = arena_ast.NONE_ID;
+    if opk == OP_POW && ks.len() >= 2usize {
+        let b: u32 = ks[ks.len() - 2usize];
+        let ex: u32 = ks[ks.len() - 1usize];
+        let Option.Some(bv) = ground_int(om, env, b) else {
+            return;
+        };
+        if !bi_is_pos(&bv) {
+            return;
+        }
+        let bn: u32 = mk_nat_bn(env, bignat.bn_clone(&bv.mag));
+        let npos: u32 = nat_lit_pos(env, &bv.mag);
+        let bpos: u32 = call2(env, b"Lean.Omega.Int.ofNat_pos_of_pos", bn, npos);
+        pos = call3(env, b"Lean.Omega.Int.pos_pow_of_pos", b, ex, bpos);
+    } else if opk == OP_INT_OFNAT && ks.len() == 1usize {
+        let (hp, ps) = arena_ast.ex_get_app_args(env, ks[0usize]);
+        if op_of(om, env, hp) == OP_POW && ps.len() >= 2usize {
+            let b: u32 = ps[ps.len() - 2usize];
+            let ex: u32 = ps[ps.len() - 1usize];
+            let Option.Some(bv) = ground_nat(om, env, b) else {
+                return;
+            };
+            if bignat.bn_is_zero(&bv) {
+                return;
+            }
+            let bpos: u32 = nat_lit_pos(env, &bv);
+            let ppos: u32 = call3(env, b"Nat.pow_pos", b, ex, bpos);
+            pos = call2(env, b"Lean.Omega.Int.ofNat_pos_of_pos", ks[0usize], ppos);
+        }
+    }
+    if !no_pf(pos) {
+        let zero: u32 = mk_int_lit(env, &bi_zero());
+        let ne: u32 = call3(env, b"Int.ne_of_gt", k, zero, pos);
+        let lo: u32 = call3(env, b"Int.emod_nonneg", x, k, ne);
+        push_fact(om, env, lo);
+        let hi: u32 = call3(env, b"Int.emod_lt_of_pos", x, k, pos);
+        push_fact(om, env, hi);
+        return;
+    }
+    let (hx, xs) = arena_ast.ex_get_app_args(env, x);
+    if op_of(om, env, hx) == OP_INT_OFNAT && xs.len() == 1usize {
+        let pf: u32 = call2(env, b"Lean.Omega.Int.emod_ofNat_nonneg", xs[0usize], k);
+        push_fact(om, env, pf);
+    }
+}
+
+// `(n : Int)` in the one form that is used here
+fn norm_cast(om: &Om, env: &mut arena_ast.Env, e0: u32) -> u32 {
+    let e: u32 = arena_ast.ex_consume_mdata(env, e0);
+    if arena_ast.node(env, e).kind != arena_ast.EK_APP {
+        return e;
+    }
+    let op: u32 = op_of(om, env, arena_ast.ex_get_app_fn(env, e));
+    if op == OP_CAST {
+        let (_, args) = arena_ast.ex_get_app_args(env, e);
+        if args.len() == 3usize && op_of(om, env, args[0usize]) == OP_INT {
+            return call1(env, b"Int.ofNat", args[2usize]);
+        }
+    }
+    return e;
+}
+
+rec fn lin_int(om: &mut Om, env: &mut arena_ast.Env, e0: u32) -> usize {
+    let e: u32 = norm_cast(om, env, e0);
+    for i in 0usize..om.seen.len() {
+        if om.seen[i].0 == e {
+            return om.seen[i].1;
+        }
+    }
+    let r: usize = lin_int_new(om, env, e);
+    om.seen.push((e, r));
+    return r;
+}
+
+// `e` by an equation `pf : e = mid`
+rec fn lin_by(om: &mut Om, env: &mut arena_ast.Env, e: u32, pf: u32) -> usize {
+    let Option.Some(ty) = infer_ty_opt(env, pf) else {
+        return lin_atom(om, env, e);
+    };
+    let (_, args) = arena_ast.ex_get_app_args(env, ty);
+    if args.len() != 3usize {
+        return lin_atom(om, env, e);
+    }
+    let mid: u32 = args[2usize];
+    let r: usize = lin_int(om, env, mid);
+    let (rx, ie, pf2) = (om.lins[r].rx, om.lins[r].ie, om.lins[r].pf);
+    let whole: u32 = if no_pf(pf2) then pf else int_trans(env, e, mid, ie, pf, pf2);
+    let p = pol_clone(&om.lins[r].p);
+    return push_lin(om, Lin.{ p: p, rx: rx, lhs: e, ie: ie, pf: whole });
+}
+
+// `k + 1`, `Nat.succ k`
+fn succ_of(om: &Om, env: &arena_ast.Env, e: u32) -> Option<u32> {
+    let (h, args) = arena_ast.ex_get_app_args(env, e);
+    let op: u32 = op_of(om, env, h);
+    if op == OP_SUCC && args.len() == 1usize {
+        return Option.Some(args[0usize]);
+    }
+    if op == OP_ADD && args.len() >= 2usize {
+        match ground_nat(om, env, args[args.len() - 1usize]) {
+            Option.Some(k) => {
+                if bignat.bn_eq(&k, &bignat.bn_from_u64(1u64)) {
+                    return Option.Some(args[args.len() - 2usize]);
+                }
+            }
+            Option.None => {}
+        }
+    }
+    return Option.None;
+}
+
+rec fn lin_int_new(om: &mut Om, env: &mut arena_ast.Env, e: u32) -> usize {
+    match ground_int(om, env, e) {
+        Option.Some(v) => { return lin_num(om, env, v); }
+        Option.None => {}
+    }
+    let kind: u32 = arena_ast.node(env, e).kind;
+    if kind == arena_ast.EK_FVAR {
+        let val: u32 = env.fvar_vals[arena_ast.node(env, e).a as usize];
+        return if val == arena_ast.NONE_ID then lin_atom(om, env, e) else lin_int(om, env, val);
+    }
+    let (h, args) = arena_ast.ex_get_app_args(env, e);
+    let op: u32 = op_of(om, env, h);
+    let n: usize = args.len();
+    if op == OP_PROJ || kind == arena_ast.EK_PROJ || kind == arena_ast.EK_LET || (n > 0usize && arena_ast.node(env, h).kind == arena_ast.EK_LAM) {
+        let w: u32 = open_proj(om, env, e);
+        return if w == e then lin_atom(om, env, e) else lin_int(om, env, w);
+    }
+    if op == OP_INT_OFNAT && n == 1usize {
+        return lin_cast(om, env, e, args[0usize]);
+    }
+    if op == OP_NEGSUCC && n == 1usize {
+        let pf: u32 = call1(env, b"Int.negSucc_eq", args[0usize]);
+        return lin_by(om, env, e, pf);
+    }
+    if op == OP_NEG && n >= 1usize {
+        let a: usize = lin_int(om, env, args[n - 1usize]);
+        return lin_neg(om, env, a);
+    }
+    if n < 2usize || op == OP_NONE {
+        return lin_atom(om, env, e);
+    }
+    let x: u32 = norm_cast(om, env, args[n - 2usize]);
+    let y: u32 = norm_cast(om, env, args[n - 1usize]);
+    if op == OP_ADD || op == OP_SUB {
+        let a: usize = lin_int(om, env, x);
+        let b: usize = lin_int(om, env, y);
+        return lin_sum(om, env, a, b, op == OP_SUB);
+    }
+    if op == OP_MUL {
+        let (n_atoms, n_lins, n_seen, n_facts) = (om.atoms.len(), om.lins.len(), om.seen.len(), om.facts.len());
+        let mut was_on = vec.Vec::<bool>.with_capacity(n_atoms);
+        for i in 0usize..n_atoms {
+            was_on.push(om.atoms[i].on);
+        }
+        let a: usize = lin_int(om, env, x);
+        let b: usize = lin_int(om, env, y);
+        if om.lins[a].p.ms.len() == 0usize || om.lins[b].p.ms.len() == 0usize {
+            return lin_mul(om, env, a, b);
+        }
+        // Not linear: forget the factors, so that their facts are reported when they come up elsewhere
+        om.atoms.truncate(n_atoms);
+        for i in 0usize..n_atoms {
+            om.atoms[i].on = was_on[i];
+        }
+        om.lins.truncate(n_lins);
+        om.seen.truncate(n_seen);
+        om.facts.truncate(n_facts);
+        let prod: u32 = call2(env, b"Int.mul", x, y);
+        return lin_atom(om, env, prod);
+    }
+    if op == OP_MOD {
+        match ground_nat(om, env, y) {
+            Option.Some(kv) => {
+                let k: u32 = mk_int_lit(env, &bi_from_bn(false, kv));
+                let pf: u32 = call2(env, b"Int.emod_def", x, k);
+                return lin_by(om, env, e, pf);
+            }
+            Option.None => {}
+        }
+        let r: u32 = call2(env, b"Int.emod", x, y);
+        return lin_atom(om, env, r);
+    }
+    if op == OP_DIV {
+        match ground_int(om, env, y) {
+            Option.Some(kv) => {
+                if bi_is_zero(&kv) {
+                    let pf: u32 = call1(env, b"Int.ediv_zero", x);
+                    return lin_by(om, env, e, pf);
+                }
+                let k: u32 = mk_int_lit(env, &bi_abs(&kv));
+                if kv.neg {
+                    let pf: u32 = call2(env, b"Int.ediv_neg", x, k);
+                    return lin_by(om, env, e, pf);
+                }
+                let q: u32 = call2(env, b"Int.ediv", x, k);
+                return lin_atom(om, env, q);
+            }
+            Option.None => {}
+        }
+        let q: u32 = call2(env, b"Int.ediv", x, y);
+        return lin_atom(om, env, q);
+    }
+    if op == OP_MIN || op == OP_MAX {
+        let pf: u32 = call2(env, if op == OP_MIN then b"Int.min_def" else b"Int.max_def", x, y);
+        return lin_by(om, env, e, pf);
+    }
+    if op == OP_POW {
+        match (ground_int(om, env, x), succ_of(om, env, y)) {
+            (Option.Some(_), Option.Some(k)) => {
+                let pf: u32 = call2(env, b"Int.pow_succ", x, k);
+                return lin_by(om, env, e, pf);
+            }
+            _ => {}
+        }
+    }
+    return lin_atom(om, env, e);
+}
+
+// `(a, b).1`, `(fun x => t) a`, `let x := a; t`
+fn open_proj(om: &Om, env: &mut arena_ast.Env, e: u32) -> u32 {
+    let (h, args) = arena_ast.ex_get_app_args(env, e);
+    if op_of(om, env, h) == OP_PROJ {
+        // `Prod.fst` and `Prod.snd` only on a pair
+        if args.len() != 3usize {
+            return e;
+        }
+        let (hp, ps) = arena_ast.ex_get_app_args(env, args[2usize]);
+        if arena_ast.node(env, hp).kind != arena_ast.EK_CONST || ps.len() != 4usize {
+            return e;
+        }
+        if !name_eq_str(env, arena_ast.node(env, hp).a, b"Prod.mk") {
+            return e;
+        }
+        let first: bool = name_eq_str(env, arena_ast.node(env, h).a, b"Prod.fst");
+        return if first then ps[2usize] else ps[3usize];
+    }
+    let w: u32 = whnf_core_safe(env, e);
+    return if w == e then proj_as_fn(env, e) else w;
+}
+
+// `e` is `(n : Int)`
+rec fn lin_cast(om: &mut Om, env: &mut arena_ast.Env, e: u32, n0: u32) -> usize {
+    let n: u32 = arena_ast.ex_consume_mdata(env, n0);
+    let kind: u32 = arena_ast.node(env, n).kind;
+    if kind == arena_ast.EK_FVAR {
+        let val: u32 = env.fvar_vals[arena_ast.node(env, n).a as usize];
+        if val == arena_ast.NONE_ID {
+            return lin_atom(om, env, e);
+        }
+        let ve: u32 = call1(env, b"Int.ofNat", val);
+        return lin_int(om, env, ve);
+    }
+    let (h, args) = arena_ast.ex_get_app_args(env, n);
+    let op: u32 = op_of(om, env, h);
+    let k: usize = args.len();
+    if op == OP_PROJ || kind == arena_ast.EK_PROJ || kind == arena_ast.EK_LET || (k > 0usize && arena_ast.node(env, h).kind == arena_ast.EK_LAM) {
+        let w: u32 = open_proj(om, env, n);
+        if w == n {
+            return lin_atom(om, env, e);
+        }
+        let we: u32 = call1(env, b"Int.ofNat", w);
+        return lin_int(om, env, we);
+    }
+    if op == OP_SUCC && k == 1usize {
+        // The rules without a proof hold by computation
+        let ie: u32 = call1(env, b"Int.ofNat", args[0usize]);
+        let one: u32 = mk_int_lit(env, &bi_one());
+        let mid: u32 = call2(env, b"Int.add", ie, one);
+        return lin_int(om, env, mid);
+    }
+    if op == OP_TONAT && k == 1usize {
+        let pf: u32 = call1(env, b"Int.toNat_eq_max", args[0usize]);
+        return lin_by(om, env, e, pf);
+    }
+    if op == OP_NATABS && k == 1usize {
+        let pf: u32 = call1(env, b"Lean.Omega.Int.ofNat_natAbs", args[0usize]);
+        return lin_by(om, env, e, pf);
+    }
+    if op == OP_FIN_VAL && k == 2usize {
+        return lin_fin(om, env, e, args[0usize], args[1usize]);
+    }
+    if k < 2usize || op == OP_NONE {
+        return lin_atom(om, env, e);
+    }
+    let a: u32 = args[k - 2usize];
+    let b: u32 = args[k - 1usize];
+    if op == OP_ADD || op == OP_MUL || op == OP_DIV || op == OP_MOD {
+        let ia: u32 = call1(env, b"Int.ofNat", a);
+        let ib: u32 = call1(env, b"Int.ofNat", b);
+        let f: &[u8] = if op == OP_ADD then b"Int.add" else if op == OP_MUL then b"Int.mul" else if op == OP_DIV then b"Int.ediv" else b"Int.emod";
+        let mid: u32 = call2(env, f, ia, ib);
+        if op == OP_MUL {
+            // Also when the product is linear: a factor may be an atom without known sign
+            let nn: u32 = call2(env, b"Lean.Omega.Int.ofNat_mul_nonneg", a, b);
+            push_fact(om, env, nn);
+        }
+        return lin_int(om, env, mid);
+    }
+    let mut pf: u32 = arena_ast.NONE_ID;
+    if op == OP_SUB {
+        let (ha, xs) = arena_ast.ex_get_app_args(env, a);
+        if op_of(om, env, ha) == OP_SUB && xs.len() >= 2usize {
+            pf = call3(env, b"Lean.Omega.Int.ofNat_sub_sub", xs[xs.len() - 2usize], xs[xs.len() - 1usize], b);
+        }
+    } else if op == OP_POW {
+        match ground_nat(om, env, a) {
+            Option.Some(_) => { pf = call2(env, b"Lean.Omega.Int.ofNat_pow", a, b); }
+            Option.None => {}
+        }
+    } else if op == OP_MIN {
+        pf = call2(env, b"Lean.Omega.Int.ofNat_min", a, b);
+    } else if op == OP_MAX {
+        pf = call2(env, b"Lean.Omega.Int.ofNat_max", a, b);
+    } else if op == OP_SHL {
+        pf = call2(env, b"Lean.Omega.Int.ofNat_shiftLeft_eq", a, b);
+    } else if op == OP_SHR {
+        pf = call2(env, b"Lean.Omega.Int.ofNat_shiftRight_eq_div_pow", a, b);
+    }
+    return if no_pf(pf) then lin_atom(om, env, e) else lin_by(om, env, e, pf);
+}
+
+// `e` is `((x : Fin n) : Int)`
+rec fn lin_fin(om: &mut Om, env: &mut arena_ast.Env, e: u32, n: u32, x: u32) -> usize {
+    let (h, args) = arena_ast.ex_get_app_args(env, arena_ast.ex_consume_mdata(env, x));
+    let op: u32 = op_of(om, env, h);
+    let k: usize = args.len();
+    if k < 2usize {
+        return lin_atom(om, env, e);
+    }
+    let a: u32 = args[k - 2usize];
+    let b: u32 = args[k - 1usize];
+    if op == OP_ADD || op == OP_MUL || op == OP_SUB {
+        let known: bool = match ground_nat(om, env, n) { Option.Some(_) => true, Option.None => false };
+        if op == OP_SUB && !known {
+            return lin_atom(om, env, e);
+        }
+        let f: &[u8] = if op == OP_ADD then b"Lean.Omega.Fin.ofNat_val_add" else if op == OP_MUL then b"Lean.Omega.Fin.ofNat_val_mul" else b"Lean.Omega.Fin.ofNat_val_sub";
+        let pf: u32 = call3(env, f, n, a, b);
+        return lin_by(om, env, e, pf);
+    }
+    if op == OP_OFNAT && !arena_ast.ex_has_fvar(env, x) {
+        // A literal: its value by computation
+        let v: u32 = call2(env, b"Fin.val", n, x);
+        let w: u32 = whnf_safe(env, v);
+        if arena_ast.node(env, w).kind == arena_ast.EK_LIT_NAT {
+            let we: u32 = call1(env, b"Int.ofNat", w);
+            return lin_int(om, env, we);
+        }
+    }
+    return lin_atom(om, env, e);
+}
+
+// ---------------------------------------------------------------------------
+// Constraints with their reasons
+// ---------------------------------------------------------------------------
+
+fn push_just(om: &mut Om, op: u32, is_eq: bool, p: Pol, a: usize, b: usize, ka: BigInt, kb: BigInt, v: u32) -> usize {
+    let da: u64 = if a == NOJ then 0u64 else om.justs[a].deps;
+    let db: u64 = if b == NOJ then 0u64 else om.justs[b].deps;
+    om.justs.push(Just.{
+        op: op, is_eq: is_eq, p: p, a: a, b: b, ka: ka, kb: kb, v: v,
+        lhs: 0u32, rhs: 0u32, pf: arena_ast.NONE_ID, deps: da | db,
+    });
+    return om.justs.len() - 1usize;
+}
+
+// The fact `pf : lhs <= rhs` or `lhs = rhs` about the reflected sides `a` and `b`
+fn push_given(om: &mut Om, is_eq: bool, p: Pol, lhs: u32, rhs: u32, pf: u32, deps: u64) -> usize {
+    om.justs.push(Just.{
+        op: JN_FACT, is_eq: is_eq, p: p, a: NOJ, b: NOJ, ka: bi_zero(), kb: bi_zero(), v: 0u32,
+        lhs: lhs, rhs: rhs, pf: pf, deps: deps,
+    });
+    return om.justs.len() - 1usize;
+}
+
+// `ka * a + kb * b`; for inequalities both factors are positive
+fn combine(om: &mut Om, a: usize, ka: BigInt, b: usize, kb: BigInt) -> usize {
+    let p = pol_comb(&om.justs[a].p, &ka, &om.justs[b].p, &kb);
+    let is_eq: bool = om.justs[a].is_eq;
+    return push_just(om, JN_COMB, is_eq, p, a, b, ka, kb, 0u32);
+}
+
+// `j` without `v`, by the equality `e` in which `v` has the coefficient 1 or -1
+fn subst_in(om: &mut Om, e: usize, j: usize, v: u32) -> usize {
+    let k = ms_coeff(om.justs[j].p.ms.as_slice(), v);
+    if bi_is_zero(&k) {
+        return j;
+    }
+    let ke = bi_neg(&bi_mul(&ms_coeff(om.justs[e].p.ms.as_slice(), v), &k));
+    if om.justs[j].is_eq {
+        return combine(om, e, ke, j, bi_one());
+    }
+    let p = pol_comb(&om.justs[e].p, &ke, &om.justs[j].p, &bi_one());
+    return push_just(om, JN_SUBST, false, p, e, j, ke, bi_one(), v);
+}
+
+fn cons_new() -> Cons {
+    return Cons.{ cons: vec.Vec::<Con>.new(), elims: vec.Vec::<(usize, u32)>.new(), clash: NOJ };
+}
+
+fn con_clone(c: &Con) -> Con {
+    return Con.{
+        ms: ms_clone(c.ms.as_slice()), hash: c.hash, lo: bi_clone(&c.lo), hi: bi_clone(&c.hi),
+        lo_j: c.lo_j, hi_j: c.hi_j, eq_j: c.eq_j,
+    };
+}
+
+fn cons_clone(cs: &Cons) -> Cons {
+    let mut out = cons_new();
+    for i in 0usize..cs.cons.len() {
+        out.cons.push(con_clone(&cs.cons[i]));
+    }
+    out.elims.extend_from_slice(cs.elims.as_slice());
+    out.clash = cs.clash;
+    return out;
+}
+
+fn ms_hash(ms: &[Mono]) -> u64 {
+    let mut h: u64 = ms.len() as u64;
+    for i in 0usize..ms.len() {
+        let low: u64 = if ms[i].k.mag.limbs.len() > 0usize then ms[i].k.mag.limbs[0usize] as u64 else 0u64;
+        h = (h ^ (((ms[i].v as u64) <<% 33u64) ^ low)) *% 0x9e3779b97f4a7c15u64;
+        h = h ^ (h >>% 29u64);
+    }
+    return h;
+}
+
+// Whether `a` is `b`, or `-b` when `flip`
+fn ms_same(a: &[Mono], b: &[Mono], flip: bool) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0usize..a.len() {
+        if a[i].v != b[i].v || (a[i].k.neg == b[i].k.neg) == flip || !bignat.bn_eq(&a[i].k.mag, &b[i].k.mag) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// The two sides of a constraint as inequalities; an equality gives both
+fn bound_just(om: &mut Om, c: &Con, upper: bool) -> usize {
+    let j: usize = if upper then c.hi_j else c.lo_j;
+    if j != NOJ || c.eq_j == NOJ {
+        return j;
+    }
+    let sign = if upper then bi_one() else bi_neg_one();
+    let p = pol_comb(&om.justs[c.eq_j].p, &sign, &pol_const(bi_zero()), &bi_zero());
+    return push_just(om, JN_LE, false, p, c.eq_j, NOJ, bi_one(), sign, 0u32);
+}
+
+// Adds what `j0` says: lowest terms, joined with what is known of the same linear form
+fn add_con(om: &mut Om, cs: &mut Cons, j0: usize) {
+    if cs.clash != NOJ {
+        return;
+    }
+    let mut j: usize = j0;
+    let is_eq: bool = om.justs[j].is_eq;
+    if om.justs[j].op == JN_FALSE {
+        cs.clash = j;
+        return;
+    }
+    if om.justs[j].p.ms.len() == 0usize {
+        if (is_eq && !bi_is_zero(&om.justs[j].p.c)) || bi_is_pos(&om.justs[j].p.c) {
+            cs.clash = j;
+        }
+        return;
+    }
+    let g = ms_gcd(om.justs[j].p.ms.as_slice());
+    if !bi_eq(&g, &bi_one()) {
+        if is_eq {
+            let (_, r) = bi_div_rem_euclid(&om.justs[j].p.c, &g);
+            if !bi_is_zero(&r) {
+                // `g * t + c = 0` where `g` does not divide `c`
+                cs.clash = j;
+                return;
+            }
+        }
+        let mut ms = vec.Vec::<Mono>.with_capacity(om.justs[j].p.ms.len());
+        for i in 0usize..om.justs[j].p.ms.len() {
+            let (q, _) = bi_div_rem_euclid(&om.justs[j].p.ms[i].k, &g);
+            ms.push(Mono.{ v: om.justs[j].p.ms[i].v, k: q });
+        }
+        let p = Pol.{ ms: ms, c: bi_cdiv(&om.justs[j].p.c, &g) };
+        j = push_just(om, JN_DIV, is_eq, p, j, NOJ, g, bi_zero(), 0u32);
+    }
+    let flip: bool = om.justs[j].p.ms[0usize].k.neg;
+    if is_eq && flip {
+        let e: usize = j;
+        j = combine(om, e, bi_neg_one(), e, bi_zero());
+    }
+    let hash: u64 = ms_hash(om.justs[j].p.ms.as_slice());
+    let mut at: usize = cs.cons.len();
+    for i in 0usize..cs.cons.len() {
+        if cs.cons[i].hash == hash && ms_same(cs.cons[i].ms.as_slice(), om.justs[j].p.ms.as_slice(), flip && !is_eq) {
+            at = i;
+            break;
+        }
+    }
+    let is_lower: bool = flip && !is_eq;
+    let bound = if is_lower then bi_clone(&om.justs[j].p.c) else bi_neg(&om.justs[j].p.c);
+    if at == cs.cons.len() {
+        let ms = if is_lower then neg_ms(om.justs[j].p.ms.as_slice()) else ms_clone(om.justs[j].p.ms.as_slice());
+        cs.cons.push(Con.{ ms: ms, hash: hash, lo: bi_zero(), hi: bi_zero(), lo_j: NOJ, hi_j: NOJ, eq_j: NOJ });
+    }
+    let c: &mut Con = &mut cs.cons[at];
+    let has_lo: bool = c.lo_j != NOJ || c.eq_j != NOJ;
+    let has_hi: bool = c.hi_j != NOJ || c.eq_j != NOJ;
+    if is_eq {
+        if (has_lo && bi_cmp(&bound, &c.lo) < 0i32) || (has_hi && bi_cmp(&bound, &c.hi) > 0i32) {
+            let low: bool = has_lo && bi_cmp(&bound, &c.lo) < 0i32;
+            let old: usize = bound_just(om, c, !low);
+            let sign = if low then bi_one() else bi_neg_one();
+            let p = pol_comb(&om.justs[j].p, &sign, &pol_const(bi_zero()), &bi_zero());
+            let new: usize = push_just(om, JN_LE, false, p, j, NOJ, bi_one(), sign, 0u32);
+            cs.clash = combine(om, new, bi_one(), old, bi_one());
+            return;
+        }
+        if c.eq_j == NOJ {
+            c.eq_j = j;
+            c.lo = bi_clone(&bound);
+            c.hi = bound;
+            c.lo_j = NOJ;
+            c.hi_j = NOJ;
+        }
+        return;
+    }
+    if is_lower {
+        if has_hi && bi_cmp(&bound, &c.hi) > 0i32 {
+            let old: usize = bound_just(om, c, true);
+            cs.clash = combine(om, old, bi_one(), j, bi_one());
+            return;
+        }
+        if has_lo && bi_cmp(&bound, &c.lo) <= 0i32 {
+            return;
+        }
+        c.lo = bound;
+        c.lo_j = j;
+    } else {
+        if has_lo && bi_cmp(&bound, &c.lo) < 0i32 {
+            let old: usize = bound_just(om, c, false);
+            cs.clash = combine(om, j, bi_one(), old, bi_one());
+            return;
+        }
+        if has_hi && bi_cmp(&bound, &c.hi) >= 0i32 {
+            return;
+        }
+        c.hi = bound;
+        c.hi_j = j;
+    }
+    if c.lo_j != NOJ && c.hi_j != NOJ && bi_eq(&c.lo, &c.hi) {
+        let p = pol_clone(&om.justs[c.hi_j].p);
+        c.eq_j = push_just(om, JN_BOTH, true, p, c.hi_j, c.lo_j, bi_one(), bi_one(), 0u32);
+    }
+}
+
+fn neg_ms(xs: &[Mono]) -> vec.Vec<Mono> {
+    let mut out = vec.Vec::<Mono>.with_capacity(xs.len());
+    for i in 0usize..xs.len() {
+        out.push(Mono.{ v: xs[i].v, k: bi_neg(&xs[i].k) });
+    }
+    return out;
+}
+
+// Smallest and greatest size of a coefficient, and where the smallest is
+fn coeff_sizes(ms: &[Mono]) -> (usize, BigInt, BigInt) {
+    let mut at: usize = 0usize;
+    let mut lo = bi_abs(&ms[0usize].k);
+    let mut hi = bi_abs(&ms[0usize].k);
+    for i in 1usize..ms.len() {
+        let s = bi_abs(&ms[i].k);
+        if bi_cmp(&s, &lo) < 0i32 {
+            lo = bi_clone(&s);
+            at = i;
+        }
+        if bi_cmp(&s, &hi) > 0i32 {
+            hi = s;
+        }
+    }
+    return (at, lo, hi);
+}
+
+// Solves all equalities. One without a coefficient 1 or -1 gets a new variable for a part of it,
+// which leaves smaller coefficients.
+fn solve_equalities(om: &mut Om, env: &mut arena_ast.Env, cs: &mut Cons) {
+    let one = bi_one();
+    while cs.clash == NOJ {
+        let mut pick: usize = cs.cons.len();
+        let mut best_lo = bi_zero();
+        let mut best_hi = bi_zero();
+        let mut var: u32 = 0u32;
+        for i in 0usize..cs.cons.len() {
+            if cs.cons[i].eq_j == NOJ {
+                continue;
+            }
+            let (at, lo, hi) = coeff_sizes(cs.cons[i].ms.as_slice());
+            let c: i32 = if pick < cs.cons.len() then bi_cmp(&lo, &best_lo) else 0i32 - 1i32;
+            if c < 0i32 || (c == 0i32 && bi_cmp(&hi, &best_hi) < 0i32) {
+                pick = i;
+                var = cs.cons[i].ms[at].v;
+                best_lo = lo;
+                best_hi = hi;
+                if bi_eq(&best_lo, &one) {
+                    break;
+                }
+            }
+        }
+        if pick == cs.cons.len() {
+            return;
+        }
+        let ej: usize = cs.cons[pick].eq_j;
+        if bi_eq(&best_lo, &one) {
+            let _ = cs.cons.swap_remove(pick);
+            eliminate(om, cs, ej, var);
+        } else {
+            let easy: usize = ease_equality(om, env, ej, &best_lo);
+            eliminate(om, cs, easy, var);
+        }
+    }
+}
+
+fn eliminate(om: &mut Om, cs: &mut Cons, ej: usize, v: u32) {
+    cs.elims.push((ej, v));
+    let old = mem.replace(&mut cs.cons, vec.Vec::<Con>.new());
+    let mut hit = vec.Vec::<usize>.new();
+    for i in 0usize..old.len() {
+        if bi_is_zero(&ms_coeff(old[i].ms.as_slice(), v)) {
+            cs.cons.push(con_clone(&old[i]));
+        } else {
+            hit.push(i);
+        }
+    }
+    for h in 0usize..hit.len() {
+        let c: &Con = &old[hit[h]];
+        if c.eq_j != NOJ {
+            let j: usize = subst_in(om, ej, c.eq_j, v);
+            add_con(om, cs, j);
+            continue;
+        }
+        if c.lo_j != NOJ {
+            let j: usize = subst_in(om, ej, c.lo_j, v);
+            add_con(om, cs, j);
+        }
+        if c.hi_j != NOJ {
+            let j: usize = subst_in(om, ej, c.hi_j, v);
+            add_con(om, cs, j);
+        }
+    }
+}
+
+// `a = m * q + r` with `r` between `-m / 2` and `m / 2`
+fn balanced(a: &BigInt, m: &BigInt) -> (BigInt, BigInt) {
+    let (q, r) = bi_div_rem_euclid(a, m);
+    if bi_cmp(&bi_add(&r, &r), m) < 0i32 {
+        return (q, r);
+    }
+    return (bi_add(&q, &bi_one()), bi_sub(&r, m));
+}
+
+// From `sum k_i * x_i + c = 0`, least size of a `k_i` being `lo`: with `m = lo + 1` and
+// `k_i = m * q_i + r_i`, the new variable `y := sum q_i * x_i + q_c` gives
+// `sum r_i * x_i + r_c + m * y = 0`, where the smallest coefficient has become 1 or -1.
+fn ease_equality(om: &mut Om, env: &mut arena_ast.Env, ej: usize, lo: &BigInt) -> usize {
+    let m = bi_add(lo, &bi_one());
+    let (qc, _) = balanced(&om.justs[ej].p.c, &m);
+    let mut ie: u32 = mk_int_lit(env, &qc);
+    let mut rx: u32 = call1(env, b"Int.Internal.Linear.Expr.num", ie);
+    let mut ms = vec.Vec::<Mono>.new();
+    for i in 0usize..om.justs[ej].p.ms.len() {
+        let v: u32 = om.justs[ej].p.ms[i].v;
+        let (q, _) = balanced(&om.justs[ej].p.ms[i].k, &m);
+        if bi_is_zero(&q) {
+            continue;
+        }
+        let qe: u32 = mk_int_lit(env, &q);
+        let ve: u32 = mk_nat_u64(env, v as u64);
+        let xe: u32 = call1(env, b"Int.Internal.Linear.Expr.var", ve);
+        let tx: u32 = call2(env, b"Int.Internal.Linear.Expr.mulL", qe, xe);
+        rx = call2(env, b"Int.Internal.Linear.Expr.add", tx, rx);
+        let ti: u32 = call2(env, b"Int.mul", qe, om.atoms[v as usize].e);
+        ie = call2(env, b"Int.add", ti, ie);
+        ms.push(Mono.{ v: v, k: q });
+    }
+    let q_pol = Pol.{ ms: ms, c: qc };
+    let mut at: usize = 0usize;
+    while at < om.atoms.len() && om.atoms[at].e != ie {
+        at = at + 1usize;
+    }
+    if at == om.atoms.len() {
+        om.atoms.push(Atom.{ e: ie, on: true, of_case: arena_ast.NONE_ID });
+    }
+    om.atoms[at].on = true;
+    let y: u32 = at as% u32;
+    let ye: u32 = mk_nat_u64(env, y as u64);
+    let yx: u32 = call1(env, b"Int.Internal.Linear.Expr.var", ye);
+    let p = pol_comb(&pol_var(y), &bi_one(), &q_pol, &bi_neg_one());
+    let refl: u32 = int_refl(env, ie);
+    let def_j: usize = push_given(om, true, p, yx, rx, refl, 0u64);
+    return combine(om, ej, bi_one(), def_j, m);
+}
+
+// Fourier-Motzkin elimination until a contradiction or nothing is left. The constraints of `cs` are
+// used up.
+fn run_elimination(om: &mut Om, env: &mut arena_ast.Env, cs: &mut Cons) {
+    loop {
+        solve_equalities(om, env, cs);
+        if cs.clash != NOJ || cs.cons.len() == 0usize || cs.cons.len() > MAX_CONSTRAINTS {
+            return;
+        }
+        let nv: usize = om.atoms.len();
+        let mut lower = vec.Vec::<usize>.filled(nv, 0usize);
+        let mut upper = vec.Vec::<usize>.filled(nv, 0usize);
+        let mut lower_exact = vec.Vec::<bool>.filled(nv, true);
+        let mut upper_exact = vec.Vec::<bool>.filled(nv, true);
+        let one = bi_one();
+        for i in 0usize..cs.cons.len() {
+            let c: &Con = &cs.cons[i];
+            for t in 0usize..c.ms.len() {
+                let v: usize = c.ms[t].v as usize;
+                let unit: bool = bi_eq(&bi_abs(&c.ms[t].k), &one);
+                let pos: bool = !c.ms[t].k.neg;
+                if (if pos then c.lo_j else c.hi_j) != NOJ {
+                    lower[v] = lower[v] + 1usize;
+                    lower_exact[v] = lower_exact[v] && unit;
+                }
+                if (if pos then c.hi_j else c.lo_j) != NOJ {
+                    upper[v] = upper[v] + 1usize;
+                    upper_exact[v] = upper_exact[v] && unit;
+                }
+            }
+        }
+        // No new constraints at all is best, then an elimination that loses nothing, then few
+        let mut best: usize = nv;
+        let mut best_size: usize = 0usize;
+        let mut best_exact: bool = false;
+        for v in 0usize..nv {
+            if lower[v] == 0usize && upper[v] == 0usize {
+                continue;
+            }
+            let size: usize = lower[v] * upper[v];
+            let loses_nothing: bool = lower_exact[v] || upper_exact[v];
+            if best == nv || size == 0usize || (loses_nothing && !best_exact) || (loses_nothing == best_exact && size < best_size) {
+                best = v;
+                best_size = size;
+                best_exact = loses_nothing;
+                if size == 0usize {
+                    break;
+                }
+            }
+        }
+        let var: u32 = best as% u32;
+        let old = mem.replace(&mut cs.cons, vec.Vec::<Con>.new());
+        let mut lows = vec.Vec::<usize>.new();
+        let mut ups = vec.Vec::<usize>.new();
+        for i in 0usize..old.len() {
+            let k = ms_coeff(old[i].ms.as_slice(), var);
+            if bi_is_zero(&k) {
+                cs.cons.push(con_clone(&old[i]));
+                continue;
+            }
+            if old[i].lo_j != NOJ {
+                if k.neg { ups.push(old[i].lo_j); } else { lows.push(old[i].lo_j); }
+            }
+            if old[i].hi_j != NOJ {
+                if k.neg { lows.push(old[i].hi_j); } else { ups.push(old[i].hi_j); }
+            }
+        }
+        for a in 0usize..lows.len() {
+            for b in 0usize..ups.len() {
+                let kl = bi_abs(&ms_coeff(om.justs[lows[a]].p.ms.as_slice(), var));
+                let ku = bi_abs(&ms_coeff(om.justs[ups[b]].p.ms.as_slice(), var));
+                let g = bi_gcd_mag(&kl, &ku);
+                let (fl, _) = bi_div_rem_euclid(&ku, &g);
+                let (fu, _) = bi_div_rem_euclid(&kl, &g);
+                let j: usize = combine(om, lows[a], fl, ups[b], fu);
+                add_con(om, cs, j);
+                if cs.clash != NOJ || cs.cons.len() > MAX_CONSTRAINTS {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Facts
+// ---------------------------------------------------------------------------
+
+// Opens reducible definitions, `(fun x => t) a` and the like at the head of a proposition
+fn whnf_prop(om: &Om, env: &mut arena_ast.Env, e0: u32) -> u32 {
+    let mut cur: u32 = arena_ast.ex_consume_mdata(env, e0);
+    for _ in 0u32..32u32 {
+        let h: u32 = arena_ast.ex_get_app_fn(env, cur);
+        let kind: u32 = arena_ast.node(env, h).kind;
+        if kind == arena_ast.EK_FORALL || kind == arena_ast.EK_SORT || op_of(om, env, h) != OP_NONE {
+            return cur;
+        }
+        if kind != arena_ast.EK_CONST {
+            let w: u32 = whnf_core_safe(env, cur);
+            if w == cur {
+                return cur;
+            }
+            cur = w;
+            continue;
+        }
+        let opened: u32 = open_reducible(env, cur);
+        if opened == cur {
+            return cur;
+        }
+        cur = opened;
+    }
+    return cur;
+}
+
+fn is_false_const(env: &arena_ast.Env, e: u32) -> bool {
+    return arena_ast.node(env, e).kind == arena_ast.EK_CONST && name_eq_str(env, arena_ast.node(env, e).a, b"False");
+}
+
+fn classical(env: &mut arena_ast.Env, p: u32) -> u32 {
+    return call1(env, b"Classical.propDecidable", p);
+}
+
+// `pf : x <= y` or `x = y` for the integers `x` and `y`
+fn add_int_fact(om: &mut Om, env: &mut arena_ast.Env, cs: &mut Cons, is_eq: bool, x: u32, y: u32, pf0: u32, deps: u64) {
+    let a: usize = lin_int(om, env, x);
+    let b: usize = lin_int(om, env, y);
+    let mut pf: u32 = pf0;
+    let (pa, pb) = (om.lins[a].pf, om.lins[b].pf);
+    let (sa, ia) = (om.lins[a].lhs, om.lins[a].ie);
+    let (sb, ib) = (om.lins[b].lhs, om.lins[b].ie);
+    if is_eq {
+        if !no_pf(pa) {
+            let back: u32 = int_symm(env, sa, ia, pa);
+            pf = int_trans(env, ia, sa, y, back, pf);
+        }
+        if !no_pf(pb) {
+            pf = int_trans(env, ia, sb, ib, pf, pb);
+        }
+    } else {
+        if !no_pf(pa) {
+            let back: u32 = int_symm(env, sa, ia, pa);
+            let le: u32 = call3(env, b"Int.le_of_eq", ia, sa, back);
+            let args: [u32; 5] = [ia, sa, y, le, pf];
+            pf = mk_apps(env, b"Int.le_trans", &args);
+        }
+        if !no_pf(pb) {
+            let le: u32 = call3(env, b"Int.le_of_eq", sb, ib, pb);
+            let args: [u32; 5] = [ia, sb, ib, pf, le];
+            pf = mk_apps(env, b"Int.le_trans", &args);
+        }
+    }
+    let p = pol_comb(&om.lins[a].p, &bi_one(), &om.lins[b].p, &bi_neg_one());
+    let (ra, rb) = (om.lins[a].rx, om.lins[b].rx);
+    let mut j: usize = push_given(om, is_eq, p, ra, rb, pf, deps);
+    for i in 0usize..cs.elims.len() {
+        let (ej, v) = cs.elims[i];
+        j = subst_in(om, ej, j, v);
+    }
+    add_con(om, cs, j);
+    solve_equalities(om, env, cs);
+}
+
+const REL_EQ: u32 = 1u32;
+const REL_LE: u32 = 2u32;
+const REL_LT: u32 = 3u32;
+
+// `pf : x rel y` for the type `ty`; says whether the type is one that is known here
+fn add_rel(om: &mut Om, env: &mut arena_ast.Env, cs: &mut Cons, ty0: u32, rel: u32, x: u32, y: u32, pf0: u32, deps: u64) -> bool {
+    let ty: u32 = whnf_prop(om, env, ty0);
+    let (h, targs) = arena_ast.ex_get_app_args(env, ty);
+    let dom: u32 = op_of(om, env, h);
+    let mut a: u32 = x;
+    let mut b: u32 = y;
+    let mut pf: u32 = pf0;
+    if dom == OP_FIN && targs.len() == 1usize {
+        let n: u32 = targs[0usize];
+        let f: &[u8] = if rel == REL_EQ then b"Fin.val_congr" else if rel == REL_LE then b"Fin.val_le_of_le" else b"Fin.val_add_one_le_of_lt";
+        pf = call4(env, f, n, a, b, pf);
+        a = call2(env, b"Fin.val", n, a);
+        b = call2(env, b"Fin.val", n, b);
+        if rel == REL_LT {
+            let one: u32 = mk_nat_u64(env, 1u64);
+            a = call2(env, b"Nat.add", a, one);
+        }
+    } else if dom != OP_NAT && dom != OP_INT {
+        return false;
+    }
+    let is_lt: bool = rel == REL_LT && dom != OP_FIN;
+    if dom != OP_INT {
+        let f: &[u8] = if rel == REL_EQ then b"Lean.Omega.Int.ofNat_congr" else if is_lt then b"Lean.Omega.Int.ofNat_lt_of_lt" else b"Lean.Omega.Int.ofNat_le_of_le";
+        pf = call3(env, f, a, b, pf);
+        a = call1(env, b"Int.ofNat", a);
+        b = call1(env, b"Int.ofNat", b);
+    }
+    if is_lt {
+        pf = call3(env, b"Int.add_one_le_of_lt", a, b, pf);
+        let one: u32 = mk_int_lit(env, &bi_one());
+        a = call2(env, b"Int.add", a, one);
+    }
+    add_int_fact(om, env, cs, rel == REL_EQ, a, b, pf, deps);
+    return true;
+}
+
+fn is_prop_ty(env: &mut arena_ast.Env, ty: u32) -> bool {
+    return is_prop_safe(env, ty);
+}
+
+// Takes `pf : ty` apart. Returns how many usable facts came out.
+rec fn add_fact(om: &mut Om, env: &mut arena_ast.Env, pr: &mut Prob, ty0: u32, pf: u32, deps: u64) -> u32 {
+    if pr.cs.clash != NOJ {
+        return 0u32;
+    }
+    let ty: u32 = whnf_prop(om, env, ty0);
+    if arena_ast.node(env, ty).kind == arena_ast.EK_FORALL {
+        let a: u32 = arena_ast.node(env, ty).b;
+        let b: u32 = arena_ast.node(env, ty).c;
+        if arena_ast.ex_loose_bvar_range(env, b) != 0u32 || !is_prop_ty(env, a) || !is_prop_ty(env, b) {
+            return 0u32;
+        }
+        if is_false_const(env, b) {
+            return add_not(om, env, pr, a, pf, deps);
+        }
+        let inst: u32 = classical(env, a);
+        let or_pf: u32 = call4(env, b"Decidable.not_or_of_imp", a, b, inst, pf);
+        let na: u32 = call1(env, b"Not", a);
+        let or_ty: u32 = call2(env, b"Or", na, b);
+        return add_fact(om, env, pr, or_ty, or_pf, deps);
+    }
+    let (h, args) = arena_ast.ex_get_app_args(env, ty);
+    let op: u32 = op_of(om, env, h);
+    let n: usize = args.len();
+    if op < OP_EQ || op > OP_FALSE {
+        return 0u32;
+    }
+    if op == OP_FALSE {
+        let one = pol_const(bi_one());
+        let j: usize = push_given(om, false, one, 0u32, 0u32, pf, deps);
+        om.justs[j].op = JN_FALSE;
+        pr.cs.clash = j;
+        return 1u32;
+    }
+    if op == OP_EQ && n == 3usize {
+        return if add_rel(om, env, &mut pr.cs, args[0usize], REL_EQ, args[1usize], args[2usize], pf, deps) then 1u32 else 0u32;
+    }
+    if (op == OP_LE || op == OP_LT) && n == 4usize {
+        return if add_rel(om, env, &mut pr.cs, args[0usize], if op == OP_LE then REL_LE else REL_LT, args[2usize], args[3usize], pf, deps) then 1u32 else 0u32;
+    }
+    if (op == OP_GE || op == OP_GT) && n == 4usize {
+        // `x >= y` is `y <= x` by unfolding
+        return if add_rel(om, env, &mut pr.cs, args[0usize], if op == OP_GE then REL_LE else REL_LT, args[3usize], args[2usize], pf, deps) then 1u32 else 0u32;
+    }
+    if (op == OP_NAT_LE || op == OP_NAT_LT || op == OP_INT_LE || op == OP_INT_LT) && n == 2usize {
+        let dom: u32 = cst(env, if op == OP_NAT_LE || op == OP_NAT_LT then b"Nat" else b"Int");
+        let rel: u32 = if op == OP_NAT_LE || op == OP_INT_LE then REL_LE else REL_LT;
+        return if add_rel(om, env, &mut pr.cs, dom, rel, args[0usize], args[1usize], pf, deps) then 1u32 else 0u32;
+    }
+    if op == OP_NE && n == 3usize {
+        let ne: Option<(u32, u32)> = split_ne(om, env, args[0usize], args[1usize], args[2usize], pf);
+        let Option.Some((or_ty, or_pf)) = ne else {
+            return 0u32;
+        };
+        return add_fact(om, env, pr, or_ty, or_pf, deps);
+    }
+    if op == OP_DVD && n == 4usize {
+        let tw: u32 = whnf_prop(om, env, args[0usize]);
+        let dom: u32 = op_of(om, env, tw);
+        let f: &[u8] = if dom == OP_NAT then b"Nat.mod_eq_zero_of_dvd" else b"Int.emod_eq_zero_of_dvd";
+        if dom != OP_NAT && dom != OP_INT {
+            return 0u32;
+        }
+        let eq_pf: u32 = call3(env, f, args[2usize], args[3usize], pf);
+        return add_typed(om, env, pr, eq_pf, deps);
+    }
+    if op == OP_NOT && n == 1usize {
+        return add_not(om, env, pr, args[0usize], pf, deps);
+    }
+    if op == OP_AND && n == 2usize {
+        let l: u32 = call3(env, b"And.left", args[0usize], args[1usize], pf);
+        let r: u32 = call3(env, b"And.right", args[0usize], args[1usize], pf);
+        let nl: u32 = add_fact(om, env, pr, args[0usize], l, deps);
+        let nr: u32 = add_fact(om, env, pr, args[1usize], r, deps);
+        return nl + nr;
+    }
+    if op == OP_IFF && n == 2usize {
+        let inst: u32 = classical(env, args[1usize]);
+        let or_pf: u32 = call4(env, b"Lean.Omega.Decidable.and_or_not_and_not_of_iff", args[0usize], args[1usize], inst, pf);
+        return add_typed(om, env, pr, or_pf, deps);
+    }
+    if (op == OP_EXISTS || op == OP_SUBTYPE) && n == 2usize {
+        let Option.Some(lv) = infer_sort_lv_opt(env, args[0usize]) else {
+            return 0u32;
+        };
+        let c: u32 = cst1(env, if op == OP_EXISTS then b"Exists.choose_spec" else b"Subtype.property", lv);
+        let chosen: u32 = mk_app3(env, c, args[0usize], args[1usize], pf);
+        return add_typed(om, env, pr, chosen, deps);
+    }
+    if op == OP_OR && n == 2usize {
+        for i in 0usize..pr.ors.len() {
+            if pr.ors[i].0 == ty {
+                return 1u32;
+            }
+        }
+        pr.ors.push((ty, pf, deps));
+        return 1u32;
+    }
+    return 0u32;
+}
+
+rec fn add_typed(om: &mut Om, env: &mut arena_ast.Env, pr: &mut Prob, pf: u32, deps: u64) -> u32 {
+    let Option.Some(ty) = infer_ty_opt(env, pf) else {
+        return 0u32;
+    };
+    return add_fact(om, env, pr, ty, pf, deps);
+}
+
+// `x < y \/ y < x` from `pf : x != y`
+fn split_ne(om: &Om, env: &mut arena_ast.Env, ty: u32, x: u32, y: u32, pf: u32) -> Option<(u32, u32)> {
+    let tw: u32 = whnf_prop(om, env, ty);
+    let (h, targs) = arena_ast.ex_get_app_args(env, tw);
+    let dom: u32 = op_of(om, env, h);
+    let mut r: u32 = arena_ast.NONE_ID;
+    if dom == OP_NAT {
+        r = call3(env, b"Nat.lt_or_gt_of_ne", x, y, pf);
+    } else if dom == OP_INT {
+        r = call3(env, b"Int.lt_or_gt_of_ne", x, y, pf);
+    } else if dom == OP_FIN && targs.len() == 1usize {
+        r = call4(env, b"Lean.Omega.Fin.lt_or_gt_of_ne", targs[0usize], x, y, pf);
+    } else {
+        return Option.None;
+    }
+    let Option.Some(or_ty) = infer_ty_opt(env, r) else {
+        return Option.None;
+    };
+    return Option.Some((or_ty, r));
+}
+
+// Facts from `pf : Not p`
+rec fn add_not(om: &mut Om, env: &mut arena_ast.Env, pr: &mut Prob, p0: u32, pf: u32, deps: u64) -> u32 {
+    let p: u32 = whnf_prop(om, env, p0);
+    if arena_ast.node(env, p).kind == arena_ast.EK_FORALL {
+        let a: u32 = arena_ast.node(env, p).b;
+        let b: u32 = arena_ast.node(env, p).c;
+        if arena_ast.ex_loose_bvar_range(env, b) != 0u32 || !is_prop_ty(env, a) || !is_prop_ty(env, b) {
+            return 0u32;
+        }
+        let inst: u32 = classical(env, a);
+        if is_false_const(env, b) {
+            let q: u32 = call3(env, b"Decidable.of_not_not", a, inst, pf);
+            return add_fact(om, env, pr, a, q, deps);
+        }
+        let and_pf: u32 = call4(env, b"Lean.Omega.Decidable.and_not_of_not_imp", a, b, inst, pf);
+        return add_typed(om, env, pr, and_pf, deps);
+    }
+    let (h, args) = arena_ast.ex_get_app_args(env, p);
+    let op: u32 = op_of(om, env, h);
+    let n: usize = args.len();
+    if (op == OP_LE || op == OP_LT || op == OP_GE || op == OP_GT) && n == 4usize {
+        let swap: bool = op == OP_GE || op == OP_GT;
+        let le: bool = op == OP_LE || op == OP_GE;
+        return not_rel(om, env, pr, args[0usize], le, if swap then args[3usize] else args[2usize], if swap then args[2usize] else args[3usize], pf, deps);
+    }
+    if (op == OP_NAT_LE || op == OP_NAT_LT || op == OP_INT_LE || op == OP_INT_LT) && n == 2usize {
+        let dom: u32 = cst(env, if op == OP_NAT_LE || op == OP_NAT_LT then b"Nat" else b"Int");
+        return not_rel(om, env, pr, dom, op == OP_NAT_LE || op == OP_INT_LE, args[0usize], args[1usize], pf, deps);
+    }
+    if op == OP_EQ && n == 3usize {
+        let ne: Option<(u32, u32)> = split_ne(om, env, args[0usize], args[1usize], args[2usize], pf);
+        let Option.Some((or_ty, or_pf)) = ne else {
+            return 0u32;
+        };
+        return add_fact(om, env, pr, or_ty, or_pf, deps);
+    }
+    if op == OP_NE && n == 3usize {
+        let Option.Some(lv) = infer_sort_lv_opt(env, args[0usize]) else {
+            return 0u32;
+        };
+        let c: u32 = cst1(env, b"Eq", lv);
+        let eq: u32 = mk_app3(env, c, args[0usize], args[1usize], args[2usize]);
+        let inst: u32 = classical(env, eq);
+        let q: u32 = call3(env, b"Decidable.of_not_not", eq, inst, pf);
+        return add_fact(om, env, pr, eq, q, deps);
+    }
+    if op == OP_DVD && n == 4usize {
+        let tw: u32 = whnf_prop(om, env, args[0usize]);
+        let dom: u32 = op_of(om, env, tw);
+        if dom != OP_NAT && dom != OP_INT {
+            return 0u32;
+        }
+        let q: u32 = call3(env, if dom == OP_NAT then b"Nat.emod_pos_of_not_dvd" else b"Int.emod_pos_of_not_dvd", args[2usize], args[3usize], pf);
+        return add_typed(om, env, pr, q, deps);
+    }
+    if op == OP_NOT && n == 1usize {
+        let inst: u32 = classical(env, args[0usize]);
+        let q: u32 = call3(env, b"Decidable.of_not_not", args[0usize], inst, pf);
+        return add_fact(om, env, pr, args[0usize], q, deps);
+    }
+    if op == OP_OR && n == 2usize {
+        let q: u32 = call3(env, b"Lean.Omega.and_not_not_of_not_or", args[0usize], args[1usize], pf);
+        return add_typed(om, env, pr, q, deps);
+    }
+    if (op == OP_AND || op == OP_IFF) && n == 2usize {
+        let i0: u32 = classical(env, args[0usize]);
+        let i1: u32 = classical(env, args[1usize]);
+        let all: [u32; 5] = [args[0usize], args[1usize], i0, i1, pf];
+        let q: u32 = mk_apps(env, if op == OP_AND then b"Lean.Omega.Decidable.or_not_not_of_not_and" else b"Lean.Omega.Decidable.and_not_or_not_and_of_not_iff", &all);
+        return add_typed(om, env, pr, q, deps);
+    }
+    return 0u32;
+}
+
+// `pf : Not (x <= y)` or `Not (x < y)`
+fn not_rel(om: &mut Om, env: &mut arena_ast.Env, pr: &mut Prob, ty0: u32, le: bool, x: u32, y: u32, pf: u32, deps: u64) -> u32 {
+    let ty: u32 = whnf_prop(om, env, ty0);
+    let (h, targs) = arena_ast.ex_get_app_args(env, ty);
+    let dom: u32 = op_of(om, env, h);
+    let mut q: u32 = arena_ast.NONE_ID;
+    if dom == OP_NAT {
+        q = call3(env, if le then b"Nat.lt_of_not_le" else b"Nat.le_of_not_lt", x, y, pf);
+    } else if dom == OP_INT {
+        q = call3(env, if le then b"Lean.Omega.Int.lt_of_not_le" else b"Lean.Omega.Int.le_of_not_lt", x, y, pf);
+    } else if dom == OP_FIN && targs.len() == 1usize {
+        q = call4(env, if le then b"Lean.Omega.Fin.lt_of_not_le" else b"Lean.Omega.Fin.le_of_not_lt", targs[0usize], x, y, pf);
+    } else {
+        return 0u32;
+    }
+    return if add_rel(om, env, &mut pr.cs, ty, if le then REL_LT else REL_LE, y, x, q, deps) then 1u32 else 0u32;
+}
+
+// Looks at all waiting facts and at those that come up on the way
+fn process_facts(om: &mut Om, env: &mut arena_ast.Env, pr: &mut Prob) -> u32 {
+    let mut count: u32 = 0u32;
+    loop {
+        let Option.Some((ty, pf, deps)) = om.facts.pop() else {
+            return count;
+        };
+        if pr.cs.clash != NOJ {
+            om.facts.clear();
+            return count;
+        }
+        let mut old: bool = false;
+        for i in 0usize..pr.done.len() {
+            old = old || pr.done[i] == ty;
+        }
+        if old {
+            continue;
+        }
+        pr.done.push(ty);
+        count = count +| add_fact(om, env, pr, ty, pf, deps);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Case splits
+// ---------------------------------------------------------------------------
+
+fn prob_clone(pr: &Prob) -> Prob {
+    let mut ors = vec.Vec::<(u32, u32, u64)>.new();
+    ors.extend_from_slice(pr.ors.as_slice());
+    return Prob.{ cs: cons_clone(&pr.cs), ors: ors, done: lkernel.clone_u32_vec(pr.done.as_slice()) };
+}
+
+// One case of a disjunction: `h : ty`. `NOJ` when that says nothing new, an error when it is open.
+rec fn refute_case(om: &mut Om, env: &mut arena_ast.Env, trees: &mut vec.Vec<Tree>, pr0: &Prob, ty: u32, h: u32, must: bool) -> Option<usize> {
+    let n_seen: usize = om.seen.len();
+    let mut was_on = vec.Vec::<bool>.with_capacity(om.atoms.len());
+    for i in 0usize..om.atoms.len() {
+        was_on.push(om.atoms[i].on);
+    }
+    let level: usize = om.cases.len();
+    om.cases.push(h);
+    let mut pr = prob_clone(pr0);
+    om.facts.push((ty, h, case_bit(level)));
+    let n: u32 = process_facts(om, env, &mut pr);
+    let mut r: Option<usize> = Option.Some(NOJ);
+    if n > 0u32 || must {
+        r = refute(om, env, trees, &mut pr);
+    }
+    let _ = om.cases.pop();
+    // What was learnt about atoms belongs to this case
+    om.seen.truncate(n_seen);
+    for i in 0usize..om.atoms.len() {
+        om.atoms[i].on = i < was_on.len() && was_on[i];
+    }
+    return r;
+}
+
+// A refutation of `pr`, the disjunctions tried last first
+rec fn refute(om: &mut Om, env: &mut arena_ast.Env, trees: &mut vec.Vec<Tree>, pr: &mut Prob) -> Option<usize> {
+    let mut clash: usize = pr.cs.clash;
+    if clash == NOJ {
+        let mut cs = cons_clone(&pr.cs);
+        run_elimination(om, env, &mut cs);
+        clash = cs.clash;
+    }
+    if clash != NOJ {
+        trees.push(Tree.{
+            j: clash, or_pf: 0u32, left_ty: 0u32, right_ty: 0u32, left_h: 0u32, right_h: 0u32,
+            left: NOJ, right: NOJ, deps: om.justs[clash].deps,
+        });
+        return Option.Some(trees.len() - 1usize);
+    }
+    let bit: u64 = case_bit(om.cases.len());
+    loop {
+        let Option.Some((or_ty, or_pf, or_deps)) = pr.ors.pop() else {
+            om.open = open_message(om, env, &pr.cs);
+            return Option.None;
+        };
+        if om.splits >= MAX_CASE_SPLITS {
+            return Option.None;
+        }
+        om.splits = om.splits + 1u32;
+        let (_, sides) = arena_ast.ex_get_app_args(env, or_ty);
+        let nm: u32 = arena_ast.name_str(env, 0u32, b"h");
+        let hl: u32 = arena_ast.env_mk_fvar(env, nm, arena_ast.BI_DEFAULT, sides[0usize], arena_ast.NONE_ID);
+        let Option.Some(left) = refute_case(om, env, trees, pr, sides[0usize], hl, false) else {
+            return Option.None;
+        };
+        if left == NOJ {
+            continue;
+        }
+        if trees[left].deps & bit == 0u64 {
+            // The case was not needed
+            return Option.Some(left);
+        }
+        let hr: u32 = arena_ast.env_mk_fvar(env, nm, arena_ast.BI_DEFAULT, sides[1usize], arena_ast.NONE_ID);
+        let Option.Some(right) = refute_case(om, env, trees, pr, sides[1usize], hr, true) else {
+            return Option.None;
+        };
+        if trees[right].deps & bit == 0u64 {
+            return Option.Some(right);
+        }
+        trees.push(Tree.{
+            j: NOJ, or_pf: or_pf, left_ty: sides[0usize], right_ty: sides[1usize], left_h: hl, right_h: hr,
+            left: left, right: right, deps: or_deps | ((trees[left].deps | trees[right].deps) & (if om.cases.len() < 63usize then ~bit else ~0u64)),
+        });
+        return Option.Some(trees.len() - 1usize);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Proof terms
+// ---------------------------------------------------------------------------
+
+struct Render {
+    ctx: u32,
+    refl: u32,
+    // For each `Just`: its polynomial and, for this `ctx`, its proof
+    pols: vec.Vec<u32>,
+    pfs: vec.Vec<u32>,
+    add_c: u32,
+    num_c: u32,
+    comb: u32,
+}
+
+// The atoms as an `RArray Int`, a balanced tree
+rec fn mk_ctx(env: &mut arena_ast.Env, es: &[u32], lo: usize, hi: usize) -> u32 {
+    let lz: u32 = env.l_zero;
+    let int_ty: u32 = cst(env, b"Int");
+    if hi - lo == 1usize {
+        let c: u32 = cst1(env, b"Lean.RArray.leaf", lz);
+        return mk_app2(env, c, int_ty, es[lo]);
+    }
+    let mid: usize = lo + (hi - lo) / 2usize;
+    let l: u32 = mk_ctx(env, es, lo, mid);
+    let r: u32 = mk_ctx(env, es, mid, hi);
+    let c: u32 = cst1(env, b"Lean.RArray.branch", lz);
+    let at: u32 = mk_nat_u64(env, mid as u64);
+    return mk_app4(env, c, int_ty, at, l, r);
+}
+
+// The atoms that belong to a case outside of `path` cannot be named there
+fn ctx_for(om: &Om, env: &mut arena_ast.Env, path: &[u32]) -> u32 {
+    let zero: u32 = mk_int_lit(env, &bi_zero());
+    let mut es = vec.Vec::<u32>.with_capacity(om.atoms.len() + 1usize);
+    for i in 0usize..om.atoms.len() {
+        let mut here: bool = om.atoms[i].of_case == arena_ast.NONE_ID;
+        for k in 0usize..path.len() {
+            here = here || path[k] == om.atoms[i].of_case;
+        }
+        es.push(if here then om.atoms[i].e else zero);
+    }
+    if es.len() == 0usize {
+        es.push(zero);
+    }
+    return mk_ctx(env, es.as_slice(), 0usize, es.len());
+}
+
+fn pol_expr(om: &Om, env: &mut arena_ast.Env, rd: &mut Render, j: usize) -> u32 {
+    if rd.pols[j] != arena_ast.NONE_ID {
+        return rd.pols[j];
+    }
+    let p: &Pol = &om.justs[j].p;
+    let c: u32 = mk_int_lit(env, &p.c);
+    let mut e: u32 = arena_ast.ex_app(env, rd.num_c, c);
+    let mut i: usize = p.ms.len();
+    while i > 0usize {
+        i = i - 1usize;
+        let k: u32 = mk_int_lit(env, &p.ms[i].k);
+        let v: u32 = mk_nat_u64(env, p.ms[i].v as u64);
+        e = mk_app3(env, rd.add_c, k, v, e);
+    }
+    rd.pols[j] = e;
+    return e;
+}
+
+// fun ctx a b p q (hp : p <= 0) (hq : q <= 0) => (_ : a * p + b * q <= 0), with `a` and `b` naturals.
+// `Int.Internal.Linear.le_combine` has fixed factors, the leading coefficients.
+fn mk_comb_lemma(env: &mut arena_ast.Env) -> u32 {
+    let lz: u32 = env.l_zero;
+    let int_ty: u32 = cst(env, b"Int");
+    let nat_ty: u32 = cst(env, b"Nat");
+    let arr: u32 = cst1(env, b"Lean.RArray", lz);
+    let ctx_ty: u32 = arena_ast.ex_app(env, arr, int_ty);
+    let pol_ty: u32 = cst(env, b"Int.Internal.Linear.Poly");
+    let nm: u32 = arena_ast.name_str(env, 0u32, b"x");
+    let none: u32 = arena_ast.NONE_ID;
+    let ctx: u32 = arena_ast.env_mk_fvar(env, nm, arena_ast.BI_DEFAULT, ctx_ty, none);
+    let a: u32 = arena_ast.env_mk_fvar(env, nm, arena_ast.BI_DEFAULT, nat_ty, none);
+    let b: u32 = arena_ast.env_mk_fvar(env, nm, arena_ast.BI_DEFAULT, nat_ty, none);
+    let p: u32 = arena_ast.env_mk_fvar(env, nm, arena_ast.BI_DEFAULT, pol_ty, none);
+    let q: u32 = arena_ast.env_mk_fvar(env, nm, arena_ast.BI_DEFAULT, pol_ty, none);
+    let zero: u32 = mk_int_lit(env, &bi_zero());
+    let dp1: u32 = call2(env, b"Int.Internal.Linear.Poly.denote'", ctx, p);
+    let dq1: u32 = call2(env, b"Int.Internal.Linear.Poly.denote'", ctx, q);
+    let hp_ty: u32 = call2(env, b"Int.le", dp1, zero);
+    let hq_ty: u32 = call2(env, b"Int.le", dq1, zero);
+    let hp: u32 = arena_ast.env_mk_fvar(env, nm, arena_ast.BI_DEFAULT, hp_ty, none);
+    let hq: u32 = arena_ast.env_mk_fvar(env, nm, arena_ast.BI_DEFAULT, hq_ty, none);
+    let ia: u32 = call1(env, b"Int.ofNat", a);
+    let ib: u32 = call1(env, b"Int.ofNat", b);
+    let side: [(u32, u32, u32, u32, u32); 2] = [(ia, a, p, dp1, hp), (ib, b, q, dq1, hq)];
+    let mut prods: [u32; 2] = [0u32, 0u32];
+    let mut pfs: [u32; 2] = [0u32, 0u32];
+    for s in 0usize..2usize {
+        let (ik, k, pol, d1, h) = side[s];
+        // `denote' <= 0` to `denote <= 0`, then times `k`
+        let d: u32 = call2(env, b"Int.Internal.Linear.Poly.denote", ctx, pol);
+        let e: u32 = call2(env, b"Int.Internal.Linear.Poly.denote'_eq_denote", ctx, pol);
+        let back: u32 = int_symm(env, d1, d, e);
+        let le: u32 = call3(env, b"Int.le_of_eq", d, d1, back);
+        let args: [u32; 5] = [d, d1, zero, le, h];
+        let hd: u32 = mk_apps(env, b"Int.le_trans", &args);
+        let nn: u32 = call1(env, b"Int.natCast_nonneg", k);
+        prods[s] = call2(env, b"Int.mul", ik, d);
+        pfs[s] = call4(env, b"Int.mul_nonpos_of_nonneg_of_nonpos", ik, d, nn, hd);
+    }
+    let sum: u32 = call2(env, b"Int.add", prods[0usize], prods[1usize]);
+    let le: u32 = call4(env, b"Int.add_nonpos", prods[0usize], prods[1usize], pfs[0usize], pfs[1usize]);
+    let r: u32 = call4(env, b"Int.Internal.Linear.Poly.combine_mul_k", ia, ib, p, q);
+    let dr1: u32 = call2(env, b"Int.Internal.Linear.Poly.denote'", ctx, r);
+    let dr: u32 = call2(env, b"Int.Internal.Linear.Poly.denote", ctx, r);
+    let e1: u32 = call2(env, b"Int.Internal.Linear.Poly.denote'_eq_denote", ctx, r);
+    let e2_args: [u32; 5] = [ctx, ia, ib, p, q];
+    let e2: u32 = mk_apps(env, b"Int.Internal.Linear.Poly.denote_combine_mul_k", &e2_args);
+    let e: u32 = int_trans(env, dr1, dr, sum, e1, e2);
+    let le_e: u32 = call3(env, b"Int.le_of_eq", dr1, sum, e);
+    let args: [u32; 5] = [dr1, sum, zero, le_e, le];
+    let mut t: u32 = mk_apps(env, b"Int.le_trans", &args);
+    let tys: [u32; 7] = [ctx_ty, nat_ty, nat_ty, pol_ty, pol_ty, hp_ty, hq_ty];
+    let fvs: [u32; 7] = [ctx, a, b, p, q, hp, hq];
+    let mut i: usize = 7usize;
+    while i > 0usize {
+        i = i - 1usize;
+        t = lam_over(env, nm, tys[i], fvs[i], t);
+    }
+    return t;
+}
+
+fn lam_over(env: &mut arena_ast.Env, nm: u32, ty: u32, fv: u32, body: u32) -> u32 {
+    let arr: [u32; 1] = [fv];
+    let abs_body: u32 = lkernel.abstract_fvars_at(env, body, &arr, 0u32);
+    return arena_ast.ex_lam(env, nm, arena_ast.BI_DEFAULT, ty, abs_body);
+}
+
+// The proof of `p.denote' ctx <= 0` or `p.denote' ctx = 0`
+rec fn just_proof(om: &Om, env: &mut arena_ast.Env, rd: &mut Render, j: usize) -> u32 {
+    if rd.pfs[j] != arena_ast.NONE_ID {
+        return rd.pfs[j];
+    }
+    let t: &Just = &om.justs[j];
+    let ctx: u32 = rd.ctx;
+    let refl: u32 = rd.refl;
+    let p: u32 = pol_expr(om, env, rd, j);
+    let mut r: u32 = t.pf;
+    if t.op == JN_FACT {
+        let args: [u32; 6] = [ctx, t.lhs, t.rhs, p, refl, t.pf];
+        r = mk_apps(env, if t.is_eq then b"Int.Internal.Linear.eq_norm_expr" else b"Int.Internal.Linear.le_norm_expr", &args);
+    } else if t.op != JN_FALSE {
+        let pa: u32 = pol_expr(om, env, rd, t.a);
+        let ha: u32 = just_proof(om, env, rd, t.a);
+        if t.op == JN_DIV {
+            let k: u32 = mk_int_lit(env, &t.ka);
+            let args: [u32; 6] = [ctx, pa, p, k, refl, ha];
+            r = mk_apps(env, if t.is_eq then b"Int.Internal.Linear.eq_coeff" else b"Int.Internal.Linear.le_coeff", &args);
+        } else if t.op == JN_LE {
+            let zero: u32 = mk_int_lit(env, &bi_zero());
+            let args: [u32; 6] = [ctx, pa, p, zero, refl, ha];
+            r = mk_apps(env, if t.kb.neg then b"Int.Internal.Linear.eq_le_weaken_neg" else b"Int.Internal.Linear.eq_le_weaken", &args);
+        } else {
+            let pb: u32 = pol_expr(om, env, rd, t.b);
+            let hb: u32 = just_proof(om, env, rd, t.b);
+            if t.op == JN_BOTH {
+                let args: [u32; 6] = [ctx, pa, pb, refl, ha, hb];
+                r = mk_apps(env, b"Int.Internal.Linear.eq_of_le_ge", &args);
+            } else if t.op == JN_SUBST {
+                let v: u32 = mk_nat_u64(env, t.v as u64);
+                let neg: bool = ms_coeff(om.justs[t.a].p.ms.as_slice(), t.v).neg;
+                let args: [u32; 8] = [ctx, v, pa, pb, p, refl, ha, hb];
+                r = mk_apps(env, if neg then b"Int.Internal.Linear.eq_le_subst_nonpos" else b"Int.Internal.Linear.eq_le_subst_nonneg", &args);
+            } else if t.is_eq {
+                let ea: u32 = mk_int_lit(env, &bi_neg(&t.kb));
+                let eb: u32 = mk_int_lit(env, &t.ka);
+                let args: [u32; 9] = [ctx, ea, eb, pa, pb, p, refl, ha, hb];
+                r = mk_apps(env, b"Int.Internal.Linear.eq_eq_subst'", &args);
+            } else {
+                if rd.comb == arena_ast.NONE_ID {
+                    rd.comb = mk_comb_lemma(env);
+                }
+                let ka: u32 = mk_nat_bn(env, bignat.bn_clone(&t.ka.mag));
+                let kb: u32 = mk_nat_bn(env, bignat.bn_clone(&t.kb.mag));
+                let args: [u32; 7] = [ctx, ka, kb, pa, pb, ha, hb];
+                r = arena_ast.ex_mk_apps(env, rd.comb, &args);
+            }
+        }
+    }
+    rd.pfs[j] = r;
+    return r;
+}
+
+// `False` from a constraint without solution
+fn clash_proof(om: &Om, env: &mut arena_ast.Env, rd: &mut Render, j: usize) -> u32 {
+    let h: u32 = just_proof(om, env, rd, j);
+    let t: &Just = &om.justs[j];
+    if t.op == JN_FALSE {
+        return h;
+    }
+    let p: u32 = pol_expr(om, env, rd, j);
+    if t.is_eq && t.p.ms.len() > 0usize {
+        let g: u32 = mk_int_lit(env, &ms_gcd(t.p.ms.as_slice()));
+        let args: [u32; 5] = [rd.ctx, p, g, rd.refl, h];
+        return mk_apps(env, b"Int.Internal.Linear.eq_unsat_coeff", &args);
+    }
+    return call4(env, if t.is_eq then b"Int.Internal.Linear.eq_unsat" else b"Int.Internal.Linear.le_unsat", rd.ctx, p, rd.refl, h);
+}
+
+rec fn tree_proof(om: &Om, env: &mut arena_ast.Env, rd: &mut Render, trees: &[Tree], at: usize, path: &mut vec.Vec<u32>) -> u32 {
+    let t: &Tree = &trees[at];
+    if t.j != NOJ {
+        let ctx: u32 = ctx_for(om, env, path.as_slice());
+        if ctx != rd.ctx {
+            rd.ctx = ctx;
+            rd.pfs = vec.Vec::<u32>.filled(om.justs.len(), arena_ast.NONE_ID);
+        }
+        return clash_proof(om, env, rd, t.j);
+    }
+    let nm: u32 = arena_ast.name_str(env, 0u32, b"h");
+    path.push(t.left_h);
+    let l0: u32 = tree_proof(om, env, rd, trees, t.left, path);
+    let _ = path.pop();
+    path.push(t.right_h);
+    let r0: u32 = tree_proof(om, env, rd, trees, t.right, path);
+    let _ = path.pop();
+    let l: u32 = lam_over(env, nm, t.left_ty, t.left_h, l0);
+    let r: u32 = lam_over(env, nm, t.right_ty, t.right_h, r0);
+    let no: u32 = cst(env, b"False");
+    let args: [u32; 6] = [t.left_ty, t.right_ty, no, t.or_pf, l, r];
+    return mk_apps(env, b"Or.elim", &args);
+}
+
+// a, b, .. z, a_1, ..
+fn push_var_name(v: usize, out: &mut vec.Vec<u8>) {
+    out.push(97u8 + ((v % 26usize) as% u8));
+    if v >= 26usize {
+        out.push(95u8);
+        out.extend_from_slice(bignat.bn_to_dec(&bignat.bn_from_u64((v / 26usize) as u64)).as_slice());
+    }
+}
+
+// Whether the coefficients of `a`, from the first atom on, come before those of `b`
+fn coeffs_before(a: &Con, b: &Con, a_flip: bool, b_flip: bool) -> bool {
+    let mut i: usize = a.ms.len();
+    let mut j: usize = b.ms.len();
+    while i > 0usize && j > 0usize {
+        let x: &Mono = &a.ms[i - 1usize];
+        let y: &Mono = &b.ms[j - 1usize];
+        // The other one has a zero there
+        if x.v < y.v { return x.k.neg != a_flip; }
+        if y.v < x.v { return y.k.neg == b_flip; }
+        let x_neg: bool = x.k.neg != a_flip;
+        let y_neg: bool = y.k.neg != b_flip;
+        if x_neg != y_neg { return x_neg; }
+        let c: i32 = bignat.bn_cmp(&x.k.mag, &y.k.mag);
+        if c != 0i32 { return (c < 0i32) != x_neg; }
+        i = i - 1usize;
+        j = j - 1usize;
+    }
+    return i < j;
+}
+
+// What is known when the search ends without a contradiction, in Lean's words and order
+fn open_message(om: &Om, env: &arena_ast.Env, cs: &Cons) -> vec.Vec<u8> {
+    let mut out = bytes_util.clone_bytes(b"omega could not prove the goal:\n");
+    if cs.cons.len() == 0usize {
+        out.extend_from_slice(b"No usable constraints found. You may need to unfold definitions so `omega` can see linear arithmetic facts about `Nat` and `Int`, which may also involve multiplication, division, and modular remainder by constants.");
+        return out;
+    }
+    out.extend_from_slice(b"a possible counterexample may satisfy the constraints");
+    let one = bi_one();
+    let mut named = vec.Vec::<bool>.filled(om.atoms.len(), false);
+    // The first coefficient is written as a positive one
+    let mut flips = vec.Vec::<bool>.new();
+    let mut order = vec.Vec::<usize>.new();
+    for i in 0usize..cs.cons.len() {
+        let c: &Con = &cs.cons[i];
+        let flip: bool = c.ms.len() > 0usize && c.ms[c.ms.len() - 1usize].k.neg;
+        flips.push(flip);
+        for t in 0usize..c.ms.len() { named[c.ms[t].v as usize] = true; }
+        let mut at: usize = order.len();
+        order.push(i);
+        while at > 0usize && coeffs_before(c, &cs.cons[order[at - 1usize]], flip, flips[order[at - 1usize]]) {
+            order[at] = order[at - 1usize];
+            at = at - 1usize;
+        }
+        order[at] = i;
+    }
+    let mut names = vec.Vec::<usize>.new();
+    let mut n_named: usize = 0usize;
+    for v in 0usize..named.len() {
+        names.push(n_named);
+        if named[v] { n_named = n_named + 1usize; }
+    }
+    for o in 0usize..order.len() {
+        let c: &Con = &cs.cons[order[o]];
+        let flip: bool = flips[order[o]];
+        let is_eq: bool = c.eq_j != NOJ;
+        let has_lo: bool = is_eq || (if flip then c.hi_j else c.lo_j) != NOJ;
+        let has_hi: bool = is_eq || (if flip then c.lo_j else c.hi_j) != NOJ;
+        let lo = if flip then bi_neg(&c.hi) else bi_clone(&c.lo);
+        let hi = if flip then bi_neg(&c.lo) else bi_clone(&c.hi);
+        out.extend_from_slice(b"\n  ");
+        if has_lo && has_hi {
+            push_int(&lo, &mut out);
+            out.extend_from_slice(b" \xe2\x89\xa4 ");
+        }
+        let mut t: usize = c.ms.len();
+        while t > 0usize {
+            t = t - 1usize;
+            let neg: bool = c.ms[t].k.neg != flip;
+            if t + 1usize < c.ms.len() { out.extend_from_slice(if neg then b" - " else b" + "); }
+            let k = bi_abs(&c.ms[t].k);
+            if !bi_eq(&k, &one) {
+                push_int(&k, &mut out);
+                out.push(42u8);
+            }
+            push_var_name(names[c.ms[t].v as usize], &mut out);
+        }
+        out.extend_from_slice(if has_hi then b" \xe2\x89\xa4 " else b" \xe2\x89\xa5 ");
+        push_int(if has_hi then &hi else &lo, &mut out);
+    }
+    out.extend_from_slice(b"\nwhere");
+    for v in 0usize..named.len() {
+        if named[v] {
+            out.extend_from_slice(b"\n ");
+            push_var_name(names[v], &mut out);
+            out.extend_from_slice(b" := ");
+            out.extend_from_slice(arena_ast.pp_expr(env, om.atoms[v].e).as_slice());
+        }
+    }
+    return out;
+}
+
+fn push_int(v: &BigInt, out: &mut vec.Vec<u8>) {
+    if v.neg {
+        out.push(45u8);
+    }
+    out.extend_from_slice(bignat.bn_to_dec(&v.mag).as_slice());
+}
+
+// A proof of `False` from the facts
+fn refute_facts(env: &mut arena_ast.Env, om: &mut Om) -> Result<u32, vec.Vec<u8>> {
+    let mut pr = Prob.{ cs: cons_new(), ors: vec.Vec::<(u32, u32, u64)>.new(), done: vec.Vec::<u32>.new() };
+    let _ = process_facts(om, env, &mut pr);
+    if pr.cs.clash == NOJ && pr.cs.cons.len() == 0usize && pr.cs.elims.len() == 0usize && pr.ors.len() == 0usize {
+        return Result.Err(bytes_util.clone_bytes(b"omega could not prove the goal:\nNo usable constraints found. You may need to unfold definitions so `omega` can see linear arithmetic facts about `Nat` and `Int`, which may also involve multiplication, division, and modular remainder by constants."));
+    }
+    let mut trees = vec.Vec::<Tree>.new();
+    let Option.Some(root) = refute(om, env, &mut trees, &mut pr) else {
+        return Result.Err(if om.splits >= MAX_CASE_SPLITS then bytes_util.clone_bytes(b"omega: too many cases") else bytes_util.clone_bytes(om.open.as_slice()));
+    };
+    let bool_ty: u32 = cst(env, b"Bool");
+    let yes: u32 = cst(env, b"Bool.true");
+    let mut rd = Render.{
+        ctx: arena_ast.NONE_ID, refl: mk_eq_refl_l1(env, bool_ty, yes),
+        pols: vec.Vec::<u32>.filled(om.justs.len(), arena_ast.NONE_ID), pfs: vec.Vec::<u32>.new(),
+        add_c: cst(env, b"Int.Internal.Linear.Poly.add"), num_c: cst(env, b"Int.Internal.Linear.Poly.num"), comb: arena_ast.NONE_ID,
+    };
+    let mut path = vec.Vec::<u32>.new();
+    return Result.Ok(tree_proof(om, env, &mut rd, trees.as_slice(), root, &mut path));
+}
+
+// ---------------------------------------------------------------------------
+// Public API
+// ---------------------------------------------------------------------------
+
+fn hyp_facts(env: &mut arena_ast.Env, om: &mut Om, hyps: &[u32]) {
+    // Last first: the first hypothesis is looked at first
+    let mut i: usize = hyps.len();
+    while i > 0usize {
+        i = i - 1usize;
+        let h: u32 = hyps[i];
+        if arena_ast.node(env, h).kind == arena_ast.EK_FVAR {
+            om.facts.push((env.fvar_types[arena_ast.node(env, h).a as usize], h, 0u64));
+        } else {
+            match infer_ty_opt(env, h) {
+                Option.Some(ty) => { om.facts.push((ty, h, 0u64)); }
+                Option.None => {}
+            }
+        }
+    }
+}
+
+// Whether the linear facts of the hypotheses clash without any case split
+pub fn is_hyps_contradictory(env: &mut arena_ast.Env, hyps: &[u32]) -> bool {
+    let mut om = om_new(env);
+    hyp_facts(env, &mut om, hyps);
+    let mut pr = Prob.{ cs: cons_new(), ors: vec.Vec::<(u32, u32, u64)>.new(), done: vec.Vec::<u32>.new() };
+    let _ = process_facts(&mut om, env, &mut pr);
+    if pr.cs.clash == NOJ {
+        run_elimination(&mut om, env, &mut pr.cs);
+    }
+    return pr.cs.clash != NOJ;
+}
+
+pub fn prove_omega_goal(env: &mut arena_ast.Env, hyps: &[u32], goal_ty: u32) -> Result<u32, vec.Vec<u8>> {
+    let mut om = om_new(env);
+    // As Lean: a hypothesis that is the goal needs no search
+    let mut at: usize = hyps.len();
+    while at > 0usize {
+        at = at - 1usize;
+        if arena_ast.node(env, hyps[at]).kind == arena_ast.EK_FVAR {
+            let ty: u32 = env.fvar_types[arena_ast.node(env, hyps[at]).a as usize];
+            if same_term(&om, env, ty, goal_ty, 0u32) {
+                return Result.Ok(hyps[at]);
+            }
+        }
+    }
+    let mut facts = lkernel.clone_u32_vec(hyps);
+    // Assume what stands before the arrows, then the opposite of the rest (Lean's `falseOrByContra`)
+    let mut goal: u32 = whnf_prop(&om, env, goal_ty);
+    let mut intros = vec.Vec::<(u32, u32, u32)>.new();
+    let mut contra: u32 = arena_ast.NONE_ID;
+    let mut other: u32 = arena_ast.NONE_ID;
+    loop {
+        let (h, args) = arena_ast.ex_get_app_args(env, goal);
+        let op: u32 = op_of(&om, env, h);
+        let no: u32 = cst(env, b"False");
+        let nm: u32 = arena_ast.name_str(env, 0u32, b"h");
+        let mut dom: u32 = arena_ast.NONE_ID;
+        let mut rest: u32 = no;
+        let mut bnm: u32 = nm;
+        if op == OP_FALSE {
+            break;
+        }
+        if arena_ast.node(env, goal).kind == arena_ast.EK_FORALL {
+            bnm = arena_ast.node(env, goal).a;
+            dom = arena_ast.node(env, goal).b;
+            rest = arena_ast.node(env, goal).c;
+        } else if op == OP_NOT && args.len() == 1usize {
+            dom = args[0usize];
+        } else if op == OP_NE && args.len() == 3usize {
+            let Option.Some(lv) = infer_sort_lv_opt(env, args[0usize]) else {
+                break;
+            };
+            let c: u32 = cst1(env, b"Eq", lv);
+            dom = mk_app3(env, c, args[0usize], args[1usize], args[2usize]);
+        }
+        if no_pf(dom) {
+            if is_prop_ty(env, goal) {
+                let not_goal: u32 = call1(env, b"Not", goal);
+                contra = arena_ast.env_mk_fvar(env, nm, arena_ast.BI_DEFAULT, not_goal, arena_ast.NONE_ID);
+                facts.push(contra);
+            } else {
+                other = goal;
+            }
+            break;
+        }
+        let fv: u32 = arena_ast.env_mk_fvar(env, bnm, arena_ast.BI_DEFAULT, dom, arena_ast.NONE_ID);
+        intros.push((bnm, dom, fv));
+        facts.push(fv);
+        let body: u32 = lkernel.inst1(env, rest, fv);
+        goal = whnf_prop(&om, env, body);
+    }
+    hyp_facts(env, &mut om, facts.as_slice());
+    let mut pf: u32 = 0u32;
+    match refute_facts(env, &mut om) {
+        Result.Ok(p) => { pf = p; }
+        Result.Err(e) => { return Result.Err(e); }
+    }
+    if !no_pf(contra) {
+        let not_goal: u32 = call1(env, b"Not", goal);
+        let nm: u32 = arena_ast.name_str(env, 0u32, b"h");
+        let lam: u32 = lam_over(env, nm, not_goal, contra, pf);
+        pf = call2(env, b"Classical.byContradiction", goal, lam);
+    } else if !no_pf(other) {
+        let Option.Some(elim) = mk_false_elim(env, other, pf) else {
+            return Result.Err(bytes_util.clone_bytes(b"omega could not prove the goal"));
+        };
+        pf = elim;
+    }
+    let mut i: usize = intros.len();
+    while i > 0usize {
+        i = i - 1usize;
+        pf = lam_over(env, intros[i].0, intros[i].1, intros[i].2, pf);
+    }
+    return Result.Ok(pf);
+}

@@ -1,0 +1,1850 @@
+// Prints an expression as Lean 4.37.1 does (`ppExpr` with the default options): implicit arguments left out, the
+// notation of the core library, field notation, `x_1` where a name is taken. Notation that a file declares itself
+// comes out in prefix form.
+
+import std.vec;
+import arena_ast;
+import bignat;
+import bytes_util;
+import lkernel;
+import olean_io;
+
+// Precedences of the term syntax
+const P_MAX: u32 = 1024u32;
+const P_LEAD: u32 = 1023u32;
+const P_ARROW: u32 = 25u32;
+
+// `pp.maxSteps`, `pp.deepTerms.threshold`
+const MAX_STEPS: u32 = 5000u32;
+const DEEP_TERMS: u32 = 50u32;
+
+// What the printed text is, where the text around it merges with it
+const F_PLAIN: u32 = 0u32;
+const F_NUM: u32 = 1u32;
+const F_LIST: u32 = 2u32;   // `[a, b]`
+const F_TUPLE: u32 = 3u32;  // `(a, b)`
+const F_EXISTS: u32 = 4u32; // `∃ x, p`
+const F_FORALL: u32 = 5u32; // `∀ (x : A), p`
+const F_FUN: u32 = 6u32;    // `fun x => b`
+const F_SET: u32 = 7u32;    // `{a, b}`
+const F_DOTS: u32 = 8u32;
+
+struct Shown {
+    s: vec.Vec<u8>,
+    // Precedence of the term, and of the term at its open right end (`P_MAX` if nothing can be added there)
+    prec: u32,
+    end: u32,
+    form: u32,
+}
+
+struct Local {
+    id: u32,
+    name: vec.Vec<u8>,
+}
+
+struct Delab {
+    locals: vec.Vec<Local>,
+    steps: u32,
+    depth: u32,
+    // Proofs are written out: the term is one itself
+    proofs: bool,
+}
+
+// One parameter of a function, for the argument that it gets
+struct Param {
+    name: u32,
+    bi: u32,
+    ty: u32,
+    // The value that is taken when the argument is left out, or NONE_ID
+    default_val: u32,
+    is_auto: bool,
+}
+impl Copy for Param {}
+
+view struct Infix {
+    name: &[u8],
+    op: &[u8],
+    prec: u32,
+    left: u32,
+    right: u32,
+}
+impl Copy for Infix {}
+
+static INFIX: [Infix; 47] = [
+    Infix.{ name: b"Eq", op: b"=", prec: 50u32, left: 51u32, right: 51u32 },
+    Infix.{ name: b"Ne", op: b"\xe2\x89\xa0", prec: 50u32, left: 51u32, right: 51u32 },
+    Infix.{ name: b"And", op: b"\xe2\x88\xa7", prec: 35u32, left: 36u32, right: 35u32 },
+    Infix.{ name: b"Or", op: b"\xe2\x88\xa8", prec: 30u32, left: 31u32, right: 30u32 },
+    Infix.{ name: b"Iff", op: b"\xe2\x86\x94", prec: 20u32, left: 21u32, right: 21u32 },
+    Infix.{ name: b"LE.le", op: b"\xe2\x89\xa4", prec: 50u32, left: 51u32, right: 51u32 },
+    Infix.{ name: b"LT.lt", op: b"<", prec: 50u32, left: 51u32, right: 51u32 },
+    Infix.{ name: b"GE.ge", op: b"\xe2\x89\xa5", prec: 50u32, left: 51u32, right: 51u32 },
+    Infix.{ name: b"GT.gt", op: b">", prec: 50u32, left: 51u32, right: 51u32 },
+    Infix.{ name: b"BEq.beq", op: b"==", prec: 50u32, left: 51u32, right: 51u32 },
+    Infix.{ name: b"bne", op: b"!=", prec: 50u32, left: 51u32, right: 51u32 },
+    Infix.{ name: b"HEq", op: b"\xe2\x89\x8d", prec: 50u32, left: 51u32, right: 51u32 },
+    Infix.{ name: b"HAdd.hAdd", op: b"+", prec: 65u32, left: 65u32, right: 66u32 },
+    Infix.{ name: b"HSub.hSub", op: b"-", prec: 65u32, left: 65u32, right: 66u32 },
+    Infix.{ name: b"HMul.hMul", op: b"*", prec: 70u32, left: 70u32, right: 71u32 },
+    Infix.{ name: b"HDiv.hDiv", op: b"/", prec: 70u32, left: 70u32, right: 71u32 },
+    Infix.{ name: b"HMod.hMod", op: b"%", prec: 70u32, left: 70u32, right: 71u32 },
+    Infix.{ name: b"HPow.hPow", op: b"^", prec: 80u32, left: 81u32, right: 80u32 },
+    Infix.{ name: b"HAnd.hAnd", op: b"&&&", prec: 60u32, left: 60u32, right: 61u32 },
+    Infix.{ name: b"HXor.hXor", op: b"^^^", prec: 58u32, left: 58u32, right: 59u32 },
+    Infix.{ name: b"HOr.hOr", op: b"|||", prec: 55u32, left: 55u32, right: 56u32 },
+    Infix.{ name: b"HShiftLeft.hShiftLeft", op: b"<<<", prec: 75u32, left: 75u32, right: 76u32 },
+    Infix.{ name: b"HShiftRight.hShiftRight", op: b">>>", prec: 75u32, left: 75u32, right: 76u32 },
+    Infix.{ name: b"HAppend.hAppend", op: b"++", prec: 65u32, left: 65u32, right: 66u32 },
+    Infix.{ name: b"HSMul.hSMul", op: b"\xe2\x80\xa2", prec: 73u32, left: 74u32, right: 73u32 },
+    Infix.{ name: b"Bool.and", op: b"&&", prec: 35u32, left: 35u32, right: 36u32 },
+    Infix.{ name: b"Bool.or", op: b"||", prec: 30u32, left: 30u32, right: 31u32 },
+    Infix.{ name: b"Dvd.dvd", op: b"\xe2\x88\xa3", prec: 50u32, left: 51u32, right: 51u32 },
+    Infix.{ name: b"List.cons", op: b"::", prec: 67u32, left: 68u32, right: 67u32 },
+    Infix.{ name: b"Prod", op: b"\xc3\x97", prec: 35u32, left: 36u32, right: 35u32 },
+    Infix.{ name: b"PProd", op: b"\xc3\x97'", prec: 35u32, left: 36u32, right: 35u32 },
+    Infix.{ name: b"Sum", op: b"\xe2\x8a\x95", prec: 30u32, left: 31u32, right: 30u32 },
+    Infix.{ name: b"PSum", op: b"\xe2\x8a\x95'", prec: 30u32, left: 31u32, right: 30u32 },
+    Infix.{ name: b"Function.comp", op: b"\xe2\x88\x98", prec: 90u32, left: 91u32, right: 90u32 },
+    Infix.{ name: b"Functor.map", op: b"<$>", prec: 100u32, left: 101u32, right: 100u32 },
+    Infix.{ name: b"HasEquiv.Equiv", op: b"\xe2\x89\x88", prec: 50u32, left: 51u32, right: 51u32 },
+    Infix.{ name: b"HasSubset.Subset", op: b"\xe2\x8a\x86", prec: 50u32, left: 51u32, right: 51u32 },
+    Infix.{ name: b"HasSSubset.SSubset", op: b"\xe2\x8a\x82", prec: 50u32, left: 51u32, right: 51u32 },
+    Infix.{ name: b"Union.union", op: b"\xe2\x88\xaa", prec: 65u32, left: 65u32, right: 66u32 },
+    Infix.{ name: b"Inter.inter", op: b"\xe2\x88\xa9", prec: 70u32, left: 70u32, right: 71u32 },
+    Infix.{ name: b"SDiff.sdiff", op: b"\\", prec: 70u32, left: 71u32, right: 71u32 },
+    Infix.{ name: b"List.IsPrefix", op: b"<+:", prec: 50u32, left: 50u32, right: 51u32 },
+    Infix.{ name: b"List.IsSuffix", op: b"<:+", prec: 50u32, left: 50u32, right: 51u32 },
+    Infix.{ name: b"List.IsInfix", op: b"<:+:", prec: 50u32, left: 50u32, right: 51u32 },
+    Infix.{ name: b"HOrElse.hOrElse", op: b"<|>", prec: 20u32, left: 21u32, right: 20u32 },
+    Infix.{ name: b"HAndThen.hAndThen", op: b">>", prec: 60u32, left: 61u32, right: 60u32 },
+    Infix.{ name: b"Seq.seq", op: b"<*>", prec: 60u32, left: 60u32, right: 61u32 },
+];
+
+// Names of the core library that `export` makes known without their namespace
+static EXPORTED: [&[u8]; 24] = [
+    b"Bool.true",
+    b"Bool.false",
+    b"Bool.or",
+    b"Bool.and",
+    b"Bool.not",
+    b"Option.none",
+    b"Option.some",
+    b"Inhabited.default",
+    b"Decidable.isTrue",
+    b"Decidable.isFalse",
+    b"Decidable.decide",
+    b"Max.max",
+    b"Min.min",
+    b"Bind.bind",
+    b"Pure.pure",
+    b"Hashable.hash",
+    b"Insert.insert",
+    b"Singleton.singleton",
+    b"GetElem.getElem",
+    b"GetElem?.getElem?",
+    b"GetElem?.getElem!",
+    b"SizeOf.sizeOf",
+    b"Ord.compare",
+    b"ForIn.forIn",
+];
+
+fn bytes(s: &[u8]) -> vec.Vec<u8> {
+    return bytes_util.clone_bytes(s);
+}
+
+fn plain(s: vec.Vec<u8>) -> Shown {
+    return Shown.{ s: s, prec: P_MAX, end: P_MAX, form: F_PLAIN };
+}
+
+fn is_name(env: &arena_ast.Env, nm: u32, s: &[u8]) -> bool {
+    let full = arena_ast.name_to_string(env, nm);
+    return bytes_util.bytes_eq(full.as_slice(), s);
+}
+
+// The term as an operand: `min` is the precedence that the place asks for, `next` the one of an operator that follows
+// it, 0 if none does.
+fn push_operand(out: &mut vec.Vec<u8>, t: &Shown, min: u32, next: u32) {
+    if needs_paren(t, min, next) {
+        out.push(40u8);
+        out.extend_from_slice(t.s.as_slice());
+        out.push(41u8);
+    } else {
+        out.extend_from_slice(t.s.as_slice());
+    }
+}
+
+fn needs_paren(t: &Shown, min: u32, next: u32) -> bool {
+    return t.prec < min || (next != 0u32 && t.end <= next && t.end < P_MAX);
+}
+
+// Open right end of a term whose last operand is `t`, read at `right`
+fn end_of(t: &Shown, right: u32) -> u32 {
+    if needs_paren(t, right, 0u32) || t.end > right {
+        return right;
+    }
+    return t.end;
+}
+
+// ---- Names ----
+
+fn has_macro_scopes(env: &arena_ast.Env, nm: u32) -> bool {
+    let mut cur: u32 = nm;
+    while cur != 0u32 {
+        if env.names[cur as usize].kind == arena_ast.NK_STR {
+            let s: &[u8] = env.strings[env.names[cur as usize].str_idx as usize].as_slice();
+            if bytes_util.bytes_eq(s, b"_@") {
+                return true;
+            }
+        }
+        cur = env.names[cur as usize].parent;
+    }
+    return false;
+}
+
+fn erase_macro_scopes(env: &arena_ast.Env, nm: u32) -> u32 {
+    let mut cur: u32 = nm;
+    while cur != 0u32 {
+        if env.names[cur as usize].kind == arena_ast.NK_STR {
+            let s: &[u8] = env.strings[env.names[cur as usize].str_idx as usize].as_slice();
+            if bytes_util.bytes_eq(s, b"_@") {
+                return env.names[cur as usize].parent;
+            }
+        }
+        cur = env.names[cur as usize].parent;
+    }
+    return nm;
+}
+
+fn is_plain_part(s: &[u8]) -> bool {
+    if s.len() == 0usize {
+        return false;
+    }
+    for i in 0usize..s.len() {
+        let c: u8 = s[i];
+        let letter: bool = (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 95u8 || c >= 128u8;
+        let rest: bool = (c >= 48u8 && c <= 57u8) || c == 39u8 || c == 33u8 || c == 63u8;
+        if !letter && !(rest && i > 0usize) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn has_dagger(env: &arena_ast.Env, nm: u32) -> bool {
+    let nd = &env.names[nm as usize];
+    if nd.kind != arena_ast.NK_STR {
+        return false;
+    }
+    let s: &[u8] = env.strings[nd.str_idx as usize].as_slice();
+    for i in 0usize..s.len() {
+        if s[i] == 0xE2u8 && bytes_util.bytes_starts_with(&s[i..s.len()], b"\xE2\x9C\x9D") {
+            return true;
+        }
+    }
+    return false;
+}
+
+// A name as Lean writes it: a part that is no identifier stands between French quotes
+pub fn push_name(env: &arena_ast.Env, nm: u32, out: &mut vec.Vec<u8>) {
+    if nm == 0u32 {
+        out.extend_from_slice(b"[anonymous]");
+        return;
+    }
+    let mut parts = vec.Vec::<u32>.new();
+    let mut cur: u32 = nm;
+    while cur != 0u32 {
+        parts.push(cur);
+        cur = env.names[cur as usize].parent;
+    }
+    // The name of a local that cannot be written, `x✝`, stays as it is
+    let out_of_reach: bool = has_dagger(env, nm);
+    let mut i: usize = parts.len();
+    while i > 0usize {
+        i = i - 1usize;
+        if i + 1usize < parts.len() {
+            out.push(46u8);
+        }
+        let nd = &env.names[parts[i] as usize];
+        if nd.kind == arena_ast.NK_NUM {
+            let dec = bignat.bn_to_dec(&env.bignats[nd.num_idx as usize]);
+            out.extend_from_slice(dec.as_slice());
+            continue;
+        }
+        let s: &[u8] = env.strings[nd.str_idx as usize].as_slice();
+        if out_of_reach || is_plain_part(s) {
+            out.extend_from_slice(s);
+        } else {
+            out.extend_from_slice(b"\xc2\xab");
+            out.extend_from_slice(s);
+            out.extend_from_slice(b"\xc2\xbb");
+        }
+    }
+}
+
+// `_private.Mod.0.foo` is the `foo` of another file and cannot be written here: `foo✝`
+fn const_name(env: &arena_ast.Env, st: &Delab, nm: u32) -> vec.Vec<u8> {
+    let mut out = vec.Vec::<u8>.new();
+    for i in 0usize..env.short_names.len() {
+        if env.short_names[i].0 == nm && !starts_with_local(st, env.short_names[i].1.as_slice()) {
+            out.extend_from_slice(env.short_names[i].1.as_slice());
+            return out;
+        }
+    }
+    let mut parts = vec.Vec::<u32>.new();
+    let mut cur: u32 = nm;
+    while cur != 0u32 {
+        parts.push(cur);
+        cur = env.names[cur as usize].parent;
+    }
+    if parts.len() >= 3usize {
+        let root = &env.names[parts[parts.len() - 1usize] as usize];
+        if root.kind == arena_ast.NK_STR
+            && bytes_util.bytes_eq(env.strings[root.str_idx as usize].as_slice(), b"_private") {
+            let mut i: usize = parts.len();
+            let mut at: usize = 0usize;
+            while i > 0usize {
+                i = i - 1usize;
+                if env.names[parts[i] as usize].kind == arena_ast.NK_NUM {
+                    at = i;
+                    break;
+                }
+            }
+            while at > 0usize {
+                at = at - 1usize;
+                let nd = &env.names[parts[at] as usize];
+                if nd.kind == arena_ast.NK_STR {
+                    if out.len() > 0usize {
+                        out.push(46u8);
+                    }
+                    out.extend_from_slice(env.strings[nd.str_idx as usize].as_slice());
+                }
+            }
+            out.extend_from_slice(b"\xe2\x9c\x9d");
+            return out;
+        }
+    }
+    let full = arena_ast.name_to_string(env, nm);
+    for i in 0usize..EXPORTED.len() {
+        if bytes_util.bytes_eq(EXPORTED[i], full.as_slice()) {
+            out.extend_from_slice(arena_ast.name_last_str(env, nm).as_slice());
+            return out;
+        }
+    }
+    push_name(env, nm, &mut out);
+    if starts_with_local(st, out.as_slice()) {
+        let mut whole = bytes(b"_root_.");
+        whole.extend_from_slice(out.as_slice());
+        return whole;
+    }
+    return out;
+}
+
+// Whether `s` would mean a variable that is there, or a field of it
+fn starts_with_local(st: &Delab, s: &[u8]) -> bool {
+    let mut n: usize = 0usize;
+    while n < s.len() && s[n] != 46u8 { n = n + 1usize; }
+    return uses_name(st, &s[0usize..n]);
+}
+
+fn uses_name(st: &Delab, s: &[u8]) -> bool {
+    for i in 0usize..st.locals.len() {
+        if bytes_util.bytes_eq(st.locals[i].name.as_slice(), s) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn local_name(env: &arena_ast.Env, st: &Delab, id: u32) -> vec.Vec<u8> {
+    let mut i: usize = st.locals.len();
+    while i > 0usize {
+        i = i - 1usize;
+        if st.locals[i].id == id {
+            return bytes(st.locals[i].name.as_slice());
+        }
+    }
+    let mut out = vec.Vec::<u8>.new();
+    push_name(env, erase_macro_scopes(env, env.fvar_names[id as usize]), &mut out);
+    return out;
+}
+
+// Whether a variable of the context with this name stands in `e`
+fn body_uses(env: &arena_ast.Env, st: &Delab, e: u32, s: &[u8]) -> bool {
+    if !arena_ast.ex_has_fvar(env, e) {
+        return false;
+    }
+    let mut stack = vec.Vec::<u32>.new();
+    let mut seen = vec.Vec::<u32>.new();
+    stack.push(e);
+    while true {
+        let Option.Some(x) = stack.pop() else {
+            break;
+        };
+        if !arena_ast.ex_has_fvar(env, x) {
+            continue;
+        }
+        let mut known: bool = false;
+        for i in 0usize..seen.len() {
+            if seen[i] == x {
+                known = true;
+                break;
+            }
+        }
+        if known {
+            continue;
+        }
+        if seen.len() < 512usize {
+            seen.push(x);
+        }
+        let nd = arena_ast.node(env, x);
+        let k: u32 = nd.kind;
+        if k == arena_ast.EK_FVAR {
+            if bytes_util.bytes_eq(local_name(env, st, nd.a).as_slice(), s) {
+                return true;
+            }
+        } else if k == arena_ast.EK_APP {
+            stack.push(nd.a);
+            stack.push(nd.b);
+        } else if k == arena_ast.EK_LAM || k == arena_ast.EK_FORALL {
+            stack.push(nd.b);
+            stack.push(nd.c);
+        } else if k == arena_ast.EK_LET {
+            stack.push(nd.b);
+            stack.push(nd.c);
+            stack.push(nd.d);
+        } else if k == arena_ast.EK_MDATA {
+            stack.push(nd.a);
+        } else if k == arena_ast.EK_PROJ {
+            stack.push(nd.c);
+        }
+    }
+    return false;
+}
+
+// Lean's `getUnusedName`: the name itself, unless it would hide something that the body needs
+fn unused_name(env: &arena_ast.Env, st: &Delab, nm: u32, body: u32, avoid: &[vec.Vec<u8>]) -> vec.Vec<u8> {
+    let mut s = vec.Vec::<u8>.new();
+    if nm == 0u32 {
+        s.push(97u8);
+    } else {
+        push_name(env, erase_macro_scopes(env, nm), &mut s);
+    }
+    if !uses_name(st, s.as_slice()) {
+        return s;
+    }
+    let mut taken: bool = false;
+    for i in 0usize..avoid.len() {
+        if bytes_util.bytes_eq(avoid[i].as_slice(), s.as_slice()) {
+            taken = true;
+        }
+    }
+    if !taken && !body_uses(env, st, body, s.as_slice()) {
+        return s;
+    }
+    let mut i: u32 = 1u32;
+    loop {
+        let mut t = bytes(s.as_slice());
+        t.push(95u8);
+        bytes_util.push_u32_dec(&mut t, i);
+        if !uses_name(st, t.as_slice()) {
+            return t;
+        }
+        i = i + 1u32;
+    }
+}
+
+// ---- Types; an error of the kernel is just "not known" here ----
+
+fn infer(env: &mut arena_ast.Env, e: u32) -> Option<u32> {
+    if env.has_err {
+        return Option.None;
+    }
+    let t: u32 = lkernel.infer_type(env, e, true, 0u32);
+    if env.has_err {
+        env.has_err = false;
+        env.err_msg.clear();
+        return Option.None;
+    }
+    return Option.Some(t);
+}
+
+fn head_normal(env: &mut arena_ast.Env, e: u32) -> u32 {
+    let r: u32 = lkernel.whnf(env, e, 0u32);
+    if env.has_err {
+        env.has_err = false;
+        env.err_msg.clear();
+        return e;
+    }
+    return r;
+}
+
+fn is_prop_type(env: &mut arena_ast.Env, e: u32) -> bool {
+    let Option.Some(t) = infer(env, e) else {
+        return false;
+    };
+    let s: u32 = head_normal(env, t);
+    return arena_ast.node(env, s).kind == arena_ast.EK_SORT && arena_ast.lv_is_always_zero(env, arena_ast.node(env, s).a);
+}
+
+fn is_proof_term(env: &mut arena_ast.Env, e: u32) -> bool {
+    let Option.Some(t) = infer(env, e) else {
+        return false;
+    };
+    return is_prop_type(env, t);
+}
+
+fn head_const(env: &arena_ast.Env, e: u32) -> u32 {
+    let h: u32 = arena_ast.ex_consume_mdata(env, arena_ast.ex_get_app_fn(env, arena_ast.ex_consume_mdata(env, e)));
+    return if arena_ast.node(env, h).kind == arena_ast.EK_CONST then arena_ast.node(env, h).a else arena_ast.NONE_ID;
+}
+
+// Whether the head of a type is `base`, looking through abbreviations
+fn type_is_of(env: &mut arena_ast.Env, ty: u32, base: u32) -> bool {
+    let mut cur: u32 = ty;
+    for _ in 0u32..32u32 {
+        cur = arena_ast.ex_consume_mdata(env, cur);
+        let c: u32 = head_const(env, cur);
+        if c == base {
+            return true;
+        }
+        if c == arena_ast.NONE_ID {
+            return false;
+        }
+        let Option.Some(di) = olean_io.env_ensure_decl(env, c) else {
+            return false;
+        };
+        let d: usize = di as usize;
+        if env.decls[d].kind != arena_ast.DK_DEF || env.decls[d].hint_kind != arena_ast.HINT_ABBREV {
+            return false;
+        }
+        let (h, args) = arena_ast.ex_get_app_args(env, cur);
+        let ps = vec.Vec::<u32>.from_slice(env.decls[d].lparams.as_slice());
+        let ls = arena_ast.ex_get_levels(env, arena_ast.ex_consume_mdata(env, h));
+        let val: u32 = env.decls[d].value;
+        let body: u32 = lkernel.inst_level_params(env, val, ps.as_slice(), ls.as_slice());
+        let applied: u32 = arena_ast.ex_mk_apps(env, body, args.as_slice());
+        cur = beta_head(env, applied);
+    }
+    return false;
+}
+
+pub fn beta_head(env: &mut arena_ast.Env, e: u32) -> u32 {
+    let (h, args) = arena_ast.ex_get_app_args(env, e);
+    let mut f: u32 = h;
+    let mut i: usize = 0usize;
+    while i < args.len() && arena_ast.node(env, f).kind == arena_ast.EK_LAM {
+        let b: u32 = arena_ast.node(env, f).c;
+        f = lkernel.inst1(env, b, args[i]);
+        i = i + 1usize;
+    }
+    if i == 0usize {
+        return e;
+    }
+    let r: u32 = arena_ast.ex_mk_apps(env, f, &args.as_slice()[i..args.len()]);
+    return if i < args.len() then beta_head_more(env, r) else r;
+}
+
+// The rest of `beta_head` when the body of the function is an application of a function again
+fn beta_head_more(env: &mut arena_ast.Env, e: u32) -> u32 {
+    let mut cur: u32 = e;
+    for _ in 0u32..64u32 {
+        let (h, args) = arena_ast.ex_get_app_args(env, cur);
+        if args.len() == 0usize || arena_ast.node(env, h).kind != arena_ast.EK_LAM {
+            return cur;
+        }
+        let b: u32 = arena_ast.node(env, h).c;
+        let f: u32 = lkernel.inst1(env, b, args[0usize]);
+        cur = arena_ast.ex_mk_apps(env, f, &args.as_slice()[1usize..args.len()]);
+    }
+    return cur;
+}
+
+// The parameters of `f` for `args`, and those that follow; empty if the types do not fit
+fn param_kinds(env: &mut arena_ast.Env, f: u32, args: &[u32]) -> vec.Vec<Param> {
+    let mut out = vec.Vec::<Param>.new();
+    let Option.Some(t0) = infer(env, f) else {
+        return out;
+    };
+    let mut ty: u32 = t0;
+    let mut i: usize = 0usize;
+    while i < args.len() + 64usize {
+        if arena_ast.node(env, ty).kind != arena_ast.EK_FORALL {
+            ty = head_normal(env, ty);
+            if arena_ast.node(env, ty).kind != arena_ast.EK_FORALL {
+                break;
+            }
+        }
+        let nd: arena_ast.ExprNode = *arena_ast.node(env, ty);
+        let mut p: Param = Param.{ name: nd.a, bi: nd.binder_info, ty: nd.b, default_val: arena_ast.NONE_ID, is_auto: false };
+        let (h, targs) = arena_ast.ex_get_app_args(env, nd.b);
+        if arena_ast.node(env, h).kind == arena_ast.EK_CONST && targs.len() == 2usize {
+            if is_name(env, arena_ast.node(env, h).a, b"optParam") {
+                p.default_val = targs[1usize];
+                p.ty = targs[0usize];
+            } else if is_name(env, arena_ast.node(env, h).a, b"autoParam") {
+                p.is_auto = true;
+                p.ty = targs[0usize];
+            }
+        }
+        out.push(p);
+        let v: u32 = if i < args.len() then args[i] else arena_ast.env_mk_fvar(env, nd.a, nd.binder_info, nd.b, arena_ast.NONE_ID);
+        ty = lkernel.inst1(env, nd.c, v);
+        i = i + 1usize;
+    }
+    return out;
+}
+
+fn is_implicit(bi: u32) -> bool {
+    return bi != arena_ast.BI_DEFAULT;
+}
+
+// ---- Terms ----
+
+fn dots() -> Shown {
+    return Shown.{ s: bytes(b"\xe2\x8b\xaf"), prec: P_MAX, end: P_MAX, form: F_DOTS };
+}
+
+rec fn push_level(env: &arena_ast.Env, l: u32, out: &mut vec.Vec<u8>, atomic: bool) {
+    let mut add: u32 = 0u32;
+    let mut cur: u32 = l;
+    while env.levels[cur as usize].kind == arena_ast.LK_SUCC {
+        add = add + 1u32;
+        cur = env.levels[cur as usize].a;
+    }
+    let k: u32 = env.levels[cur as usize].kind;
+    if k == arena_ast.LK_ZERO {
+        bytes_util.push_u32_dec(out, add);
+        return;
+    }
+    let paren: bool = atomic && (add > 0u32 || k != arena_ast.LK_PARAM);
+    if paren {
+        out.push(40u8);
+    }
+    if k == arena_ast.LK_PARAM {
+        push_name(env, env.levels[cur as usize].a, out);
+    } else {
+        if add > 0u32 {
+            out.push(40u8);
+        }
+        out.extend_from_slice(if k == arena_ast.LK_MAX then b"max " else b"imax ");
+        push_level(env, env.levels[cur as usize].a, out, true);
+        out.push(32u8);
+        push_level(env, env.levels[cur as usize].b, out, true);
+        if add > 0u32 {
+            out.push(41u8);
+        }
+    }
+    if add > 0u32 {
+        out.extend_from_slice(b" + ");
+        bytes_util.push_u32_dec(out, add);
+    }
+    if paren {
+        out.push(41u8);
+    }
+}
+
+fn dl_sort(env: &arena_ast.Env, l: u32) -> Shown {
+    if arena_ast.lv_is_always_zero(env, l) {
+        return plain(bytes(b"Prop"));
+    }
+    if env.levels[l as usize].kind == arena_ast.LK_SUCC {
+        let inner: u32 = env.levels[l as usize].a;
+        if arena_ast.lv_is_always_zero(env, inner) {
+            return plain(bytes(b"Type"));
+        }
+        let mut s = bytes(b"Type ");
+        push_level(env, inner, &mut s, true);
+        return Shown.{ s: s, prec: P_LEAD, end: P_MAX, form: F_PLAIN };
+    }
+    let mut s = bytes(b"Sort ");
+    push_level(env, l, &mut s, true);
+    return Shown.{ s: s, prec: P_LEAD, end: P_MAX, form: F_PLAIN };
+}
+
+fn push_quoted_char(out: &mut vec.Vec<u8>, c: u8, quote: u8) {
+    if c == 10u8 {
+        out.extend_from_slice(b"\\n");
+    } else if c == 9u8 {
+        out.extend_from_slice(b"\\t");
+    } else if c == 92u8 {
+        out.extend_from_slice(b"\\\\");
+    } else if c == quote {
+        out.push(92u8);
+        out.push(c);
+    } else if c < 32u8 || c == 127u8 {
+        out.extend_from_slice(b"\\x");
+        let hi: u8 = c >> 4u8;
+        let lo: u8 = c & 15u8;
+        out.push(if hi < 10u8 then 48u8 + hi else 87u8 + hi);
+        out.push(if lo < 10u8 then 48u8 + lo else 87u8 + lo);
+    } else {
+        out.push(c);
+    }
+}
+
+pub fn quote_string(s: &[u8]) -> vec.Vec<u8> {
+    let mut out = vec.Vec::<u8>.new();
+    out.push(34u8);
+    for i in 0usize..s.len() {
+        push_quoted_char(&mut out, s[i], 34u8);
+    }
+    out.push(34u8);
+    return out;
+}
+
+fn dec_of_lit(env: &arena_ast.Env, e: u32) -> vec.Vec<u8> {
+    return bignat.bn_to_dec(&env.bignats[arena_ast.node(env, e).a as usize]);
+}
+
+fn number(s: vec.Vec<u8>) -> Shown {
+    return Shown.{ s: s, prec: P_MAX, end: P_MAX, form: F_NUM };
+}
+
+rec fn dl(env: &mut arena_ast.Env, st: &mut Delab, e: u32) -> Shown {
+    if st.steps >= MAX_STEPS {
+        return dots();
+    }
+    st.steps = st.steps + 1u32;
+    let nd: arena_ast.ExprNode = *arena_ast.node(env, e);
+    let k: u32 = nd.kind;
+    if k == arena_ast.EK_BVAR {
+        let mut s = bytes(b"#");
+        bytes_util.push_u32_dec(&mut s, nd.a);
+        return plain(s);
+    }
+    if k == arena_ast.EK_FVAR {
+        return plain(local_name(env, st, nd.a));
+    }
+    if k == arena_ast.EK_SORT {
+        return dl_sort(env, nd.a);
+    }
+    if k == arena_ast.EK_LIT_NAT {
+        return number(dec_of_lit(env, e));
+    }
+    if k == arena_ast.EK_LIT_STR {
+        return plain(quote_string(env.strings[nd.a as usize].as_slice()));
+    }
+    if st.depth > DEEP_TERMS {
+        let excess: u32 = st.depth - DEEP_TERMS;
+        let limit: u32 = if excess >= DEEP_TERMS / 4u32 then 0u32 else DEEP_TERMS / 4u32 - excess;
+        if k != arena_ast.EK_CONST && depth_above(env, e, limit) {
+            return dots();
+        }
+    }
+    if k != arena_ast.EK_CONST && !st.proofs && is_proof_term(env, e) {
+        return dots();
+    }
+    st.depth = st.depth + 1u32;
+    let r = dl_inner(env, st, e);
+    st.depth = st.depth - 1u32;
+    return r;
+}
+
+rec fn depth_above(env: &arena_ast.Env, e: u32, limit: u32) -> bool {
+    let nd = arena_ast.node(env, e);
+    let k: u32 = nd.kind;
+    if k == arena_ast.EK_APP {
+        return limit == 0u32 || depth_above(env, nd.a, limit - 1u32) || depth_above(env, nd.b, limit - 1u32);
+    }
+    if k == arena_ast.EK_LAM || k == arena_ast.EK_FORALL {
+        return limit == 0u32 || depth_above(env, nd.b, limit - 1u32) || depth_above(env, nd.c, limit - 1u32);
+    }
+    if k == arena_ast.EK_LET {
+        return limit == 0u32 || depth_above(env, nd.c, limit - 1u32) || depth_above(env, nd.d, limit - 1u32);
+    }
+    if k == arena_ast.EK_MDATA {
+        return limit == 0u32 || depth_above(env, nd.a, limit - 1u32);
+    }
+    if k == arena_ast.EK_PROJ {
+        return limit == 0u32 || depth_above(env, nd.c, limit - 1u32);
+    }
+    return false;
+}
+
+rec fn dl_inner(env: &mut arena_ast.Env, st: &mut Delab, e: u32) -> Shown {
+    let nd: arena_ast.ExprNode = *arena_ast.node(env, e);
+    let k: u32 = nd.kind;
+    if k == arena_ast.EK_MDATA {
+        return dl(env, st, nd.a);
+    }
+    if k == arena_ast.EK_LAM {
+        return dl_lam(env, st, e);
+    }
+    if k == arena_ast.EK_FORALL {
+        return dl_forall(env, st, e);
+    }
+    if k == arena_ast.EK_LET {
+        let mut s = bytes(if arena_ast.ex_nondep(env, e) then b"have " else b"let ");
+        let no_names: [vec.Vec<u8>; 0] = [];
+        let n = unused_name(env, st, nd.a, nd.d, &no_names);
+        s.extend_from_slice(n.as_slice());
+        s.extend_from_slice(b" := ");
+        s.extend_from_slice(dl(env, st, nd.c).s.as_slice());
+        s.extend_from_slice(b"; ");
+        let fv: u32 = arena_ast.env_mk_fvar(env, nd.a, 0u32, nd.b, nd.c);
+        let body: u32 = lkernel.inst1(env, nd.d, fv);
+        st.locals.push(Local.{ id: arena_ast.node(env, fv).a, name: n });
+        s.extend_from_slice(dl(env, st, body).s.as_slice());
+        let _ = st.locals.pop();
+        return Shown.{ s: s, prec: P_LEAD, end: 0u32, form: F_PLAIN };
+    }
+    if k == arena_ast.EK_PROJ {
+        let t = dl(env, st, nd.c);
+        let mut s = vec.Vec::<u8>.new();
+        push_operand(&mut s, &t, P_MAX, P_MAX);
+        s.push(46u8);
+        bytes_util.push_u32_dec(&mut s, nd.b + 1u32);
+        return plain(s);
+    }
+    return dl_app(env, st, e);
+}
+
+// ---- Binders ----
+
+struct Group {
+    names: vec.Vec<vec.Vec<u8>>,
+    // The last binder of the group: its type stands for all of them
+    at: u32,
+}
+
+fn push_names(out: &mut vec.Vec<u8>, names: &[vec.Vec<u8>]) {
+    for i in 0usize..names.len() {
+        if i > 0usize {
+            out.push(32u8);
+        }
+        out.extend_from_slice(names[i].as_slice());
+    }
+}
+
+fn enter(env: &mut arena_ast.Env, st: &mut Delab, e: u32, name: vec.Vec<u8>) -> u32 {
+    let nd: arena_ast.ExprNode = *arena_ast.node(env, e);
+    let fv: u32 = arena_ast.env_mk_fvar(env, nd.a, nd.binder_info, nd.b, arena_ast.NONE_ID);
+    st.locals.push(Local.{ id: arena_ast.node(env, fv).a, name: name });
+    return lkernel.inst1(env, nd.c, fv);
+}
+
+fn same_group(env: &arena_ast.Env, e: u32) -> bool {
+    let nd = arena_ast.node(env, e);
+    let nx = arena_ast.node(env, nd.c);
+    return nx.kind == nd.kind && nx.binder_info == nd.binder_info && nx.b == nd.b
+        && nx.binder_info != arena_ast.BI_INST_IMPLICIT;
+}
+
+rec fn dl_lam(env: &mut arena_ast.Env, st: &mut Delab, e: u32) -> Shown {
+    let mark: usize = st.locals.len();
+    let mut used = vec.Vec::<vec.Vec<u8>>.new();
+    let mut s = bytes(b"fun");
+    let mut cur: u32 = e;
+    while arena_ast.node(env, cur).kind == arena_ast.EK_LAM {
+        let mut names = vec.Vec::<vec.Vec<u8>>.new();
+        let bi: u32 = arena_ast.node(env, cur).binder_info;
+        let dom: u32 = arena_ast.node(env, cur).b;
+        loop {
+            let more: bool = same_group(env, cur);
+            let nd: arena_ast.ExprNode = *arena_ast.node(env, cur);
+            let n = unused_name(env, st, nd.a, nd.c, used.as_slice());
+            used.push(bytes(n.as_slice()));
+            names.push(bytes(n.as_slice()));
+            cur = enter(env, st, cur, n);
+            if !more {
+                break;
+            }
+        }
+        s.push(32u8);
+        if bi == arena_ast.BI_DEFAULT {
+            push_names(&mut s, names.as_slice());
+        } else if bi == arena_ast.BI_INST_IMPLICIT {
+            s.push(91u8);
+            if arena_ast.ex_has_fvar(env, cur) && body_uses(env, st, cur, names[0usize].as_slice()) {
+                s.extend_from_slice(names[0usize].as_slice());
+                s.extend_from_slice(b" : ");
+            }
+            s.extend_from_slice(dl(env, st, dom).s.as_slice());
+            s.push(93u8);
+        } else {
+            let double: bool = bi == arena_ast.BI_STRICT_IMPLICIT;
+            s.extend_from_slice(if double then b"\xe2\xa6\x83" else b"{");
+            push_names(&mut s, names.as_slice());
+            s.extend_from_slice(if double then b"\xe2\xa6\x84" else b"}");
+        }
+    }
+    s.extend_from_slice(b" => ");
+    s.extend_from_slice(dl(env, st, cur).s.as_slice());
+    st.locals.truncate(mark);
+    return Shown.{ s: s, prec: P_MAX, end: 0u32, form: F_FUN };
+}
+
+// `∀ (x : A), p` in `Prop`, `(x : A) → B` elsewhere, `A → B` where the variable is not used. Lean also names the
+// variable when a proposition does not use it and its type is no proposition.
+rec fn dl_forall(env: &mut arena_ast.Env, st: &mut Delab, e: u32) -> Shown {
+    let mark: usize = st.locals.len();
+    let prop: bool = is_prop_type(env, e);
+    let mut names = vec.Vec::<vec.Vec<u8>>.new();
+    let mut cur: u32 = e;
+    let mut last: u32 = e;
+    let mut group_dep: bool = false;
+    let no_names: [vec.Vec<u8>; 0] = [];
+    loop {
+        let nd: arena_ast.ExprNode = *arena_ast.node(env, cur);
+        let mut dep: bool = arena_ast.ex_loose_bvar_range(env, nd.c) > 0u32;
+        if !dep && prop && nd.binder_info == arena_ast.BI_DEFAULT {
+            dep = !is_prop_type(env, nd.b);
+        }
+        if names.len() > 0usize && dep != group_dep {
+            break;
+        }
+        group_dep = dep;
+        last = cur;
+        let more: bool = same_group(env, cur);
+        let n = unused_name(env, st, nd.a, nd.c, &no_names);
+        names.push(bytes(n.as_slice()));
+        cur = enter(env, st, cur, n);
+        if !more {
+            break;
+        }
+    }
+    let body = dl(env, st, cur);
+    let lnd: arena_ast.ExprNode = *arena_ast.node(env, last);
+    let bi: u32 = lnd.binder_info;
+    // The type stands outside of the variables that it binds
+    let locals_in: usize = st.locals.len();
+    let mut kept = vec.Vec::<Local>.new();
+    while st.locals.len() > mark {
+        let Option.Some(l) = st.locals.pop() else {
+            break;
+        };
+        kept.push(l);
+    }
+    let dom = dl(env, st, lnd.b);
+    let mut s = vec.Vec::<u8>.new();
+    if bi == arena_ast.BI_DEFAULT && !group_dep {
+        for _ in 0usize..locals_in - mark {
+            push_operand(&mut s, &dom, P_ARROW + 1u32, P_ARROW);
+            s.extend_from_slice(b" \xe2\x86\x92 ");
+        }
+        push_operand(&mut s, &body, P_ARROW, 0u32);
+        let end: u32 = end_of(&body, P_ARROW);
+        return Shown.{ s: s, prec: P_ARROW, end: end, form: F_PLAIN };
+    }
+    if prop {
+        s.extend_from_slice(b"\xe2\x88\x80 ");
+    }
+    if bi == arena_ast.BI_INST_IMPLICIT {
+        s.push(91u8);
+        if group_dep || !has_macro_scopes(env, lnd.a) {
+            push_names(&mut s, names.as_slice());
+            s.extend_from_slice(b" : ");
+        }
+        s.extend_from_slice(dom.s.as_slice());
+        s.push(93u8);
+    } else {
+        let open: &[u8] = if bi == arena_ast.BI_DEFAULT then b"(" else if bi == arena_ast.BI_IMPLICIT then b"{" else b"\xe2\xa6\x83";
+        let close: &[u8] = if bi == arena_ast.BI_DEFAULT then b")" else if bi == arena_ast.BI_IMPLICIT then b"}" else b"\xe2\xa6\x84";
+        s.extend_from_slice(open);
+        push_names(&mut s, names.as_slice());
+        s.extend_from_slice(b" : ");
+        s.extend_from_slice(dom.s.as_slice());
+        s.extend_from_slice(close);
+    }
+    if prop {
+        if body.form == F_FORALL {
+            s.extend_from_slice(&body.s.as_slice()[3usize..body.s.len()]);
+        } else {
+            s.extend_from_slice(b", ");
+            s.extend_from_slice(body.s.as_slice());
+        }
+        return Shown.{ s: s, prec: P_LEAD, end: 0u32, form: F_FORALL };
+    }
+    s.extend_from_slice(b" \xe2\x86\x92 ");
+    push_operand(&mut s, &body, P_ARROW, 0u32);
+    let end: u32 = end_of(&body, P_ARROW);
+    return Shown.{ s: s, prec: P_ARROW, end: end, form: F_PLAIN };
+}
+
+// ---- Applications ----
+
+rec fn dl_app(env: &mut arena_ast.Env, st: &mut Delab, e: u32) -> Shown {
+    let (h, args) = arena_ast.ex_get_app_args(env, e);
+    let hc: u32 = arena_ast.ex_consume_mdata(env, h);
+    if arena_ast.node(env, hc).kind == arena_ast.EK_CONST {
+        let c: u32 = arena_ast.node(env, hc).a;
+        let full = arena_ast.name_to_string(env, c);
+        let mut used: usize = 0usize;
+        match dl_special(env, st, e, c, full.as_slice(), args.as_slice(), &mut used) {
+            Option.Some(t) => {
+                if used == args.len() {
+                    return t;
+                }
+                return apply_to_rest(env, st, hc, args.as_slice(), used, t);
+            }
+            Option.None => {}
+        }
+        let params = param_kinds(env, hc, args.as_slice());
+        if use_explicit(params.as_slice(), args.len()) {
+            return dl_explicit(env, st, hc, args.as_slice(), params.as_slice());
+        }
+        return dl_implicit(env, st, hc, c, full.as_slice(), args.as_slice(), params.as_slice());
+    }
+    let ht = dl(env, st, hc);
+    return apply_to_rest(env, st, hc, args.as_slice(), 0usize, ht);
+}
+
+// `t` is the text of `h` with its first `used` arguments
+rec fn apply_to_rest(env: &mut arena_ast.Env, st: &mut Delab, h: u32, args: &[u32], used: usize, t: Shown) -> Shown {
+    let f: u32 = arena_ast.ex_mk_apps(env, h, &args[0usize..used]);
+    let rest: &[u32] = &args[used..args.len()];
+    let params = param_kinds(env, f, rest);
+    let mut shown = vec.Vec::<Shown>.new();
+    for i in 0usize..rest.len() {
+        if i >= params.len() || !is_implicit(params[i].bi) {
+            shown.push(dl(env, st, rest[i]));
+        }
+    }
+    return mk_app(t, shown);
+}
+
+fn mk_app(f: Shown, args: vec.Vec<Shown>) -> Shown {
+    if args.len() == 0usize {
+        return f;
+    }
+    let mut s = vec.Vec::<u8>.new();
+    push_operand(&mut s, &f, P_MAX, P_MAX);
+    let mut end: u32 = P_MAX;
+    for i in 0usize..args.len() {
+        s.push(32u8);
+        let last: bool = i + 1usize == args.len();
+        push_operand(&mut s, &args[i], P_MAX, if last then 0u32 else P_MAX);
+        if last {
+            end = end_of(&args[i], P_MAX);
+        }
+    }
+    return Shown.{ s: s, prec: P_LEAD, end: end, form: F_PLAIN };
+}
+
+fn use_explicit(params: &[Param], n: usize) -> bool {
+    if params.len() < n {
+        return true;
+    }
+    if n < params.len() && (params[n].bi == arena_ast.BI_IMPLICIT || params[n].bi == arena_ast.BI_INST_IMPLICIT) {
+        return true;
+    }
+    for i in n..params.len() {
+        if !is_implicit(params[i].bi) && (params[i].is_auto || params[i].default_val != arena_ast.NONE_ID) {
+            return true;
+        }
+    }
+    return false;
+}
+
+rec fn dl_explicit(env: &mut arena_ast.Env, st: &mut Delab, h: u32, args: &[u32], params: &[Param]) -> Shown {
+    let n: usize = args.len();
+    let mut at: bool = params.len() < n;
+    for i in 0usize..params.len() {
+        if i < n && is_implicit(params[i].bi) {
+            at = true;
+        }
+        if i == n && (params[i].bi == arena_ast.BI_IMPLICIT || params[i].bi == arena_ast.BI_INST_IMPLICIT) {
+            at = true;
+        }
+        if i >= n && !is_implicit(params[i].bi) && (params[i].is_auto || params[i].default_val != arena_ast.NONE_ID) {
+            at = true;
+        }
+    }
+    let mut s = vec.Vec::<u8>.new();
+    if at {
+        s.push(64u8);
+    }
+    s.extend_from_slice(const_name(env, st, arena_ast.node(env, h).a).as_slice());
+    let mut shown = vec.Vec::<Shown>.new();
+    for i in 0usize..n {
+        shown.push(dl(env, st, args[i]));
+    }
+    return mk_app(plain(s), shown);
+}
+
+rec fn dl_implicit(env: &mut arena_ast.Env, st: &mut Delab, h: u32, c: u32, full: &[u8], args: &[u32], params: &[Param]) -> Shown {
+    let field: usize = field_arg(env, h, c, args, params);
+    // Arguments that Lean writes, by position; default values at the end are left out
+    let mut n: usize = args.len();
+    while n > 0usize {
+        let p: Param = params[n - 1usize];
+        if p.default_val == arena_ast.NONE_ID || p.default_val != args[n - 1usize] {
+            break;
+        }
+        n = n - 1usize;
+    }
+    let mut shown = vec.Vec::<Shown>.new();
+    let mut field_at: usize = args.len();
+    for i in 0usize..n {
+        if i == field {
+            field_at = shown.len();
+            let obj: u32 = without_parent_projections(env, args[i]);
+            shown.push(dl(env, st, obj));
+        } else if !is_implicit(params[i].bi) {
+            shown.push(dl(env, st, args[i]));
+        }
+    }
+    match notation(full, &mut shown) {
+        Option.Some(t) => {
+            let mut rest = vec.Vec::<Shown>.new();
+            while shown.len() > 0usize {
+                rest.push(take_at(&mut shown, 0usize));
+            }
+            return mk_app(t, rest);
+        }
+        Option.None => {}
+    }
+    if field_at < shown.len() {
+        let obj = take_at(&mut shown, field_at);
+        let mut s = vec.Vec::<u8>.new();
+        push_operand(&mut s, &obj, P_MAX, P_MAX);
+        s.push(46u8);
+        s.extend_from_slice(arena_ast.name_last_str(env, c).as_slice());
+        return mk_app(plain(s), shown);
+    }
+    return mk_app(plain(const_name(env, st, c)), shown);
+}
+
+// Whether a structure is a class: its projections take it as an instance
+fn field_of_class(params: &[Param], num_params: usize) -> bool {
+    return num_params < params.len() && params[num_params].bi == arena_ast.BI_INST_IMPLICIT;
+}
+
+// The position of the argument `x` for `x.f`, or `args.len()`
+fn field_arg(env: &mut arena_ast.Env, h: u32, c: u32, args: &[u32], params: &[Param]) -> usize {
+    let none: usize = args.len();
+    let base: u32 = env.names[c as usize].parent;
+    if base == 0u32 || env.names[c as usize].kind != arena_ast.NK_STR || is_name(env, c, b"List.toArrayImpl") {
+        return none;
+    }
+    let mut at: usize = none;
+    match struct_projection(env, c) {
+        Option.Some(np) => {
+            if np >= args.len() || field_of_class(params, np) {
+                return none;
+            }
+            let Option.Some(t) = infer(env, args[np]) else {
+                return none;
+            };
+            if head_const(env, t) != base {
+                let w: u32 = head_normal(env, t);
+                if head_const(env, w) != base {
+                    return none;
+                }
+            }
+            at = np;
+        }
+        Option.None => {
+            if is_name(env, base, b"Function") || is_theorem(env, c) {
+                return none;
+            }
+            let Option.Some(t0) = infer(env, h) else {
+                return none;
+            };
+            let mut ty: u32 = t0;
+            let mut i: usize = 0usize;
+            while i < args.len() && arena_ast.node(env, ty).kind == arena_ast.EK_FORALL {
+                let nd: arena_ast.ExprNode = *arena_ast.node(env, ty);
+                if is_name(env, nd.a, b"motive") {
+                    return none;
+                }
+                if type_is_of(env, nd.b, base) {
+                    if nd.binder_info != arena_ast.BI_DEFAULT {
+                        return none;
+                    }
+                    let Option.Some(at_ty) = infer(env, args[i]) else {
+                        return none;
+                    };
+                    if head_const(env, at_ty) != base {
+                        return none;
+                    }
+                    at = i;
+                    break;
+                }
+                if nd.binder_info == arena_ast.BI_DEFAULT {
+                    return none;
+                }
+                let fv: u32 = arena_ast.env_mk_fvar(env, nd.a, nd.binder_info, nd.b, arena_ast.NONE_ID);
+                ty = lkernel.inst1(env, nd.c, fv);
+                i = i + 1usize;
+            }
+        }
+    }
+    if at < none {
+        // `2.f` does not read back
+        let obj: u32 = arena_ast.ex_consume_mdata(env, args[at]);
+        if arena_ast.node(env, obj).kind == arena_ast.EK_LIT_NAT {
+            return none;
+        }
+        let oc: u32 = head_const(env, obj);
+        if oc != arena_ast.NONE_ID && (is_name(env, oc, b"OfNat.ofNat") || is_name(env, oc, b"OfScientific.ofScientific")) {
+            return none;
+        }
+    }
+    return at;
+}
+
+fn is_theorem(env: &mut arena_ast.Env, c: u32) -> bool {
+    let Option.Some(di) = olean_io.env_ensure_decl(env, c) else {
+        return false;
+    };
+    let k: u32 = env.decls[di as usize].kind;
+    if k == arena_ast.DK_THM {
+        return true;
+    }
+    let ty: u32 = env.decls[di as usize].ty;
+    return (k == arena_ast.DK_AXIOM || k == arena_ast.DK_OPAQUE) && is_prop_type(env, ty);
+}
+
+// The constructor of a structure: an inductive type with one constructor, no indices, and a projection for each field
+fn structure_ctor(env: &mut arena_ast.Env, s: u32) -> Option<u32> {
+    let Option.Some(di) = olean_io.env_ensure_decl(env, s) else {
+        return Option.None;
+    };
+    let d = &env.decls[di as usize];
+    if d.kind != arena_ast.DK_IND || d.ctors.len() != 1usize || d.num_indices != 0u32 {
+        return Option.None;
+    }
+    let ctor: u32 = d.ctors[0usize];
+    let fields = field_names(env, ctor);
+    for i in 0usize..fields.len() {
+        if env.names[fields[i] as usize].kind != arena_ast.NK_STR {
+            return Option.None;
+        }
+        let f = arena_ast.name_last_str(env, fields[i]);
+        let p: u32 = arena_ast.name_str(env, s, f.as_slice());
+        if olean_io.env_ensure_decl(env, p).is_none() {
+            return Option.None;
+        }
+    }
+    return Option.Some(ctor);
+}
+
+fn field_names(env: &mut arena_ast.Env, ctor: u32) -> vec.Vec<u32> {
+    let mut out = vec.Vec::<u32>.new();
+    let Option.Some(ci) = olean_io.env_ensure_decl(env, ctor) else {
+        return out;
+    };
+    let np: u32 = env.decls[ci as usize].num_params;
+    let mut ty: u32 = env.decls[ci as usize].ty;
+    let mut i: u32 = 0u32;
+    while arena_ast.node(env, ty).kind == arena_ast.EK_FORALL {
+        if i >= np {
+            out.push(arena_ast.node(env, ty).a);
+        }
+        ty = arena_ast.node(env, ty).c;
+        i = i + 1u32;
+    }
+    return out;
+}
+
+// If `c` projects a structure to one of its fields: the number of the parameters before the structure
+fn struct_projection(env: &mut arena_ast.Env, c: u32) -> Option<usize> {
+    let s: u32 = env.names[c as usize].parent;
+    let Option.Some(ctor) = structure_ctor(env, s) else {
+        return Option.None;
+    };
+    let fields = field_names(env, ctor);
+    let last = arena_ast.name_last_str(env, c);
+    for i in 0usize..fields.len() {
+        if bytes_util.bytes_eq(arena_ast.name_last_str(env, fields[i]).as_slice(), last.as_slice()) {
+            let Option.Some(di) = olean_io.env_ensure_decl(env, s) else {
+                return Option.None;
+            };
+            return Option.Some(env.decls[di as usize].num_params as usize);
+        }
+    }
+    return Option.None;
+}
+
+// `o.toB.toA` stands as `o`: these fields are the structures that a structure extends
+fn without_parent_projections(env: &mut arena_ast.Env, e: u32) -> u32 {
+    let mut cur: u32 = e;
+    loop {
+        let c: u32 = head_const(env, cur);
+        if c == arena_ast.NONE_ID || !is_parent_field(env, c) {
+            return cur;
+        }
+        let (_, args) = arena_ast.ex_get_app_args(env, arena_ast.ex_consume_mdata(env, cur));
+        let Option.Some(np) = struct_projection(env, c) else {
+            return cur;
+        };
+        if args.len() != np + 1usize {
+            return cur;
+        }
+        cur = args[np];
+    }
+}
+
+// `S.toB` is a field that holds a parent if its type is a structure `B`
+fn is_parent_field(env: &mut arena_ast.Env, c: u32) -> bool {
+    let last = arena_ast.name_last_str(env, c);
+    if last.len() < 3usize || last[0usize] != 116u8 || last[1usize] != 111u8 || last[2usize] < 65u8 || last[2usize] > 90u8 {
+        return false;
+    }
+    if struct_projection(env, c).is_none() {
+        return false;
+    }
+    let Option.Some(di) = olean_io.env_ensure_decl(env, c) else {
+        return false;
+    };
+    let mut ty: u32 = env.decls[di as usize].ty;
+    while arena_ast.node(env, ty).kind == arena_ast.EK_FORALL {
+        ty = arena_ast.node(env, ty).c;
+    }
+    let b: u32 = head_const(env, ty);
+    if b == arena_ast.NONE_ID {
+        return false;
+    }
+    let bn = arena_ast.name_last_str(env, b);
+    return bytes_util.bytes_eq(bn.as_slice(), &last.as_slice()[2usize..last.len()]) && structure_ctor(env, b).is_some();
+}
+
+fn binary(op: &[u8], prec: u32, left: u32, right: u32, a: &Shown, b: &Shown) -> Shown {
+    let mut s = vec.Vec::<u8>.new();
+    push_operand(&mut s, a, left, prec);
+    s.push(32u8);
+    s.extend_from_slice(op);
+    s.push(32u8);
+    push_operand(&mut s, b, right, 0u32);
+    return Shown.{ s: s, prec: prec, end: end_of(b, right), form: F_PLAIN };
+}
+
+fn prefixed(op: &[u8], prec: u32, right: u32, a: &Shown) -> Shown {
+    let mut s = bytes(op);
+    push_operand(&mut s, a, right, 0u32);
+    return Shown.{ s: s, prec: prec, end: end_of(a, right), form: F_PLAIN };
+}
+
+fn take_at(xs: &mut vec.Vec<Shown>, at: usize) -> Shown {
+    let mut after = vec.Vec::<Shown>.new();
+    while xs.len() > at + 1usize {
+        let Option.Some(x) = xs.pop() else {
+            break;
+        };
+        after.push(x);
+    }
+    let r = xs.pop();
+    while after.len() > 0usize {
+        let Option.Some(x) = after.pop() else {
+            break;
+        };
+        xs.push(x);
+    }
+    return r.unwrap_or(dots());
+}
+
+// The text inside the brackets of a list, tuple or set
+fn inner(t: &Shown) -> &[u8] from t {
+    return &t.s.as_slice()[1usize..t.s.len() - 1usize];
+}
+
+fn wrap(open: &[u8], close: &[u8], body: &[u8], form: u32) -> Shown {
+    let mut s = bytes(open);
+    s.extend_from_slice(body);
+    s.extend_from_slice(close);
+    return Shown.{ s: s, prec: P_MAX, end: P_MAX, form: form };
+}
+
+fn cons_inner(a: &Shown, b: &Shown) -> vec.Vec<u8> {
+    let mut s = bytes(a.s.as_slice());
+    let more: &[u8] = if b.form == F_DOTS then b.s.as_slice() else inner(b);
+    if more.len() > 0usize {
+        s.extend_from_slice(b", ");
+        s.extend_from_slice(more);
+    }
+    return s;
+}
+
+// The notation of a constant for its written arguments; the arguments that it uses are taken out of `args`
+fn notation(c: &[u8], args: &mut vec.Vec<Shown>) -> Option<Shown> {
+    let n: usize = args.len();
+    if n == 0usize {
+        if bytes_util.bytes_eq(c, b"List.nil") {
+            return Option.Some(wrap(b"[", b"]", b"", F_LIST));
+        }
+        if bytes_util.bytes_eq(c, b"Array.empty") {
+            return Option.Some(wrap(b"#[", b"]", b"", F_PLAIN));
+        }
+        if bytes_util.bytes_eq(c, b"Unit.unit") {
+            return Option.Some(plain(bytes(b"()")));
+        }
+        if bytes_util.bytes_eq(c, b"EmptyCollection.emptyCollection") {
+            return Option.Some(plain(bytes(b"\xe2\x88\x85")));
+        }
+        return Option.None;
+    }
+    if n >= 2usize {
+        if bytes_util.bytes_eq(c, b"List.cons") && (args[1usize].form == F_LIST || args[1usize].form == F_DOTS) {
+            let a = take_at(args, 0usize);
+            let b = take_at(args, 0usize);
+            return Option.Some(wrap(b"[", b"]", cons_inner(&a, &b).as_slice(), F_LIST));
+        }
+        if bytes_util.bytes_eq(c, b"Insert.insert") && args[1usize].form == F_SET {
+            let a = take_at(args, 0usize);
+            let b = take_at(args, 0usize);
+            return Option.Some(wrap(b"{", b"}", cons_inner(&a, &b).as_slice(), F_SET));
+        }
+        if bytes_util.bytes_eq(c, b"Prod.mk") {
+            let a = take_at(args, 0usize);
+            let b = take_at(args, 0usize);
+            let mut s = bytes(a.s.as_slice());
+            s.extend_from_slice(b", ");
+            s.extend_from_slice(if b.form == F_TUPLE then inner(&b) else b.s.as_slice());
+            return Option.Some(wrap(b"(", b")", s.as_slice(), F_TUPLE));
+        }
+        if bytes_util.bytes_eq(c, b"BitVec.ofNat") && args[1usize].form == F_NUM {
+            let w = take_at(args, 0usize);
+            let i = take_at(args, 0usize);
+            let mut s = bytes(i.s.as_slice());
+            s.push(35u8);
+            push_operand(&mut s, &w, P_MAX, 0u32);
+            return Option.Some(plain(s));
+        }
+        if bytes_util.bytes_eq(c, b"BitVec.ofNatLT") {
+            let i = take_at(args, 0usize);
+            let p = take_at(args, 0usize);
+            let mut s = vec.Vec::<u8>.new();
+            push_operand(&mut s, &i, P_MAX, P_MAX);
+            s.extend_from_slice(b"#'");
+            push_operand(&mut s, &p, P_MAX, 0u32);
+            return Option.Some(plain(s));
+        }
+        if bytes_util.bytes_eq(c, b"Membership.mem") {
+            let b = take_at(args, 0usize);
+            let a = take_at(args, 0usize);
+            return Option.Some(binary(b"\xe2\x88\x88", 50u32, 50u32, 50u32, &a, &b));
+        }
+        let get: bool = bytes_util.bytes_eq(c, b"GetElem.getElem");
+        if (get && n >= 3usize) || bytes_util.bytes_eq(c, b"GetElem?.getElem?") || bytes_util.bytes_eq(c, b"GetElem?.getElem!") {
+            let xs = take_at(args, 0usize);
+            let i = take_at(args, 0usize);
+            let mut s = vec.Vec::<u8>.new();
+            push_operand(&mut s, &xs, P_MAX, P_MAX);
+            s.push(91u8);
+            s.extend_from_slice(i.s.as_slice());
+            s.push(93u8);
+            if get {
+                let _ = take_at(args, 0usize);
+            } else {
+                s.push(c[c.len() - 1usize]);
+            }
+            return Option.Some(plain(s));
+        }
+        for i in 0usize..INFIX.len() {
+            if bytes_util.bytes_eq(INFIX[i].name, c) {
+                let a = take_at(args, 0usize);
+                let b = take_at(args, 0usize);
+                return Option.Some(binary(INFIX[i].op, INFIX[i].prec, INFIX[i].left, INFIX[i].right, &a, &b));
+            }
+        }
+        if (bytes_util.bytes_eq(c, b"Eq.ndrec") || bytes_util.bytes_eq(c, b"Eq.rec")) && n == 2usize {
+            let m = take_at(args, 0usize);
+            let h = take_at(args, 0usize);
+            return Option.Some(binary(b"\xe2\x96\xb8", 75u32, 76u32, 75u32, &h, &m));
+        }
+    }
+    if bytes_util.bytes_eq(c, b"ite") && n >= 3usize {
+        let i = take_at(args, 0usize);
+        let t = take_at(args, 0usize);
+        let e = take_at(args, 0usize);
+        return Option.Some(if_then_else(b"if ", i.s.as_slice(), t.s.as_slice(), e.s.as_slice()));
+    }
+    if bytes_util.bytes_eq(c, b"Not") {
+        let a = take_at(args, 0usize);
+        return Option.Some(prefixed(b"\xc2\xac", P_MAX, 40u32, &a));
+    }
+    if bytes_util.bytes_eq(c, b"Bool.not") {
+        let a = take_at(args, 0usize);
+        return Option.Some(prefixed(b"!", P_MAX, 40u32, &a));
+    }
+    if bytes_util.bytes_eq(c, b"Neg.neg") {
+        let a = take_at(args, 0usize);
+        return Option.Some(prefixed(b"-", 75u32, 75u32, &a));
+    }
+    if bytes_util.bytes_eq(c, b"Complement.complement") {
+        let a = take_at(args, 0usize);
+        return Option.Some(prefixed(b"~~~", 100u32, 100u32, &a));
+    }
+    if bytes_util.bytes_eq(c, b"Inv.inv") {
+        let a = take_at(args, 0usize);
+        let mut s = vec.Vec::<u8>.new();
+        push_operand(&mut s, &a, P_MAX, P_MAX);
+        s.extend_from_slice(b"\xe2\x81\xbb\xc2\xb9");
+        return Option.Some(plain(s));
+    }
+    if bytes_util.bytes_eq(c, b"Singleton.singleton") {
+        let a = take_at(args, 0usize);
+        return Option.Some(wrap(b"{", b"}", a.s.as_slice(), F_SET));
+    }
+    if bytes_util.bytes_eq(c, b"List.toArray") && args[0usize].form == F_LIST {
+        let a = take_at(args, 0usize);
+        return Option.Some(wrap(b"#[", b"]", inner(&a), F_PLAIN));
+    }
+    if (bytes_util.bytes_eq(c, b"Exists") || bytes_util.bytes_eq(c, b"Subtype")) && args[0usize].form == F_FUN {
+        // `fun x => p` with one variable, as Lean's rules ask for
+        let t: &[u8] = args[0usize].s.as_slice();
+        let Option.Some(arrow) = find_arrow(t) else {
+            return Option.None;
+        };
+        let var: &[u8] = &t[4usize..arrow];
+        if !is_plain_part(var) {
+            return Option.None;
+        }
+        let body: &[u8] = &t[arrow + 4usize..t.len()];
+        if bytes_util.bytes_eq(c, b"Subtype") {
+            let mut s = bytes(var);
+            s.extend_from_slice(b" // ");
+            s.extend_from_slice(body);
+            let _ = take_at(args, 0usize);
+            return Option.Some(wrap(b"{ ", b" }", s.as_slice(), F_PLAIN));
+        }
+        let mut s = bytes(b"\xe2\x88\x83 ");
+        s.extend_from_slice(var);
+        if bytes_util.bytes_starts_with(body, b"\xe2\x88\x83 ") {
+            s.extend_from_slice(&body[3usize..body.len()]);
+        } else {
+            s.extend_from_slice(b", ");
+            s.extend_from_slice(body);
+        }
+        let _ = take_at(args, 0usize);
+        return Option.Some(Shown.{ s: s, prec: P_LEAD, end: 0u32, form: F_EXISTS });
+    }
+    return Option.None;
+}
+
+// ` => ` of `fun x => b`; the names before it hold no blank
+fn find_arrow(t: &[u8]) -> Option<usize> {
+    let mut i: usize = 4usize;
+    while i + 4usize <= t.len() {
+        if t[i] == 32u8 {
+            return if t[i + 1usize] == 61u8 && t[i + 2usize] == 62u8 && t[i + 3usize] == 32u8 then Option.Some(i) else Option.None;
+        }
+        i = i + 1usize;
+    }
+    return Option.None;
+}
+
+fn if_then_else(start: &[u8], c: &[u8], t: &[u8], e: &[u8]) -> Shown {
+    let mut s = bytes(start);
+    s.extend_from_slice(c);
+    s.extend_from_slice(b" then ");
+    s.extend_from_slice(t);
+    s.extend_from_slice(b" else ");
+    s.extend_from_slice(e);
+    return Shown.{ s: s, prec: P_LEAD, end: 0u32, form: F_PLAIN };
+}
+
+fn is_ofnat_lit(env: &arena_ast.Env, e: u32) -> bool {
+    let (h, args) = arena_ast.ex_get_app_args(env, e);
+    return arena_ast.node(env, h).kind == arena_ast.EK_CONST && args.len() == 3usize
+        && is_name(env, arena_ast.node(env, h).a, b"OfNat.ofNat")
+        && arena_ast.node(env, args[1usize]).kind == arena_ast.EK_LIT_NAT;
+}
+
+// Forms that need the expression itself: literals, casts, `if h : c`, `match`, structures. `used` is the number of the
+// arguments that the text covers.
+rec fn dl_special(
+    env: &mut arena_ast.Env,
+    st: &mut Delab,
+    e: u32,
+    c: u32,
+    full: &[u8],
+    args: &[u32],
+    used: &mut usize,
+) -> Option<Shown> {
+    let n: usize = args.len();
+    if bytes_util.bytes_eq(full, b"OfNat.ofNat") && n >= 3usize && arena_ast.node(env, args[1usize]).kind == arena_ast.EK_LIT_NAT {
+        *used = 3usize;
+        return Option.Some(number(dec_of_lit(env, args[1usize])));
+    }
+    if bytes_util.bytes_eq(full, b"Neg.neg") && n == 3usize && is_ofnat_lit(env, args[2usize]) {
+        *used = 3usize;
+        let t = dl(env, st, args[2usize]);
+        return Option.Some(prefixed(b"-", 75u32, 75u32, &t));
+    }
+    if bytes_util.bytes_eq(full, b"Char.ofNat") && n == 1usize && arena_ast.node(env, args[0usize]).kind == arena_ast.EK_LIT_NAT {
+        match bignat.bn_to_u64_opt(&env.bignats[arena_ast.node(env, args[0usize]).a as usize]) {
+            Option.Some(v) => {
+                if v < 128u64 {
+                    *used = 1usize;
+                    let mut s = bytes(b"'");
+                    push_quoted_char(&mut s, v as% u8, 39u8);
+                    s.push(39u8);
+                    return Option.Some(plain(s));
+                }
+            }
+            Option.None => {}
+        }
+    }
+    if bytes_util.bytes_eq(full, b"dite") && n >= 5usize
+        && arena_ast.node(env, args[3usize]).kind == arena_ast.EK_LAM && arena_ast.node(env, args[4usize]).kind == arena_ast.EK_LAM {
+        *used = 5usize;
+        let ct = dl(env, st, args[1usize]);
+        let nd: arena_ast.ExprNode = *arena_ast.node(env, args[3usize]);
+        let no_names: [vec.Vec<u8>; 0] = [];
+        let h = unused_name(env, st, nd.a, nd.c, &no_names);
+        let mut start = bytes(b"if ");
+        start.extend_from_slice(h.as_slice());
+        start.extend_from_slice(b" : ");
+        let b1: u32 = enter(env, st, args[3usize], bytes(h.as_slice()));
+        let t = dl(env, st, b1);
+        let _ = st.locals.pop();
+        let b2: u32 = enter(env, st, args[4usize], h);
+        let el = dl(env, st, b2);
+        let _ = st.locals.pop();
+        return Option.Some(if_then_else(start.as_slice(), ct.s.as_slice(), t.s.as_slice(), el.s.as_slice()));
+    }
+    if bytes_util.bytes_eq(full, b"cond") && n >= 4usize {
+        *used = 4usize;
+        let ct = dl(env, st, args[1usize]);
+        let t = dl(env, st, args[2usize]);
+        let el = dl(env, st, args[3usize]);
+        return Option.Some(if_then_else(b"bif ", ct.s.as_slice(), t.s.as_slice(), el.s.as_slice()));
+    }
+    // Functions marked `[coe]`
+    let mut coercee: usize = 0usize;
+    if bytes_util.bytes_eq(full, b"Nat.cast") || bytes_util.bytes_eq(full, b"Int.cast") {
+        coercee = 2usize;
+    } else if bytes_util.bytes_eq(full, b"Fin.val") {
+        coercee = 1usize;
+    }
+    if coercee > 0usize && n > coercee {
+        *used = coercee + 1usize;
+        let t = dl(env, st, args[coercee]);
+        return Option.Some(prefixed(b"\xe2\x86\x91", P_MAX, P_MAX, &t));
+    }
+    match dl_match(env, st, c, args, used) {
+        Option.Some(t) => { return Option.Some(t); }
+        Option.None => {}
+    }
+    return dl_structure(env, st, e, c, args, used);
+}
+
+// `{ x := 1, y := 2 }`, and `⟨a, b⟩` for the types of the core library that ask for it
+rec fn dl_structure(env: &mut arena_ast.Env, st: &mut Delab, e: u32, c: u32, args: &[u32], used: &mut usize) -> Option<Shown> {
+    let Option.Some(ci) = olean_io.env_ensure_decl(env, c) else {
+        return Option.None;
+    };
+    if env.decls[ci as usize].kind != arena_ast.DK_CTOR {
+        return Option.None;
+    }
+    let np: usize = env.decls[ci as usize].num_params as usize;
+    let nf: usize = env.decls[ci as usize].num_fields as usize;
+    let ind: u32 = env.decls[ci as usize].induct_name;
+    if args.len() != np + nf || is_name(env, ind, b"Prod") {
+        return Option.None;
+    }
+    if structure_ctor(env, ind).is_none() {
+        return Option.None;
+    }
+    *used = args.len();
+    let angle: bool = is_name(env, ind, b"And") || is_name(env, ind, b"Subtype") || is_name(env, ind, b"Fin")
+        || is_name(env, ind, b"Sigma") || is_name(env, ind, b"PSigma");
+    if angle {
+        let mut s = bytes(b"\xe2\x9f\xa8");
+        for i in 0usize..nf {
+            if i > 0usize {
+                s.extend_from_slice(b", ");
+            }
+            s.extend_from_slice(dl(env, st, args[np + i]).s.as_slice());
+        }
+        s.extend_from_slice(b"\xe2\x9f\xa9");
+        return Option.Some(plain(s));
+    }
+    let mut s = bytes(b"{");
+    let mut first: bool = true;
+    push_fields(env, st, e, &mut s, &mut first);
+    s.extend_from_slice(b" }");
+    return Option.Some(plain(s));
+}
+
+// The fields of a structure value; those of the structures that it extends stand among them
+rec fn push_fields(env: &mut arena_ast.Env, st: &mut Delab, e: u32, s: &mut vec.Vec<u8>, first: &mut bool) {
+    let (h, args) = arena_ast.ex_get_app_args(env, arena_ast.ex_consume_mdata(env, e));
+    let c: u32 = arena_ast.node(env, h).a;
+    let Option.Some(ci) = olean_io.env_ensure_decl(env, c) else {
+        return;
+    };
+    let np: usize = env.decls[ci as usize].num_params as usize;
+    let ind: u32 = env.decls[ci as usize].induct_name;
+    let fields = field_names(env, c);
+    for i in 0usize..fields.len() {
+        if np + i >= args.len() {
+            break;
+        }
+        let v: u32 = args[np + i];
+        let f = arena_ast.name_last_str(env, fields[i]);
+        let proj: u32 = arena_ast.name_str(env, ind, f.as_slice());
+        if is_parent_field(env, proj) {
+            let vc: u32 = head_const(env, v);
+            if vc != arena_ast.NONE_ID && is_full_ctor(env, vc, v) {
+                push_fields(env, st, v, s, first);
+                continue;
+            }
+        }
+        if !*first {
+            s.push(44u8);
+        }
+        *first = false;
+        s.push(32u8);
+        s.extend_from_slice(f.as_slice());
+        s.extend_from_slice(b" := ");
+        s.extend_from_slice(dl(env, st, v).s.as_slice());
+    }
+}
+
+fn is_full_ctor(env: &mut arena_ast.Env, c: u32, v: u32) -> bool {
+    let Option.Some(ci) = olean_io.env_ensure_decl(env, c) else {
+        return false;
+    };
+    let d = &env.decls[ci as usize];
+    let n: usize = (d.num_params as usize) + (d.num_fields as usize);
+    let (_, args) = arena_ast.ex_get_app_args(env, arena_ast.ex_consume_mdata(env, v));
+    return d.kind == arena_ast.DK_CTOR && args.len() == n;
+}
+
+fn is_matcher_name(env: &arena_ast.Env, c: u32) -> bool {
+    let last = arena_ast.name_last_str(env, c);
+    if !bytes_util.bytes_starts_with(last.as_slice(), b"match_") {
+        return false;
+    }
+    for i in 6usize..last.len() {
+        if last[i] < 48u8 || last[i] > 57u8 {
+            return false;
+        }
+    }
+    return last.len() > 6usize;
+}
+
+// `match x, y with | p, q => r`. The type of the function that Lean makes for a `match` names the patterns: each
+// alternative ends in `motive p q`.
+rec fn dl_match(env: &mut arena_ast.Env, st: &mut Delab, c: u32, args: &[u32], used: &mut usize) -> Option<Shown> {
+    if !is_matcher_name(env, c) {
+        return Option.None;
+    }
+    let Option.Some(di) = olean_io.env_ensure_decl(env, c) else {
+        return Option.None;
+    };
+    let mut ty: u32 = env.decls[di as usize].ty;
+    let mut at: usize = 0usize;
+    // Parameters, then the motive
+    while arena_ast.node(env, ty).kind == arena_ast.EK_FORALL && !is_name(env, arena_ast.node(env, ty).a, b"motive") {
+        if at >= args.len() {
+            return Option.None;
+        }
+        let b: u32 = arena_ast.node(env, ty).c;
+        ty = lkernel.inst1(env, b, args[at]);
+        at = at + 1usize;
+    }
+    if arena_ast.node(env, ty).kind != arena_ast.EK_FORALL || at >= args.len() {
+        return Option.None;
+    }
+    let mut mty: u32 = arena_ast.node(env, ty).b;
+    let mut n_discrs: usize = 0usize;
+    while arena_ast.node(env, mty).kind == arena_ast.EK_FORALL {
+        n_discrs = n_discrs + 1usize;
+        mty = arena_ast.node(env, mty).c;
+    }
+    let motive_nd: arena_ast.ExprNode = *arena_ast.node(env, ty);
+    // A variable in the place of the motive, so that the patterns stay visible
+    let motive: u32 = arena_ast.env_mk_fvar(env, motive_nd.a, 0u32, motive_nd.b, arena_ast.NONE_ID);
+    ty = lkernel.inst1(env, motive_nd.c, motive);
+    at = at + 1usize;
+    if at + n_discrs > args.len() || n_discrs == 0usize {
+        return Option.None;
+    }
+    let mut s = bytes(b"match ");
+    for i in 0usize..n_discrs {
+        if arena_ast.node(env, ty).kind != arena_ast.EK_FORALL {
+            return Option.None;
+        }
+        if i > 0usize {
+            s.extend_from_slice(b", ");
+        }
+        s.extend_from_slice(dl(env, st, args[at]).s.as_slice());
+        let b: u32 = arena_ast.node(env, ty).c;
+        ty = lkernel.inst1(env, b, args[at]);
+        at = at + 1usize;
+    }
+    s.extend_from_slice(b" with");
+    let mark: usize = st.locals.len();
+    while arena_ast.node(env, ty).kind == arena_ast.EK_FORALL {
+        if at >= args.len() {
+            return Option.None;
+        }
+        let mut aty: u32 = arena_ast.node(env, ty).b;
+        let mut rhs: u32 = args[at];
+        let rest: u32 = arena_ast.node(env, ty).c;
+        let mut n_vars: usize = 0usize;
+        let mut names = vec.Vec::<vec.Vec<u8>>.new();
+        while arena_ast.node(env, aty).kind == arena_ast.EK_FORALL {
+            let and: arena_ast.ExprNode = *arena_ast.node(env, aty);
+            // Without variables an alternative takes a `Unit`
+            let thunk: bool = n_vars == 0usize && head_const(env, and.b) != arena_ast.NONE_ID
+                && is_name(env, head_const(env, and.b), b"Unit") && arena_ast.node(env, and.c).kind != arena_ast.EK_FORALL
+                && arena_ast.ex_loose_bvar_range(env, and.c) == 0u32;
+            let rnd: arena_ast.ExprNode = *arena_ast.node(env, rhs);
+            let is_lam: bool = rnd.kind == arena_ast.EK_LAM;
+            let nm: u32 = if is_lam then rnd.a else and.a;
+            let n = unused_name(env, st, nm, if is_lam then rnd.c else rhs, names.as_slice());
+            let fv: u32 = arena_ast.env_mk_fvar(env, nm, 0u32, and.b, arena_ast.NONE_ID);
+            names.push(bytes(n.as_slice()));
+            if !thunk {
+                st.locals.push(Local.{ id: arena_ast.node(env, fv).a, name: n });
+            }
+            aty = lkernel.inst1(env, and.c, fv);
+            rhs = if is_lam then lkernel.inst1(env, rnd.c, fv) else arena_ast.ex_app(env, rhs, fv);
+            n_vars = n_vars + 1usize;
+        }
+        let (ah, pats) = arena_ast.ex_get_app_args(env, aty);
+        if ah != motive || pats.len() != n_discrs {
+            st.locals.truncate(mark);
+            return Option.None;
+        }
+        s.extend_from_slice(b" | ");
+        for i in 0usize..pats.len() {
+            if i > 0usize {
+                s.extend_from_slice(b", ");
+            }
+            s.extend_from_slice(dl(env, st, pats[i]).s.as_slice());
+        }
+        s.extend_from_slice(b" => ");
+        s.extend_from_slice(dl(env, st, rhs).s.as_slice());
+        st.locals.truncate(mark);
+        ty = rest;
+        at = at + 1usize;
+    }
+    *used = at;
+    return Option.Some(Shown.{ s: s, prec: P_LEAD, end: 0u32, form: F_PLAIN });
+}
+
+// `e` on one line. `locals` are the variables that `e` may name, the oldest first; one that is hidden by a later one,
+// or has a name that nobody can write, is marked `x✝`.
+pub fn show_expr(env: &mut arena_ast.Env, e: u32, locals: &[u32]) -> vec.Vec<u8> {
+    let mut st = Delab.{ locals: vec.Vec::<Local>.new(), steps: 0u32, depth: 0u32, proofs: is_proof_term(env, e) };
+    let mut names = vec.Vec::<vec.Vec<u8>>.new();
+    let mut i: usize = locals.len();
+    while i > 0usize {
+        i = i - 1usize;
+        let nm: u32 = env.fvar_names[arena_ast.node(env, locals[i]).a as usize];
+        let mut s = vec.Vec::<u8>.new();
+        push_name(env, erase_macro_scopes(env, nm), &mut s);
+        let mut hidden: bool = has_macro_scopes(env, nm);
+        for j in 0usize..names.len() {
+            if bytes_util.bytes_eq(names[j].as_slice(), s.as_slice()) {
+                hidden = true;
+            }
+        }
+        if hidden {
+            s.extend_from_slice(b"\xe2\x9c\x9d");
+        }
+        names.push(s);
+    }
+    for j in 0usize..locals.len() {
+        let id: u32 = arena_ast.node(env, locals[j]).a;
+        st.locals.push(Local.{ id: id, name: bytes(names[locals.len() - 1usize - j].as_slice()) });
+    }
+    let Shown.{ s, prec: _, end: _, form: _ } = dl(env, &mut st, e);
+    return s;
+}

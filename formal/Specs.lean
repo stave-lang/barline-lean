@@ -1,0 +1,9 @@
+import Specs.LevelDataSpec
+import Specs.ExprDataSpec
+import Specs.BinderHashSpec
+import Specs.Utf8ScalarSpec
+import Specs.Sha256Spec
+import Specs.SlotHashSpec
+import Specs.ByteClassSpec
+import Specs.OleanWordSpec
+import Specs.HintOrderSpec

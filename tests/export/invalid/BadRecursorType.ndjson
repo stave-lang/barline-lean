@@ -1,0 +1,11 @@
+{"meta":{"exporter":{"name":"lean4export","version":"3.1.0"},"format":{"version":"3.1.0"},"lean":{"githash":"6be762c4573d467cf3159beda61a8e74cc269a36","version":"4.37.1"}}}
+{"in":1,"str":{"pre":0,"str":"Empty0"}}
+{"in":2,"str":{"pre":1,"str":"rec"}}
+{"in":3,"str":{"pre":0,"str":"p"}}
+{"ie":0,"sort":0}
+{"bvar":0,"ie":1}
+{"forallE":{"binderInfo":"default","body":1,"name":3,"type":0},"ie":2}
+{"inductive":{"ctors":[],"recs":[{"all":[1],"isUnsafe":false,"k":false,"levelParams":[],"name":2,"numIndices":0,"numMinors":0,"numMotives":1,"numParams":0,"rules":[],"type":2}],"types":[{"all":[1],"ctors":[],"isRec":false,"isReflexive":false,"isUnsafe":false,"levelParams":[],"name":1,"numIndices":0,"numNested":0,"numParams":0,"type":0}]}}
+{"in":4,"str":{"pre":0,"str":"oops"}}
+{"const":{"name":2,"us":[]},"ie":3}
+{"thm":{"all":[4],"levelParams":[],"name":4,"type":2,"value":3}}

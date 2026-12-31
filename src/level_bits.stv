@@ -1,0 +1,27 @@
+// Pure-core Lean 4.37.1 Level.Data bitfield operations.
+// All five functions are total and trap-free on every u64/u32 bit pattern.
+
+pub fn level_mk_data(hash: u64, depth: u32, has_mvar: u32, has_param: u32) -> u64 without(trap) {
+    let h: u64 = hash & 0xFFFFFFFFu64;
+    let hm: u64 = ((has_mvar & 1u32) as u64) <<% 32u64;
+    let hp: u64 = ((has_param & 1u32) as u64) <<% 33u64;
+    let dp: u64 = ((depth & 0xFFFFFFu32) as u64) <<% 40u64;
+    return h | hm | hp | dp;
+}
+
+pub fn level_data_hash(d: u64) -> u64 without(trap) {
+    let h: u32 = d as% u32;
+    return h as u64;
+}
+
+pub fn level_data_depth(d: u64) -> u64 without(trap) {
+    return d >>% 40u64;
+}
+
+pub fn level_data_has_mvar(d: u64) -> u32 without(trap) {
+    return ((d >>% 32u64) & 1u64) as% u32;
+}
+
+pub fn level_data_has_param(d: u64) -> u32 without(trap) {
+    return ((d >>% 33u64) & 1u64) as% u32;
+}

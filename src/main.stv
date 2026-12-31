@@ -1,0 +1,220 @@
+// barline-lean CLI shell: drop-in Lean 4.37.1 (`lean` + `lake`) and
+// `lean4export 3.1.0` NDJSON kernel verifier in Stave.
+
+import std.env;
+import std.io;
+import std.path;
+import std.vec;
+import arena_ast;
+import bytes_util;
+import export_ndjson;
+import lake_driver;
+import lkernel;
+import sha256;
+
+fn split_csv(s: &[u8]) -> vec.Vec<vec.Vec<u8>> {
+    let mut out = vec.Vec::<vec.Vec<u8>>.new();
+    let mut start: usize = 0usize;
+    for i in 0usize..s.len() {
+        if s[i] == 44u8 {
+            if i > start {
+                out.push(bytes_util.clone_bytes(&s[start..i]));
+            }
+            start = i + 1usize;
+        }
+    }
+    if s.len() > start {
+        out.push(bytes_util.clone_bytes(&s[start..s.len()]));
+    }
+    return out;
+}
+
+fn collect_args(start_idx: usize) -> vec.Vec<vec.Vec<u8>> {
+    let mut out = vec.Vec::<vec.Vec<u8>>.new();
+    let argc: usize = env.count();
+    let mut i: usize = start_idx;
+    while i < argc {
+        match env.arg(i) {
+            Option.Some(a) => {
+                out.push(bytes_util.clone_bytes(a.as_bytes()));
+            }
+            Option.None => {}
+        }
+        i = i + 1usize;
+    }
+    return out;
+}
+
+fn run_export_mode(args: &[vec.Vec<u8>]) -> i32 {
+    let mut is_export_stdin: bool = false;
+    // Names whose digest to print (how the table `builtin_digest` of the kernel was made)
+    let mut digest_decls = vec.Vec::<vec.Vec<u8>>.new();
+    let mut max_steps: u64 = 0u64;
+    let mut export_path = vec.Vec::<u8>.new();
+    let mut opts = export_ndjson.ExportOptions.{
+        has_allowlist: false,
+        permitted_axioms: vec.Vec::<vec.Vec<u8>>.new(),
+        pp_decls: vec.Vec::<vec.Vec<u8>>.new(),
+        quiet: false,
+        jobs: 0usize,
+    };
+
+    let mut i: usize = 0usize;
+    while i < args.len() {
+        let s: &[u8] = args[i].as_slice();
+        if bytes_util.bytes_eq(s, b"-q") || bytes_util.bytes_eq(s, b"--quiet") {
+            opts.quiet = true;
+            i = i + 1usize;
+            continue;
+        }
+        if bytes_util.bytes_eq(s, b"--export") && i + 1usize < args.len() {
+            export_path = bytes_util.clone_bytes(args[i + 1usize].as_slice());
+            i = i + 2usize;
+            continue;
+        }
+        if bytes_util.bytes_eq(s, b"--export-stdin") {
+            is_export_stdin = true;
+            i = i + 1usize;
+            continue;
+        }
+        if bytes_util.bytes_eq(s, b"--permitted-axioms") && i + 1usize < args.len() {
+            opts.has_allowlist = true;
+            opts.permitted_axioms = split_csv(args[i + 1usize].as_slice());
+            i = i + 2usize;
+            continue;
+        }
+        if bytes_util.bytes_eq(s, b"--max-steps") && i + 1usize < args.len() {
+            // Step budget per declaration: names the first one that takes more
+            max_steps = 0u64;
+            for k in 0usize..args[i + 1usize].len() {
+                let ch: u8 = args[i + 1usize][k];
+                if ch >= 48u8 && ch <= 57u8 && max_steps < 1000000000000u64 {
+                    max_steps = max_steps * 10u64 + ((ch - 48u8) as u64);
+                }
+            }
+            i = i + 2usize;
+            continue;
+        }
+        if bytes_util.bytes_eq(s, b"--jobs") && i + 1usize < args.len() {
+            let Option.Some(n) = bytes_util.parse_u32_dec(args[i + 1usize].as_slice()) else {
+                io.eprint("barline-lean: --jobs needs a number\n");
+                return 1i32;
+            };
+            opts.jobs = if n > 64u32 then 64usize else n as usize;
+            i = i + 2usize;
+            continue;
+        }
+        if bytes_util.bytes_eq(s, b"--digest") && i + 1usize < args.len() {
+            digest_decls = split_csv(args[i + 1usize].as_slice());
+            i = i + 2usize;
+            continue;
+        }
+        if bytes_util.bytes_eq(s, b"--pp") && i + 1usize < args.len() {
+            opts.pp_decls = split_csv(args[i + 1usize].as_slice());
+            i = i + 2usize;
+            continue;
+        }
+        i = i + 1usize;
+    }
+
+    let mut data = vec.Vec::<u8>.new();
+    if is_export_stdin {
+        let Result.Ok(bytes) = io.read_all(0i32) else {
+            io.eprint("barline-lean: failed to read export stream from stdin\n");
+            return 1i32;
+        };
+        data = bytes;
+    } else {
+        let Result.Ok(bytes) = io.read_file_bytes(export_path.as_slice()) else {
+            io.eprint("barline-lean: failed to read export file\n");
+            return 1i32;
+        };
+        data = bytes;
+    }
+
+    let mut lenv = arena_ast.env_new();
+    if max_steps > 0u64 {
+        lenv.max_steps = max_steps;
+    }
+    let (summary, pp_out) = export_ndjson.verify_export_ndjson(&mut lenv, &mut data, &opts);
+    if !summary.ok {
+        let _ = io.write_all(2i32, b"barline-lean: export verification failed: ");
+        let _ = io.write_all(2i32, summary.err_msg.as_slice());
+        let _ = io.write_all(2i32, b"\n");
+        return 1i32;
+    }
+    if summary.decl_count == 0 {
+        // A cut or empty stream must not look like a checked one
+        io.eprint("barline-lean: export verification failed: no declaration in the export\n");
+        return 1i32;
+    }
+    for di in 0usize..digest_decls.len() {
+        let nm: u32 = arena_ast.parse_dotted_name(&mut lenv, digest_decls[di].as_slice());
+        let mut line = vec.Vec::<u8>.new();
+        match lkernel.decl_digest(&mut lenv, nm) {
+            Option.Some(d) => { sha256.append_hex(&d, &mut line); }
+            Option.None => { line.extend_from_slice(b"(not declared)"); }
+        }
+        line.extend_from_slice(b"  ");
+        line.extend_from_slice(digest_decls[di].as_slice());
+        line.push(10u8);
+        let _ = io.write_all(1i32, line.as_slice());
+    }
+    if pp_out.len() > 0usize {
+        let _ = io.write_all(1i32, pp_out.as_slice());
+    }
+    if !opts.quiet {
+        io.print(f"barline-lean: verified {summary.decl_count} declarations (axioms={summary.axiom_count}, defs={summary.def_count}, thms={summary.thm_count}, inds={summary.ind_count}, quot={summary.quot_count})\n");
+    }
+    return 0i32;
+}
+
+fn main() -> i32 {
+    let argc: usize = env.count();
+    let mut is_lake_argv0: bool = false;
+    match env.arg(0usize) {
+        Option.Some(a0) => {
+            let b0: &[u8] = a0.as_bytes();
+            let bn: &[u8] = match path.file_name_bytes(b0) {
+                Option.Some(n) => n,
+                Option.None => b0,
+            };
+            if bytes_util.bytes_eq(bn, b"lake") || bytes_util.bytes_eq(bn, b"barline-lake") {
+                is_lake_argv0 = true;
+            }
+        }
+        Option.None => {}
+    }
+
+    if is_lake_argv0 {
+        let lake_args = collect_args(1usize);
+        return lake_driver.run_lake_cli(lake_args.as_slice());
+    }
+
+    if argc <= 1usize {
+        let help_args: [vec.Vec<u8>; 1] = [bytes_util.clone_bytes(b"--help")];
+        let empty: [vec.Vec<u8>; 0] = [];
+        return lake_driver.run_lean_cli_with_paths(&help_args, &empty, &empty);
+    }
+
+    let args = collect_args(1usize);
+    if bytes_util.bytes_eq(args[0].as_slice(), b"lake") {
+        let mut lake_args = vec.Vec::<vec.Vec<u8>>.new();
+        for i in 1usize..args.len() {
+            lake_args.push(bytes_util.clone_bytes(args[i].as_slice()));
+        }
+        return lake_driver.run_lake_cli(lake_args.as_slice());
+    }
+
+    // Preserve --export / --export-stdin NDJSON verification mode
+    for i in 0usize..args.len() {
+        let s: &[u8] = args[i].as_slice();
+        if bytes_util.bytes_eq(s, b"--export") || bytes_util.bytes_eq(s, b"--export-stdin") {
+            return run_export_mode(args.as_slice());
+        }
+    }
+
+    // Full drop-in Lean 4.37.1 CLI mode
+    let empty: [vec.Vec<u8>; 0] = [];
+    return lake_driver.run_lean_cli_with_paths(args.as_slice(), &empty, &empty);
+}
