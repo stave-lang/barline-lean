@@ -210,12 +210,16 @@ const X_CONGR: usize = 2usize;
 const X_DEFEQ: usize = 3usize;
 const X_PROC: usize = 4usize;
 const X_PUSH: usize = 5usize;
-const X_COUNT: usize = 6usize;
+const X_UP: usize = 6usize; // the lemmas marked `norm_cast` that move a cast up or remove it
+const X_SQUASH: usize = 7usize; // those that join casts
+const X_COUNT: usize = 8usize;
 
 fn ext_name(x: usize) -> &[u8] {
     if x == X_RED { return b"reducibilityCore"; }
     if x == X_SIMP { return b"Lean.Meta.simpExtension.moduleSummary"; }
     if x == X_PUSH { return b"Lean.Meta.NormCast.pushCastExt.moduleSummary"; }
+    if x == X_UP { return b"Lean.Meta.NormCast.normCastExt.up.moduleSummary"; }
+    if x == X_SQUASH { return b"Lean.Meta.NormCast.normCastExt.squash.moduleSummary"; }
     if x == X_CONGR { return b"Lean.Meta.congrExtension"; }
     return if x == X_DEFEQ then b"Lean.defeqAttr" else b"Lean.Meta.Simp.simprocDeclExt";
 }
@@ -419,11 +423,11 @@ struct Pooled {
 }
 impl Copy for Pooled {}
 
-struct MatchInfo {
-    name: u32,
-    nparams: u32, // before the motive
-    ndiscr: u32,
-    nalts: u32,
+pub struct MatchInfo {
+    pub name: u32,
+    pub nparams: u32, // before the motive
+    pub ndiscr: u32,
+    pub nalts: u32,
 }
 impl Copy for MatchInfo {}
 
@@ -443,6 +447,7 @@ pub struct Simp {
     erased: vec.Vec<u32>,
     use_default: bool,
     set_at: usize, // the table of the set that is meant by default
+    casts: u32,    // CASTS_ALL or CASTS_UP under `norm_cast`
     default_ready: bool,
     roots: vec.Vec<Root>,
     stub_at: IdMap,
@@ -458,10 +463,13 @@ pub struct Simp {
     procs_off: vec.Vec<u32>,
     user_procs: vec.Vec<UserProc>,
     stuck: u32, // where the last function that did not unfold waits for a pattern match
+    by_cond: bool, // a conditional equation was used since this was cleared
+    eq_loaded: vec.Vec<u32>, // the matchers whose conditional equations are rules by now
+    fix_pf: u32, // the proof that the last step needs, for a function by well-founded recursion
     ops: IdMap,
     // Facts about constants
-    ext_hash: [u64; 6],
-    ext_guess: [usize; 6],
+    ext_hash: [u64; 8],
+    ext_guess: [usize; 8],
     red_tables: vec.Vec<(bool, usize, usize)>,
     status: IdMap,
     projs: IdMap,
@@ -478,6 +486,7 @@ pub struct Simp {
     vals: vec.Vec<u32>,
     lvals: vec.Vec<u32>,
     opened: vec.Vec<u32>,
+    later: vec.Vec<(u32, u32)>, // instances in a pattern that wait for the instances of the rule itself
     fuel: u32,
     // Binders
     fvs: vec.Vec<Pooled>,
@@ -587,7 +596,7 @@ pub fn simp_new(env: &mut arena_ast.Env, cfg: SimpCfg, use_default: bool) -> Sim
         nat_lit_inst: nm(env, b"instOfNatNat"),
         nat_add_inst: nm(env, b"instAddNat"),
     };
-    let mut hashes: [u64; 6] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64];
+    let mut hashes: [u64; 8] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64];
     for x in 0usize..X_COUNT {
         let id: u32 = nm(env, ext_name(x));
         hashes[x] = env.name_hash64[id as usize];
@@ -607,6 +616,7 @@ pub fn simp_new(env: &mut arena_ast.Env, cfg: SimpCfg, use_default: bool) -> Sim
         erased: vec.Vec::<u32>.new(),
         use_default: use_default,
         set_at: X_SIMP,
+        casts: 0u32,
         default_ready: false,
         roots: vec.Vec::<Root>.new(),
         stub_at: map_new(),
@@ -621,9 +631,12 @@ pub fn simp_new(env: &mut arena_ast.Env, cfg: SimpCfg, use_default: bool) -> Sim
         procs_off: vec.Vec::<u32>.new(),
         user_procs: vec.Vec::<UserProc>.new(),
         stuck: NONE,
+        by_cond: false,
+        eq_loaded: vec.Vec::<u32>.new(),
+        fix_pf: NONE,
         ops: map_new(),
         ext_hash: hashes,
-        ext_guess: [0usize, 0usize, 0usize, 0usize, 0usize, 0usize],
+        ext_guess: [0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize],
         red_tables: vec.Vec::<(bool, usize, usize)>.new(),
         status: map_new(),
         projs: map_new(),
@@ -638,6 +651,7 @@ pub fn simp_new(env: &mut arena_ast.Env, cfg: SimpCfg, use_default: bool) -> Sim
         vals: vec.Vec::<u32>.new(),
         lvals: vec.Vec::<u32>.new(),
         opened: vec.Vec::<u32>.new(),
+        later: vec.Vec::<(u32, u32)>.new(),
         fuel: 0u32,
         fvs: vec.Vec::<Pooled>.new(),
         discharge_depth: 0u32,
@@ -817,6 +831,9 @@ fn find_status(s: &mut Simp, env: &mut arena_ast.Env, n: u32) -> u32 {
         }
         Option.None => {}
     }
+    if arena_ast.env_is_shut(env, env.name_hash64[n as usize]) {
+        return RS_IRREDUCIBLE;
+    }
     if env.decls[di].hint_kind == arena_ast.HINT_ABBREV {
         return RS_REDUCIBLE;
     }
@@ -995,7 +1012,7 @@ fn proj_app(s: &mut Simp, env: &mut arena_ast.Env, e: u32, f: u32) -> Option<u32
     return Option.Some(arena_ast.ex_mk_apps(env, gx, args.as_slice()));
 }
 
-fn is_matcher_name(env: &arena_ast.Env, n: u32) -> bool {
+pub fn is_matcher_name(env: &arena_ast.Env, n: u32) -> bool {
     let s = last_name(env, n);
     return bytes_util.bytes_starts_with(s.as_slice(), b"match_") || bytes_util.bytes_eq(s.as_slice(), b"casesOn");
 }
@@ -1017,7 +1034,7 @@ fn matcher_of(s: &mut Simp, env: &mut arena_ast.Env, n: u32) -> Option<MatchInfo
     return r;
 }
 
-fn find_matcher(env: &mut arena_ast.Env, n: u32) -> Option<MatchInfo> {
+pub fn find_matcher(env: &mut arena_ast.Env, n: u32) -> Option<MatchInfo> {
     let di: usize = decl_of(env, n)?;
     if env.decls[di].kind != arena_ast.DK_DEF || env.decls[di].value == NONE {
         return Option.None;
@@ -1424,6 +1441,38 @@ rec fn reduce_proj(s: &mut Simp, env: &mut arena_ast.Env, p: u32, tr: u32) -> Op
     return if at < args.len() then Option.Some(args[at]) else Option.None;
 }
 
+// `x` of a structure as `mk x.1 x.2` (`toCtorWhenStructure` in Lean), for the recursor `rec_di` of its type
+fn by_eta(s: &mut Simp, env: &mut arena_ast.Env, rec_di: usize, x: u32) -> Option<(u32, vec.Vec<u32>)> {
+    if env.decls[rec_di].rules.len() != 1usize {
+        return Option.None;
+    }
+    let cn: u32 = env.decls[rec_di].rules[0usize].ctor_name;
+    let ci: usize = decl_of(env, cn)?;
+    let ind: u32 = env.decls[ci].induct_name;
+    let ii: usize = decl_of(env, ind)?;
+    if env.decls[ii].ctors.len() != 1usize || env.decls[ii].num_indices != 0u32 || env.decls[ii].is_rec {
+        return Option.None;
+    }
+    let ty0: u32 = ty_of(s, env, x);
+    if ty0 == NONE || is_prop(s, env, ty0) {
+        return Option.None;
+    }
+    let ty: u32 = full_whnf(env, ty0);
+    let (h, params) = arena_ast.ex_get_app_args(env, ty);
+    if !is_const_named(env, h, ind) {
+        return Option.None;
+    }
+    let sm = unify_elab.get_struct_meta(env, ind)?;
+    let mut fields = vec.Vec::<u32>.new();
+    for i in 0usize..sm.field_names.len() {
+        fields.push(unify_elab.mk_field_proj(env, ty, ind, sm.field_names[i], i as% u32, x));
+    }
+    let lvs = arena_ast.ex_get_levels(env, h);
+    let mut all = params;
+    all.extend_from_slice(fields.as_slice());
+    return Option.Some((arena_ast.ex_const(env, cn, lvs.as_slice()), all));
+}
+
 // `T.rec params motives minors indices major rest` with a constructor as the major
 rec fn reduce_rec(s: &mut Simp, env: &mut arena_ast.Env, h: u32, args: &[u32], tr: u32) -> Option<u32> {
     let head_name: u32 = arena_ast.node(env, h).a;
@@ -1453,7 +1502,10 @@ rec fn reduce_rec(s: &mut Simp, env: &mut arena_ast.Env, h: u32, args: &[u32], t
             return Option.None;
         }
     } else {
-        let (ch, cargs) = as_ctor(s, env, args[major_at], tr)?;
+        let (ch, cargs) = match as_ctor(s, env, args[major_at], tr) {
+            Option.Some(c) => c,
+            Option.None => by_eta(s, env, di, args[major_at])?,
+        };
         let cn: u32 = arena_ast.node(env, ch).a;
         while rule < env.decls[di].rules.len() && env.decls[di].rules[rule].ctor_name != cn {
             rule = rule + 1usize;
@@ -1540,10 +1592,11 @@ rec fn step_match(s: &mut Simp, env: &mut arena_ast.Env, e: u32, tr: u32) -> Opt
         let mut hs = vec.Vec::<u32>.new();
         let w: u32 = full_whnf(env, di);
         let (_, wargs) = arena_ast.ex_get_app_args(env, w);
-        if wargs.len() != 2usize {
+        // `isTrue p h`, or `intro p answer h` with the answer that `decided` has seen
+        if wargs.len() != 2usize && wargs.len() != 3usize {
             return Option.None;
         }
-        hs.push(wargs[1usize]);
+        hs.push(wargs[wargs.len() - 1usize]);
         hs.extend_from_slice(&args.as_slice()[5usize..args.len()]);
         return Option.Some(beta(env, br, hs.as_slice()));
     }
@@ -1553,7 +1606,7 @@ rec fn step_match(s: &mut Simp, env: &mut arena_ast.Env, e: u32, tr: u32) -> Opt
     }
     let l = last_name(env, n);
     let ls: &[u8] = l.as_slice();
-    if bytes_util.bytes_eq(ls, b"casesOn") || bytes_util.bytes_eq(ls, b"recOn") || bytes_util.bytes_eq(ls, b"ndrec")
+    if bytes_util.bytes_eq(ls, b"casesOn") || bytes_util.bytes_eq(ls, b"recOn") || bytes_util.bytes_eq(ls, b"ndrec") || bytes_util.bytes_eq(ls, b"ndrec_symm")
         || bytes_util.bytes_eq(ls, b"ndrecOn") || bytes_util.bytes_starts_with(ls, b"match_") || bytes_util.bytes_eq(ls, b"elim") {
         let v: u32 = value_of(env, h)?;
         return Option.Some(beta(env, v, args.as_slice()));
@@ -1564,7 +1617,11 @@ rec fn step_match(s: &mut Simp, env: &mut arena_ast.Env, e: u32, tr: u32) -> Opt
 // Whether a decision procedure without variables says yes
 fn decided(s: &mut Simp, env: &mut arena_ast.Env, inst: u32) -> Option<bool> {
     if arena_ast.ex_has_fvar(env, inst) {
-        return Option.None;
+        // `n + 1 = 0` is settled as well
+        let (ih, iargs) = arena_ast.ex_get_app_args(env, inst);
+        if kind(env, ih) != arena_ast.EK_CONST || iargs.len() != 2usize || !bytes_util.bytes_eq(last_name(env, arena_ast.node(env, ih).a).as_slice(), b"instDecidableEqNat") {
+            return Option.None;
+        }
     }
     let w: u32 = full_whnf(env, inst);
     let (h, args) = arena_ast.ex_get_app_args(env, w);
@@ -1949,7 +2006,7 @@ rec fn fit(s: &mut Simp, env: &mut arena_ast.Env, fr: Frame, p0: u32, t0: u32, t
         Option.Some(i) => {
             let have: u32 = s.vals[fr.vb + i];
             if have != NONE {
-                return eq_tr(s, env, have, t, if tr < TR_INSTANCES then TR_INSTANCES else tr);
+                return eq_tr(s, env, have, t, tr);
             }
             if !stays_outside(s, env, fr, t) {
                 return false;
@@ -1967,6 +2024,17 @@ rec fn fit(s: &mut Simp, env: &mut arena_ast.Env, fr: Frame, p0: u32, t0: u32, t
         }
     }
     let tk: u32 = kind(env, t);
+    if pk == arena_ast.EK_FORALL && tk == arena_ast.EK_APP {
+        // `¬ q` is `q → False`, as in `forall_eq'` for `∀ z, ¬ x = z`
+        let not_nm: u32 = nm(env, b"Not");
+        let (nh, nargs) = arena_ast.ex_get_app_args(env, t);
+        if nargs.len() == 1usize && is_const_named(env, nh, not_nm) {
+            let no: u32 = c0(env, b"False");
+            let x_nm: u32 = arena_ast.name_str(env, 0u32, b"x");
+            let arrow: u32 = arena_ast.ex_forall(env, x_nm, arena_ast.BI_DEFAULT, nargs[0usize], no);
+            return fit(s, env, fr, p, arrow, tr);
+        }
+    }
     // Binders
     if (pk == arena_ast.EK_LAM && tk == arena_ast.EK_LAM) || (pk == arena_ast.EK_FORALL && tk == arena_ast.EK_FORALL) {
         let pd: u32 = arena_ast.node(env, p).b;
@@ -2010,6 +2078,7 @@ rec fn fit(s: &mut Simp, env: &mut arena_ast.Env, fr: Frame, p0: u32, t0: u32, t
     let phk: u32 = kind(env, ph);
     if phk == kind(env, th) && pargs.len() == targs.len() {
         let mark: usize = s.opened.len();
+        let n_later: usize = s.later.len();
         let vals = save_vals(s, fr);
         let mut same: bool = false;
         if phk == arena_ast.EK_CONST {
@@ -2025,6 +2094,7 @@ rec fn fit(s: &mut Simp, env: &mut arena_ast.Env, fr: Frame, p0: u32, t0: u32, t
             return true;
         }
         s.opened.truncate(mark);
+        s.later.truncate(n_later);
         restore_vals(s, fr, vals.as_slice());
     }
     // Unfold the side that can be unfolded
@@ -2098,6 +2168,48 @@ fn fit_const_levels(s: &mut Simp, env: &mut arena_ast.Env, fr: Frame, p: u32, t:
     return true;
 }
 
+// `e` with the values of the variables of the rule; nothing if one of them has none yet
+fn with_known(s: &Simp, env: &mut arena_ast.Env, fr: Frame, e: u32) -> Option<u32> {
+    let mut out: u32 = e;
+    if fr.lp_n > 0u32 && arena_ast.ex_has_level_param(env, e) {
+        for i in 0usize..(fr.lp_n as usize) {
+            if s.lvals[fr.lb + i] == NONE {
+                return Option.None;
+            }
+        }
+        out = fill_levels(s, env, fr, e);
+    }
+    let mut xs = vec.Vec::<u32>.new();
+    let mut vals = vec.Vec::<u32>.new();
+    for i in 0u32..fr.var_n {
+        let v: u32 = s.vals[fr.vb + (i as usize)];
+        if v != NONE {
+            xs.push(arena_ast.ex_fvar(env, fr.fv0 + i));
+            vals.push(v);
+        }
+    }
+    if xs.len() > 0usize {
+        let shut: u32 = lkernel.abstract_fvars_at(env, out, xs.as_slice(), 0u32);
+        out = lkernel.inst_rev_at(env, shut, vals.as_slice(), 0u32);
+    }
+    let bare = Frame.{ lp_at: fr.lp_at, lp_n: 0u32, fv0: fr.fv0, var_n: fr.var_n, vb: fr.vb, lb: fr.lb, ob: fr.ob };
+    return if has_vars(env, bare, out) then Option.None else Option.Some(beta_all(env, out));
+}
+
+// The instances that had to wait
+rec fn later_fit(s: &mut Simp, env: &mut arena_ast.Env, fr: Frame, from_: usize) -> bool {
+    let mut ok: bool = true;
+    for i in from_..s.later.len() {
+        let (p, t) = s.later[i];
+        match with_known(s, env, fr, p) {
+            Option.Some(p2) => { ok = ok && eq_tr(s, env, p2, t, TR_IMPLICIT); }
+            Option.None => { ok = false; }
+        }
+    }
+    s.later.truncate(from_);
+    return ok;
+}
+
 // Explicit arguments first: they settle the variables that the others mention
 rec fn fit_args(s: &mut Simp, env: &mut arena_ast.Env, fr: Frame, head: u32, ps: &[u32], ts: &[u32], tr: u32) -> bool {
     if ps.len() == 0usize {
@@ -2123,7 +2235,25 @@ rec fn fit_args(s: &mut Simp, env: &mut arena_ast.Env, fr: Frame, head: u32, ps:
                 }
                 continue;
             }
-            let how: u32 = if (fl & P_INST) != 0u32 && tr < TR_INSTANCES then TR_INSTANCES else tr;
+            // As `isDefEqArgs` in Lean: what the reader does not write may unfold more
+            let how: u32 = if turn != 0u32 && tr < TR_IMPLICIT then TR_IMPLICIT else tr;
+            if (fl & P_INST) != 0u32 && kind(env, ps[i]) == arena_ast.EK_APP && has_vars(env, fr, ps[i]) {
+                // `GetElem?.toGetElem inst`: compared when `inst` is known
+                match with_known(s, env, fr, ps[i]) {
+                    Option.Some(p2) => {
+                        if !eq_tr(s, env, p2, ts[i], how) {
+                            return false;
+                        }
+                        continue;
+                    }
+                    Option.None => {}
+                }
+                let (h1, h2) = (arena_ast.ex_get_app_fn(env, ps[i]), arena_ast.ex_get_app_fn(env, ts[i]));
+                if kind(env, h1) == arena_ast.EK_CONST && kind(env, h2) == arena_ast.EK_CONST && arena_ast.node(env, h1).a != arena_ast.node(env, h2).a {
+                    s.later.push((ps[i], ts[i]));
+                    continue;
+                }
+            }
             if !fit(s, env, fr, ps[i], ts[i], how) {
                 return false;
             }
@@ -3346,6 +3476,10 @@ rec fn keys_fit(s: &mut Simp, env: &mut arena_ast.Env, at: &mut usize, end: usiz
         *at = end;
         return kind(env, e) != arena_ast.EK_CONST || k == KEY_ARROW;
     }
+    if kind(env, e) == arena_ast.EK_LAM {
+        // `fun a => b = a` is filed as `Eq b`
+        e = eta(env, e);
+    }
     let num: bool = !root && is_numeral(s, env, e);
     if k == KEY_LIT {
         return num || kind(env, e) == arena_ast.EK_LIT_STR || kind(env, e) == arena_ast.EK_LIT_NAT;
@@ -3572,7 +3706,9 @@ rec fn fill_rest(s: &mut Simp, ctx: &mut unify_elab.ElabCtx, env: &mut arena_ast
             if !is_prop(s, env, t) {
                 return false;
             }
-            let Option.Some(v) = discharge(s, ctx, env, t) else {
+            let known = by_assumption(s, ctx, env, r, t);
+            let got = if known.is_some() then known else discharge(s, ctx, env, t);
+            let Option.Some(v) = got else {
                 return false;
             };
             s.vals[fr.vb + i] = v;
@@ -3582,6 +3718,21 @@ rec fn fill_rest(s: &mut Simp, ctx: &mut unify_elab.ElabCtx, env: &mut arena_ast
 }
 
 rec fn discharge(s: &mut Simp, ctx: &mut unify_elab.ElabCtx, env: &mut arena_ast.Env, p: u32) -> Option<u32> {
+    if s.casts == CASTS_UP {
+        // Only a hypothesis counts
+        let mut i: usize = ctx.local_fvars.len();
+        while i > 0usize {
+            i = i - 1usize;
+            let x: u32 = ctx.local_fvars[i];
+            if kind(env, x) == arena_ast.EK_FVAR {
+                let ty0: u32 = env.fvar_types[arena_ast.node(env, x).a as usize];
+                if unify_elab.zonk_expr(ctx, env, ty0) == p {
+                    return Option.Some(x);
+                }
+            }
+        }
+        return Option.None;
+    }
     if s.discharge_depth >= s.cfg.max_discharge {
         return Option.None;
     }
@@ -3632,11 +3783,14 @@ rec fn try_rule(s: &mut Simp, ctx: &mut unify_elab.ElabCtx, env: &mut arena_ast.
     }
     let fuel: u32 = s.fuel;
     s.fuel = MATCH_FUEL;
+    let n_later: usize = s.later.len();
     let fitted: bool = fit(s, env, fr, r.lhs, target, TR_REDUCIBLE) && type_fits(s, env, fr, r.lhs, target);
     s.fuel = MATCH_FUEL;
     s.opened.truncate(fr.ob);
     let mut out: Option<(u32, u32)> = Option.None;
-    if fitted && fill_rest(s, ctx, env, r, fr) {
+    let settled: bool = fitted && fill_rest(s, ctx, env, r, fr) && later_fit(s, env, fr, n_later);
+    s.later.truncate(n_later);
+    if settled {
         let rl: u32 = fill_levels(s, env, fr, r.rhs_b);
         let rv: u32 = fill(s, env, fr, rl, r.var_n as usize);
         let rhs: u32 = if rv == rl then rv else beta_all(env, rv);
@@ -3693,6 +3847,117 @@ rec fn rewrite(s: &mut Simp, ctx: &mut unify_elab.ElabCtx, env: &mut arena_ast.E
     return Option.None;
 }
 
+// Move the loose bound variables of `e` from `cutoff` on up by `by_`
+rec fn lift_bvars(env: &mut arena_ast.Env, e: u32, by_: u32, cutoff: u32) -> u32 {
+    if by_ == 0u32 || arena_ast.ex_loose_bvar_range(env, e) <= cutoff {
+        return e;
+    }
+    let k: u32 = arena_ast.node(env, e).kind;
+    let a: u32 = arena_ast.node(env, e).a;
+    let b: u32 = arena_ast.node(env, e).b;
+    let c: u32 = arena_ast.node(env, e).c;
+    let d: u32 = arena_ast.node(env, e).d;
+    let bi: u32 = arena_ast.node(env, e).binder_info;
+    let nd: bool = arena_ast.ex_nondep(env, e);
+    if k == arena_ast.EK_BVAR {
+        return arena_ast.ex_bvar(env, a + by_);
+    }
+    if k == arena_ast.EK_APP {
+        let na: u32 = lift_bvars(env, a, by_, cutoff);
+        let nb: u32 = lift_bvars(env, b, by_, cutoff);
+        return arena_ast.ex_app(env, na, nb);
+    }
+    if k == arena_ast.EK_LAM || k == arena_ast.EK_FORALL {
+        let nb: u32 = lift_bvars(env, b, by_, cutoff);
+        let nc: u32 = lift_bvars(env, c, by_, cutoff + 1u32);
+        return if k == arena_ast.EK_LAM then arena_ast.ex_lam(env, a, bi, nb, nc) else arena_ast.ex_forall(env, a, bi, nb, nc);
+    }
+    if k == arena_ast.EK_LET {
+        let nb: u32 = lift_bvars(env, b, by_, cutoff);
+        let nc: u32 = lift_bvars(env, c, by_, cutoff);
+        let nd2: u32 = lift_bvars(env, d, by_, cutoff + 1u32);
+        return arena_ast.ex_let(env, a, nb, nc, nd2, nd);
+    }
+    if k == arena_ast.EK_MDATA {
+        let na: u32 = lift_bvars(env, a, by_, cutoff);
+        return arena_ast.ex_mdata(env, na);
+    }
+    if k == arena_ast.EK_PROJ {
+        let nc: u32 = lift_bvars(env, c, by_, cutoff);
+        return arena_ast.ex_proj(env, a, b, nc);
+    }
+    return e;
+}
+
+// `lkernel.inst1` for a value that may itself have loose bound variables, as below a binder that is
+// not opened: they have to be moved up under every binder of `body`
+pub fn inst1_open(env: &mut arena_ast.Env, body: u32, val: u32) -> u32 {
+    if arena_ast.ex_loose_bvar_range(env, val) == 0u32 {
+        return lkernel.inst1(env, body, val);
+    }
+    return inst_lifted(env, body, val, 0u32);
+}
+
+rec fn inst_lifted(env: &mut arena_ast.Env, e: u32, val: u32, depth: u32) -> u32 {
+    if arena_ast.ex_loose_bvar_range(env, e) <= depth {
+        return e;
+    }
+    let k: u32 = arena_ast.node(env, e).kind;
+    let a: u32 = arena_ast.node(env, e).a;
+    let b: u32 = arena_ast.node(env, e).b;
+    let c: u32 = arena_ast.node(env, e).c;
+    let d: u32 = arena_ast.node(env, e).d;
+    let bi: u32 = arena_ast.node(env, e).binder_info;
+    let nd: bool = arena_ast.ex_nondep(env, e);
+    if k == arena_ast.EK_BVAR {
+        return if a == depth then lift_bvars(env, val, depth, 0u32) else arena_ast.ex_bvar(env, a - 1u32);
+    }
+    if k == arena_ast.EK_APP {
+        let na: u32 = inst_lifted(env, a, val, depth);
+        let nb: u32 = inst_lifted(env, b, val, depth);
+        return arena_ast.ex_app(env, na, nb);
+    }
+    if k == arena_ast.EK_LAM || k == arena_ast.EK_FORALL {
+        let nb: u32 = inst_lifted(env, b, val, depth);
+        let nc: u32 = inst_lifted(env, c, val, depth + 1u32);
+        return if k == arena_ast.EK_LAM then arena_ast.ex_lam(env, a, bi, nb, nc) else arena_ast.ex_forall(env, a, bi, nb, nc);
+    }
+    if k == arena_ast.EK_LET {
+        let nb: u32 = inst_lifted(env, b, val, depth);
+        let nc: u32 = inst_lifted(env, c, val, depth);
+        let nd2: u32 = inst_lifted(env, d, val, depth + 1u32);
+        return arena_ast.ex_let(env, a, nb, nc, nd2, nd);
+    }
+    if k == arena_ast.EK_MDATA {
+        let na: u32 = inst_lifted(env, a, val, depth);
+        return arena_ast.ex_mdata(env, na);
+    }
+    if k == arena_ast.EK_PROJ {
+        let nc: u32 = inst_lifted(env, c, val, depth);
+        return arena_ast.ex_proj(env, a, b, nc);
+    }
+    return e;
+}
+
+// `beta` below binders that are not opened: an argument may have loose bound variables
+fn beta_open(env: &mut arena_ast.Env, f0: u32, args: &[u32]) -> u32 {
+    let mut open: bool = false;
+    for i in 0usize..args.len() {
+        open = open || arena_ast.ex_loose_bvar_range(env, args[i]) != 0u32;
+    }
+    if !open {
+        return beta(env, f0, args);
+    }
+    let mut f: u32 = f0;
+    let mut i: usize = 0usize;
+    while i < args.len() && kind(env, f) == arena_ast.EK_LAM {
+        let body: u32 = arena_ast.node(env, f).c;
+        f = inst1_open(env, body, args[i]);
+        i = i + 1usize;
+    }
+    return arena_ast.ex_mk_apps(env, f, &args[i..args.len()]);
+}
+
 // Every `(fun x => b) a` in `e` carried out
 fn beta_all(env: &mut arena_ast.Env, e: u32) -> u32 {
     lkernel.walk_start(env);
@@ -3717,7 +3982,7 @@ rec fn beta_all_go(env: &mut arena_ast.Env, e: u32) -> u32 {
     if k == arena_ast.EK_APP {
         let (h, args) = arena_ast.ex_get_app_args(env, e);
         if kind(env, h) == arena_ast.EK_LAM {
-            let x: u32 = beta(env, h, args.as_slice());
+            let x: u32 = beta_open(env, h, args.as_slice());
             // The substitution used the same table
             lkernel.walk_start(env);
             r = beta_all_go(env, x);
@@ -3924,6 +4189,9 @@ const MAX_DEPTH: u32 = 700u32;
 
 // `e` in its simplest form and the proof of `e = result`
 pub rec fn simp_expr(s: &mut Simp, ctx: &mut unify_elab.ElabCtx, env: &mut arena_ast.Env, e: u32) -> (u32, u32) {
+    if s.casts == CASTS_ALL {
+        return normalize_casts(s, ctx, env, e);
+    }
     let k: u32 = kind(env, e);
     if s.err.len() > 0usize || k == arena_ast.EK_SORT || k == arena_ast.EK_BVAR || k == arena_ast.EK_LIT_STR {
         return (e, NONE);
@@ -4011,11 +4279,14 @@ rec fn simp_loop(s: &mut Simp, ctx: &mut unify_elab.ElabCtx, env: &mut arena_ast
             Option.None => {}
         }
         s.stuck = NONE;
+        s.fix_pf = NONE;
         let red: u32 = reduce_step(s, env, cur);
         if s.err.len() > 0usize {
             return (e, NONE);
         }
+        let mut waits_pf: u32 = s.fix_pf;
         if red != cur {
+            pf = trans(s, env, e, cur, red, pf, waits_pf);
             cur = red;
             let (r, p2) = simp_expr(s, ctx, env, cur);
             return (r, trans(s, env, e, cur, r, pf, p2));
@@ -4029,17 +4300,31 @@ rec fn simp_loop(s: &mut Simp, ctx: &mut unify_elab.ElabCtx, env: &mut arena_ast
         if n != cur {
             // With simpler parts an equation or a projection may fit that did not before
             s.stuck = NONE;
+            s.fix_pf = NONE;
             let again: u32 = reduce_step(s, env, n);
+            waits_pf = s.fix_pf;
             if again != n {
+                pf = trans(s, env, e, n, again, pf, waits_pf);
                 let (r, p2) = simp_expr(s, ctx, env, again);
-                return (r, trans(s, env, e, n, r, pf, p2));
+                return (r, trans(s, env, e, again, r, pf, p2));
             }
             waits = s.stuck;
         }
         if waits != NONE {
-            match unfold_under(s, ctx, env, n, waits) {
+            s.by_cond = false;
+            let mut under = unfold_under(s, ctx, env, n, waits);
+            if under.is_some() && s.by_cond && waits_pf == NONE {
+                // `f args` does not compute to its text while the argument of the recursion is a variable
+                let (nh, n_args) = arena_ast.ex_get_app_args(env, n);
+                match text_proof(s, env, n, nh, n_args.as_slice()) {
+                    Option.Some((_, q)) => { waits_pf = q; }
+                    Option.None => { under = Option.None; }
+                }
+            }
+            match under {
                 Option.Some((n1, p1)) => {
-                    pf = trans(s, env, e, n, n1, pf, p1);
+                    pf = trans(s, env, e, n, waits, pf, waits_pf);
+                    pf = trans(s, env, e, waits, n1, pf, p1);
                     let (r, p2) = simp_expr(s, ctx, env, n1);
                     return (r, trans(s, env, e, n1, r, pf, p2));
                 }
@@ -4167,7 +4452,57 @@ rec fn simp_match(s: &mut Simp, ctx: &mut unify_elab.ElabCtx, env: &mut arena_as
         l = arena_ast.ex_app(env, l, args[i]);
         r = arena_ast.ex_app(env, r, n);
     }
-    return if changed && s.err.len() == 0usize then Option.Some((r, p)) else Option.None;
+    if s.err.len() > 0usize { return Option.None; }
+    return if changed then Option.Some((r, p)) else by_condition(s, ctx, env, e, h, m);
+}
+
+// A `match` on something that is no constructor: `match_1.eq_2` says what it is if the alternatives before the
+// second do not fit. An equation that nobody has made yet is noted in `env.eq_wanted`.
+rec fn by_condition(s: &mut Simp, ctx: &mut unify_elab.ElabCtx, env: &mut arena_ast.Env, e: u32, h: u32, m: MatchInfo) -> Option<(u32, u32)> {
+    let nm: u32 = arena_ast.node(env, h).a;
+    if !unify_elab.u32_vec_contains(s.eq_loaded.as_slice(), nm) {
+        s.eq_loaded.push(nm);
+        for i in 0u32..m.nalts {
+            let q: u32 = condition_name(env, nm, i);
+            if decl_of(env, q).is_some() { let _ = add_const(s, env, q, false, true, 1000u32); }
+        }
+        if !unify_elab.u32_vec_contains(env.eq_asked.as_slice(), nm) {
+            env.eq_asked.push(nm);
+            env.eq_wanted.push(nm);
+        }
+    }
+    let r = rewrite(s, ctx, env, e, true, false);
+    if r.is_some() { s.by_cond = true; }
+    return r;
+}
+
+// The name of the equation for alternative `i` of a matcher, counted from 0
+pub fn condition_name(env: &mut arena_ast.Env, nm: u32, i: u32) -> u32 {
+    let mut suf = bytes_util.clone_bytes(b"eq_");
+    bytes_util.push_u32_dec(&mut suf, i + 1u32);
+    return arena_ast.name_str(env, nm, suf.as_slice());
+}
+
+// A hypothesis of the context that says `p`, the condition of an equation, as `n ≠ 0` says `n = 0 → False`
+fn by_assumption(s: &mut Simp, ctx: &mut unify_elab.ElabCtx, env: &mut arena_ast.Env, r: Rule, p: u32) -> Option<u32> {
+    if kind(env, p) != arena_ast.EK_FORALL || r.origin >= K_FVAR { return Option.None; }
+    let last = arena_ast.name_last_str(env, r.origin);
+    if !bytes_util.bytes_starts_with(last.as_slice(), b"eq_") { return Option.None; }
+    let mut i: usize = ctx.local_fvars.len();
+    while i > 0usize {
+        i = i - 1usize;
+        let x: u32 = ctx.local_fvars[i];
+        if kind(env, x) != arena_ast.EK_FVAR { continue; }
+        let ty0: u32 = env.fvar_types[arena_ast.node(env, x).a as usize];
+        let ty: u32 = unify_elab.zonk_expr(ctx, env, ty0);
+        let th: u32 = arena_ast.ex_get_app_fn(env, ty);
+        let neg: bool = is_const_named(env, th, s.n.ne) || is_const_named(env, th, s.n.not);
+        if !neg && kind(env, ty) != arena_ast.EK_FORALL { continue; }
+        let same: bool = ty == p || lkernel.is_def_eq(env, ty, p, 0u32);
+        let _ = clear_err(env);
+        if same { return Option.Some(x); }
+    }
+    return Option.None;
 }
 
 // Whether `n` is to be unfolded
@@ -4262,6 +4597,9 @@ rec fn reduce_step(s: &mut Simp, env: &mut arena_ast.Env, e: u32) -> u32 {
             Option.None => e,
         };
     }
+    if wanted && is_fixpoint(env, n) {
+        return open_fix(s, env, e, h, args.as_slice()).unwrap_or(e);
+    }
     if wanted || (s.cfg.auto_unfold && env.decls[di].kind == arena_ast.DK_DEF && has_equations(env, n, di)) {
         return match unfold_def(s, env, h, args.as_slice(), di) {
             Option.Some(r) => r,
@@ -4269,6 +4607,61 @@ rec fn reduce_step(s: &mut Simp, env: &mut arena_ast.Env, e: u32) -> u32 {
         };
     }
     return e;
+}
+
+// Is `nm` defined by well-founded recursion, alone or together with others?
+pub fn is_fixpoint(env: &mut arena_ast.Env, nm: u32) -> bool {
+    let Option.Some(di) = decl_of(env, nm) else { return false; };
+    let mut v: u32 = env.decls[di].value;
+    if env.decls[di].kind != arena_ast.DK_DEF || v == NONE { return false; }
+    while kind(env, v) == arena_ast.EK_LAM { v = arena_ast.node(env, v).c; }
+    let h: u32 = arena_ast.ex_get_app_fn(env, v);
+    if kind(env, h) != arena_ast.EK_CONST { return false; }
+    let h_nm: u32 = arena_ast.node(env, h).a;
+    let last = arena_ast.name_last_str(env, h_nm);
+    if bytes_util.bytes_eq(last.as_slice(), b"_mutual") || bytes_util.bytes_eq(last.as_slice(), b"_unary") { return true; }
+    let fix: u32 = arena_ast.parse_dotted_name(env, b"WellFounded.fix");
+    return h_nm == fix;
+}
+
+// `e`, which is `f args`, by `f.eq_def`: the alternative that fits, or `f`'s text if it has no patterns. The proof is
+// in `s.fix_pf`, also for the place in `s.stuck`.
+fn open_fix(s: &mut Simp, env: &mut arena_ast.Env, e: u32, h: u32, args: &[u32]) -> Option<u32> {
+    let (r, pf) = text_proof(s, env, e, h, args)?;
+    let done: u32 = settle(s, env, r, args).unwrap_or(NONE);
+    if done != NONE || s.stuck != NONE { s.fix_pf = pf; }
+    return if done == NONE then Option.None else Option.Some(done);
+}
+
+// The text of `f` at `args`, and the proof by `f.eq_def`. A theorem that is missing is noted in `env.eq_wanted`.
+fn text_proof(s: &mut Simp, env: &mut arena_ast.Env, e: u32, h: u32, args: &[u32]) -> Option<(u32, u32)> {
+    if kind(env, h) != arena_ast.EK_CONST { return Option.None; }
+    let n: u32 = arena_ast.node(env, h).a;
+    let eq_nm: u32 = arena_ast.name_str(env, n, b"eq_def");
+    let found = decl_of(env, eq_nm);
+    if found.is_none() && !unify_elab.u32_vec_contains(env.eq_asked.as_slice(), n) {
+        env.eq_asked.push(n);
+        env.eq_wanted.push(n);
+    }
+    let di: usize = found?;
+    let lvs = arena_ast.ex_get_levels(env, h);
+    let lps = lkernel.clone_u32_vec(env.decls[di].lparams.as_slice());
+    if lps.len() != lvs.len() { return Option.None; }
+    let ty0: u32 = env.decls[di].ty;
+    let mut ty: u32 = lkernel.inst_level_params(env, ty0, lps.as_slice(), lvs.as_slice());
+    let mut used: usize = 0usize;
+    while kind(env, ty) == arena_ast.EK_FORALL {
+        if used == args.len() { return Option.None; }
+        let body: u32 = arena_ast.node(env, ty).c;
+        ty = lkernel.inst1(env, body, args[used]);
+        used = used + 1usize;
+    }
+    let (_, sides) = arena_ast.ex_get_app_args(env, ty);
+    if sides.len() != 3usize { return Option.None; }
+    let thm: u32 = arena_ast.ex_const(env, eq_nm, lvs.as_slice());
+    let pf0: u32 = arena_ast.ex_mk_apps(env, thm, &args[0usize..used]);
+    let bare: u32 = beta(env, sides[2usize], &args[used..used]);
+    return Option.Some(with_extra(s, env, sides[1usize], bare, pf0, e, (args.len() - used) as% u32));
 }
 
 fn is_ctor(env: &mut arena_ast.Env, n: u32) -> bool {
@@ -4298,8 +4691,58 @@ fn is_rec_name(env: &arena_ast.Env, n: u32) -> bool {
     return bytes_util.bytes_eq(l.as_slice(), b"rec");
 }
 
-// `f args` by the equation of `f` that fits
+// `f args` by the equation of `f` that fits. As in Lean, a function by structural recursion opens also with
+// too few arguments, `f a [] = fun x => ..`, if the ones that are there settle its patterns.
 fn unfold_def(s: &mut Simp, env: &mut arena_ast.Env, h: u32, args: &[u32], di: usize) -> Option<u32> {
+    let lack: usize = missing_args(env, h, args.len());
+    if lack == 0usize {
+        return unfold_full(s, env, h, args, di);
+    }
+    let v: u32 = value_of(env, h)?;
+    let mut t: u32 = beta(env, v, args);
+    let mut all = lkernel.clone_u32_vec(args);
+    for _ in 0usize..lack {
+        let x: u32 = open_binder(s, env, t);
+        let body: u32 = arena_ast.node(env, t).c;
+        t = lkernel.inst1(env, body, x);
+        all.push(x);
+    }
+    let r = unfold_full(s, env, h, all.as_slice(), di);
+    // What waits here is under binders that are closed now
+    s.stuck = NONE;
+    let mut out: u32 = r.unwrap_or(NONE);
+    while all.len() > args.len() {
+        let x: u32 = all.pop().unwrap();
+        if out != NONE {
+            out = mk_fun(env, x, out);
+        }
+        close_binder(s, x);
+    }
+    return if out == NONE then Option.None else Option.Some(out);
+}
+
+// How many arguments a function by structural recursion still waits for when it has `have`
+fn missing_args(env: &mut arena_ast.Env, h: u32, have: usize) -> usize {
+    let n: u32 = arena_ast.node(env, h).a;
+    let Option.Some(v) = value_of(env, h) else {
+        return 0usize;
+    };
+    let nl: usize = num_lams(env, v);
+    if nl <= have {
+        return 0usize;
+    }
+    let su: u32 = arena_ast.name_str(env, n, b"_sunfold");
+    let mut body: u32 = v;
+    while kind(env, body) == arena_ast.EK_LAM {
+        body = arena_ast.node(env, body).c;
+    }
+    let bh: u32 = arena_ast.ex_get_app_fn(env, body);
+    let bn: u32 = if kind(env, bh) == arena_ast.EK_CONST then arena_ast.node(env, bh).a else 0u32;
+    let by_rec: bool = bn != 0u32 && is_rec_name(env, bn);
+    return if by_rec || decl_of(env, su).is_some() then nl - have else 0usize;
+}
+
+fn unfold_full(s: &mut Simp, env: &mut arena_ast.Env, h: u32, args: &[u32], di: usize) -> Option<u32> {
     let n: u32 = arena_ast.node(env, h).a;
     let su: u32 = arena_ast.name_str(env, n, b"_sunfold");
     let lvs = arena_ast.ex_get_levels(env, h);
@@ -4476,6 +4919,12 @@ fn settle(s: &mut Simp, env: &mut arena_ast.Env, e: u32, known: &[u32]) -> Optio
     while left > 0u32 {
         left = left - 1u32;
         let (h, args) = arena_ast.ex_get_app_args(env, cur);
+        if kind(env, h) == arena_ast.EK_MDATA {
+            // The marked `match` of a function that got more arguments than it has patterns
+            let bare: u32 = arena_ast.ex_consume_mdata(env, h);
+            cur = arena_ast.ex_mk_apps(env, bare, args.as_slice());
+            continue;
+        }
         if kind(env, h) != arena_ast.EK_CONST {
             return Option.Some(cur);
         }
@@ -4526,7 +4975,11 @@ rec fn unfold_under(s: &mut Simp, ctx: &mut unify_elab.ElabCtx, env: &mut arena_
         pf = trans(s, env, at_, cur, r, pf, p);
         s.stuck = NONE;
         match settle(s, env, r, known.as_slice()) {
-            Option.Some(done) => { return if done == r then Option.None else Option.Some((done, pf)); }
+            Option.Some(done) => {
+                // The same `match` with simpler discriminants is no equation of the function
+                let dh: u32 = arena_ast.ex_get_app_fn(env, done);
+                return if done == r && dh == h then Option.None else Option.Some((done, pf));
+            }
             Option.None => {}
         }
         if s.stuck == NONE || s.stuck == r {
@@ -4607,7 +5060,7 @@ rec fn simp_lam(s: &mut Simp, ctx: &mut unify_elab.ElabCtx, env: &mut arena_ast.
 }
 
 // Adds what the hypothesis `fv` says to the lemmas; the results up to here do not count then
-fn enter_hyp(s: &mut Simp, env: &mut arena_ast.Env, fv: u32) -> usize {
+fn enter_hyp(s: &mut Simp, env: &mut arena_ast.Env, fv: u32) -> (usize, usize) {
     let mark: usize = s.rules.len();
     s.caches.push(map_new());
     let had: bool = s.err.len() > 0usize;
@@ -4615,11 +5068,12 @@ fn enter_hyp(s: &mut Simp, env: &mut arena_ast.Env, fv: u32) -> usize {
     if !had {
         s.err.clear();
     }
-    return mark;
+    return (mark, s.rules.len());
 }
 
-fn leave_hyp(s: &mut Simp, mark: usize) {
-    for i in mark..s.rules.len() {
+// Rules behind the mark are lemmas of the library that were read in the meantime: they stay
+fn leave_hyp(s: &mut Simp, mark: (usize, usize)) {
+    for i in mark.0..mark.1 {
         s.rules[i].dead = true;
     }
     let _ = s.caches.pop();
@@ -4639,7 +5093,7 @@ rec fn simp_all(s: &mut Simp, ctx: &mut unify_elab.ElabCtx, env: &mut arena_ast.
         }
         if s.cfg.contextual && dom_prop && is_prop(s, env, body0) {
             let fv: u32 = arena_ast.env_mk_fvar(env, name, bi, d, NONE);
-            let mark: usize = enter_hyp(s, env, fv);
+            let mark: (usize, usize) = enter_hyp(s, env, fv);
             let (b, pb) = simp_expr(s, ctx, env, body0);
             leave_hyp(s, mark);
             if d == dom0 && b == body0 {
@@ -4684,7 +5138,7 @@ rec fn simp_all(s: &mut Simp, ctx: &mut unify_elab.ElabCtx, env: &mut arena_ast.
         let fv: u32 = arena_ast.env_mk_fvar(env, name, bi, d, NONE);
         let back: u32 = if pd == NONE then fv else subst_back(env, dom0, d, pd, fv);
         let body: u32 = lkernel.inst1(env, body0, back);
-        let mark: usize = if s.cfg.contextual then enter_hyp(s, env, fv) else s.rules.len();
+        let mark: (usize, usize) = if s.cfg.contextual then enter_hyp(s, env, fv) else (0usize, 0usize);
         let (b, pb) = simp_expr(s, ctx, env, body);
         if s.cfg.contextual {
             leave_hyp(s, mark);
@@ -5076,7 +5530,9 @@ rec fn one_congr(s: &mut Simp, ctx: &mut unify_elab.ElabCtx, env: &mut arena_ast
     let fr: Frame = rule_frame(s, r);
     for _ in 0u32..r.var_n { s.vals.push(NONE); }
     for _ in 0u32..r.lp_n { s.lvals.push(NONE); }
+    let waiting: usize = s.later.len();
     let res = congr_with(s, ctx, env, r, fr, target, fi, off);
+    s.later.truncate(waiting);
     s.vals.truncate(fr.vb);
     s.lvals.truncate(fr.lb);
     s.opened.truncate(fr.ob);
@@ -5086,10 +5542,12 @@ rec fn one_congr(s: &mut Simp, ctx: &mut unify_elab.ElabCtx, env: &mut arena_ast
 
 rec fn congr_with(s: &mut Simp, ctx: &mut unify_elab.ElabCtx, env: &mut arena_ast.Env, r: Rule, fr: Frame, target: u32, fi: usize, off: usize) -> Option<(u32, u32)> {
     s.fuel = MATCH_FUEL;
+    let n_later: usize = s.later.len();
     let fitted: bool = fit(s, env, fr, r.lhs, target, TR_REDUCIBLE);
     s.fuel = 0u32;
     s.opened.truncate(fr.ob);
     if !fitted {
+        s.later.truncate(n_later);
         return Option.None;
     }
     let mut places = vec.Vec::<u32>.new();
@@ -5110,7 +5568,7 @@ rec fn congr_with(s: &mut Simp, ctx: &mut unify_elab.ElabCtx, env: &mut arena_as
         let ht: u32 = env.fvar_types[(r.fv0 as usize) + at];
         let mut cur: u32 = value_so_far(s, env, fr, ht);
         let mut xs = vec.Vec::<u32>.new();
-        let mut marks = vec.Vec::<usize>.new();
+        let mut marks = vec.Vec::<(usize, usize)>.new();
         while kind(env, cur) == arena_ast.EK_FORALL {
             let name: u32 = arena_ast.node(env, cur).a;
             let bi: u32 = arena_ast.node(env, cur).binder_info;
@@ -5129,6 +5587,7 @@ rec fn congr_with(s: &mut Simp, ctx: &mut unify_elab.ElabCtx, env: &mut arena_as
         let iff: bool = is_const_named(env, h, s.n.iff) && hargs.len() == 2usize;
         let eq: bool = is_const_named(env, h, env.n_eq) && hargs.len() == 3usize;
         let mut good: bool = iff || eq;
+        let mut has = vec.Vec::<u32>.new();
         let mut var: usize = 0usize;
         if good {
             let (vh, vargs) = arena_ast.ex_get_app_args(env, hargs[hargs.len() - 1usize]);
@@ -5136,18 +5595,24 @@ rec fn congr_with(s: &mut Simp, ctx: &mut unify_elab.ElabCtx, env: &mut arena_as
                 Option.Some(v) => { var = v; }
                 Option.None => { good = false; }
             }
-            good = good && vargs.len() == xs.len();
-            for j in 0usize..xs.len() {
-                good = good && vargs[j] == xs[j];
+            // `u` in `c → x = u` does not have the proof of `c`
+            for j in 0usize..vargs.len() {
+                good = good && unify_elab.u32_vec_contains(xs.as_slice(), vargs[j]);
             }
+            has = vargs;
         }
         let mut res: u32 = NONE;
         let mut proof: u32 = NONE;
         if good {
             let l: u32 = beta_all(env, hargs[hargs.len() - 2usize]);
             let (x, q) = simp_expr(s, ctx, env, l);
-            changed = changed || x != l;
+            changed = changed || q != NONE || (xs.len() > 0usize && x != l);
             res = x;
+            for j in 0usize..xs.len() {
+                if unify_elab.u32_vec_contains(has.as_slice(), xs[j]) { continue; }
+                let one: [u32; 1] = [xs[j]];
+                good = good && lkernel.abstract_fvars_at(env, res, &one, 0u32) == res;
+            }
             proof = some_proof(s, env, l, q);
             if iff {
                 let f: u32 = c0(env, b"Iff.of_eq");
@@ -5162,7 +5627,7 @@ rec fn congr_with(s: &mut Simp, ctx: &mut unify_elab.ElabCtx, env: &mut arena_as
         while j > 0usize {
             j = j - 1usize;
             if good {
-                res = mk_fun(env, xs[j], res);
+                if unify_elab.u32_vec_contains(has.as_slice(), xs[j]) { res = mk_fun(env, xs[j], res); }
                 proof = mk_fun(env, xs[j], proof);
             }
             close_binder(s, xs[j]);
@@ -5177,7 +5642,7 @@ rec fn congr_with(s: &mut Simp, ctx: &mut unify_elab.ElabCtx, env: &mut arena_as
         return Option.None;
     }
     s.fuel = MATCH_FUEL;
-    let ok: bool = fill_rest(s, ctx, env, r, fr);
+    let ok: bool = fill_rest(s, ctx, env, r, fr) && later_fit(s, env, fr, n_later);
     s.fuel = 0u32;
     if !ok {
         return Option.None;
@@ -5237,16 +5702,9 @@ rec fn dsimp_loop(s: &mut Simp, ctx: &mut unify_elab.ElabCtx, env: &mut arena_as
     let (h, args) = arena_ast.ex_get_app_args(env, e);
     if kind(env, h) == arena_ast.EK_CONST {
         let n: u32 = arena_ast.node(env, h).a;
-        if s.cfg.iota {
-            match matcher_of(s, env, n) {
-                Option.Some(m) => {
-                    match reduce_match(s, env, h, args.as_slice(), m, TR_REDUCIBLE) {
-                        Option.Some(r) => { return dsimp_expr(s, ctx, env, r); }
-                        Option.None => {}
-                    }
-                }
-                Option.None => {}
-            }
+        match open_match(s, env, e) {
+            Option.Some(r) => { return dsimp_expr(s, ctx, env, r); }
+            Option.None => {}
         }
         let dep: bool = n == s.n.dite;
         if (dep || n == s.n.ite) && args.len() >= 5usize && proc_on(s, env, if dep then b"reduceDIte" else b"reduceIte") {
@@ -5260,8 +5718,9 @@ rec fn dsimp_loop(s: &mut Simp, ctx: &mut unify_elab.ElabCtx, env: &mut arena_as
             }
         }
     }
+    s.fix_pf = NONE;
     let red: u32 = reduce_step(s, env, e);
-    if red != e {
+    if red != e && s.fix_pf == NONE {
         return dsimp_expr(s, ctx, env, red);
     }
     let cur: u32 = dsimp_parts(s, ctx, env, e);
@@ -5274,12 +5733,29 @@ rec fn dsimp_loop(s: &mut Simp, ctx: &mut unify_elab.ElabCtx, env: &mut arena_as
         Option.None => {}
     }
     if cur != e {
+        // The simplified parts can settle what was open before
+        match open_match(s, env, cur) {
+            Option.Some(r) => { return dsimp_expr(s, ctx, env, r); }
+            Option.None => {}
+        }
+        s.fix_pf = NONE;
         let again: u32 = reduce_step(s, env, cur);
-        if again != cur {
+        if again != cur && s.fix_pf == NONE {
             return dsimp_expr(s, ctx, env, again);
         }
     }
     return cur;
+}
+
+// `match C a with | C x => t` is `t`
+fn open_match(s: &mut Simp, env: &mut arena_ast.Env, e: u32) -> Option<u32> {
+    let (h, args) = arena_ast.ex_get_app_args(env, e);
+    if kind(env, h) != arena_ast.EK_CONST || !s.cfg.iota {
+        return Option.None;
+    }
+    let n: u32 = arena_ast.node(env, h).a;
+    let m = matcher_of(s, env, n)?;
+    return reduce_match(s, env, h, args.as_slice(), m, TR_REDUCIBLE);
 }
 
 rec fn dsimp_parts(s: &mut Simp, ctx: &mut unify_elab.ElabCtx, env: &mut arena_ast.Env, e: u32) -> u32 {
@@ -5344,7 +5820,7 @@ rec fn post_step(s: &mut Simp, ctx: &mut unify_elab.ElabCtx, env: &mut arena_ast
         Option.Some(r) => { return Option.Some(r); }
         Option.None => {}
     }
-    if s.err.len() > 0usize {
+    if s.err.len() > 0usize || s.casts == CASTS_UP {
         return Option.None;
     }
     match compute(s, ctx, env, e, false) {
@@ -5494,6 +5970,78 @@ pub fn use_push_cast(s: &mut Simp) {
     s.set_at = X_PUSH;
 }
 
+const CASTS_ALL: u32 = 1u32; // a term is taken through the steps of `normalize_casts`
+const CASTS_UP: u32 = 2u32;  // the step that moves casts up
+
+// This engine does what `norm_cast` does with a term
+pub fn use_norm_cast(s: &mut Simp) {
+    s.casts = CASTS_ALL;
+}
+
+// `((2 : Nat) : Int)` for each number `(2 : Int)` in `e`: both are the same by definition
+rec fn spread_numbers(env: &mut arena_ast.Env, e: u32) -> u32 {
+    let k: u32 = kind(env, e);
+    let nd: arena_ast.ExprNode = *arena_ast.node(env, e);
+    if k == arena_ast.EK_APP {
+        let (h, args) = arena_ast.ex_get_app_args(env, e);
+        let (of_nat, int): (u32, u32) = (nm(env, b"OfNat.ofNat"), nm(env, b"Int"));
+        if args.len() == 3usize && is_const_named(env, h, of_nat) {
+            if kind(env, args[1usize]) == arena_ast.EK_LIT_NAT && is_const_named(env, args[0usize], int) {
+                let v: bignat.BigNat = nat_of_lit(env, args[1usize]);
+                let n: u32 = mk_nat(env, v);
+                let z: u32 = env.l_zero;
+                let f: u32 = c1(env, b"Nat.cast", z);
+                let inst: u32 = c0(env, b"instNatCastInt");
+                let xs: [u32; 3] = [args[0usize], inst, n];
+                return app(env, f, &xs);
+            }
+            return e;
+        }
+        let a: u32 = spread_numbers(env, nd.a);
+        let b: u32 = spread_numbers(env, nd.b);
+        return if a == nd.a && b == nd.b then e else arena_ast.ex_app(env, a, b);
+    }
+    if k == arena_ast.EK_LAM || k == arena_ast.EK_FORALL {
+        let b: u32 = spread_numbers(env, nd.b);
+        let c: u32 = spread_numbers(env, nd.c);
+        if b == nd.b && c == nd.c { return e; }
+        return if k == arena_ast.EK_LAM then arena_ast.ex_lam(env, nd.a, nd.binder_info, b, c) else arena_ast.ex_forall(env, nd.a, nd.binder_info, b, c);
+    }
+    if k == arena_ast.EK_MDATA {
+        return spread_numbers(env, nd.a);
+    }
+    return e;
+}
+
+// Casts at the top as far as possible, and as few as possible (`NormCast.derive`)
+rec fn normalize_casts(s: &mut Simp, ctx: &mut unify_elab.ElabCtx, env: &mut arena_ast.Env, e: u32) -> (u32, u32) {
+    let mut cfg: SimpCfg = s.cfg;
+    cfg.zeta = false;
+    cfg.beta = false;
+    cfg.proj = false;
+    cfg.iota = false;
+    let e1: u32 = spread_numbers(env, e);
+    let mut up: Simp = simp_new(env, cfg, true);
+    up.set_at = X_UP;
+    up.procs_all = false;
+    up.casts = CASTS_UP;
+    let (e2, p2) = simp_expr(&mut up, ctx, env, e1);
+    let mut join: Simp = simp_new(env, cfg, true);
+    join.set_at = X_SQUASH;
+    join.procs_all = false;
+    let ctor: u32 = nm(env, b"reduceCtorEq");
+    proc_enable(&mut join, ctor);
+    let (e3, p3) = simp_expr(&mut join, ctx, env, e2);
+    if up.err.len() > 0usize || join.err.len() > 0usize {
+        s.err = bytes_util.clone_bytes(if up.err.len() > 0usize then up.err.as_slice() else join.err.as_slice());
+        return (e, NONE);
+    }
+    if e3 == e {
+        return (e, NONE);
+    }
+    return (e3, trans(s, env, e, e2, e3, p2, p3));
+}
+
 // Whether `n` is a simproc of Lean itself, seen because the file imports Lean's own modules
 pub fn is_lean_proc(env: &mut arena_ast.Env, n: u32) -> bool {
     return is_user_proc(env, n) && in_module(env, n, b"Lean.");
@@ -5529,6 +6077,46 @@ fn in_words(l: &[u8], w: &[u8]) -> bool {
     return false;
 }
 
+// The keys under which `DiscrTree` files the pattern `e0`
+pub rec fn pattern_keys(ctx: &mut unify_elab.ElabCtx, env: &mut arena_ast.Env, e0: u32, out: &mut vec.Vec<u64>) {
+    let e1: u32 = unify_elab.zonk_expr(ctx, env, e0);
+    let e: u32 = arena_ast.ex_consume_mdata(env, e1);
+    let (h, args) = arena_ast.ex_get_app_args(env, e);
+    if kind(env, h) == arena_ast.EK_FVAR && unify_elab.elab_ctx_is_mvar_fvar(ctx, arena_ast.node(env, h).a).is_some() {
+        out.push(KEY_STAR);
+        return;
+    }
+    if kind(env, h) == arena_ast.EK_FORALL {
+        out.push(KEY_ARROW);
+        return;
+    }
+    let mut lit: u32 = e;
+    if kind(env, h) == arena_ast.EK_CONST && args.len() == 3usize {
+        let full = arena_ast.name_to_string(env, arena_ast.node(env, h).a);
+        if bytes_util.bytes_eq(full.as_slice(), b"OfNat.ofNat") { lit = args[1usize]; }
+    }
+    if kind(env, lit) == arena_ast.EK_LIT_NAT {
+        let v = nat_of_lit(env, lit);
+        out.push(match bignat.bn_to_u64_opt(&v) { Option.Some(x) => lit_key(x), Option.None => KEY_LIT });
+        return;
+    }
+    if kind(env, h) != arena_ast.EK_CONST {
+        out.push(KEY_OTHER);
+        return;
+    }
+    let nm: u32 = arena_ast.node(env, h).a;
+    out.push(const_key(env.name_hash64[nm as usize], args.len() as% u64));
+    let mut ty: u32 = match decl_of(env, nm) { Option.Some(di) => env.decls[di].ty, Option.None => NONE };
+    for i in 0usize..args.len() {
+        let mut plain: bool = false;
+        if ty != NONE && kind(env, ty) == arena_ast.EK_FORALL {
+            plain = arena_ast.node(env, ty).binder_info == arena_ast.BI_DEFAULT;
+            ty = arena_ast.node(env, ty).c;
+        }
+        if plain { pattern_keys(ctx, env, args[i], out); } else { out.push(KEY_STAR); }
+    }
+}
+
 // Adds the simproc `n`. Its program is not run. If it is made of exactly the steps that replace a
 // term without variables by its `whnf` with the proof `Eq.refl`, that is done here, and the kernel
 // checks the proof as any other. A program with other steps is refused.
@@ -5538,6 +6126,19 @@ pub fn add_user_proc(s: &mut Simp, env: &mut arena_ast.Env, n: u32, post: bool) 
     let known: bool = only_computes(env, n, &mut seen, &mut steps, 4u32);
     let h: u64 = env.name_hash64[n as usize];
     if known && steps == 1023u32 {
+        let mut own: vec.Vec<u64> = vec.Vec::<u64>.new();
+        for i in 0usize..env.notes.simprocs.len() {
+            if env.notes.simprocs[i].0 == n { own.extend_from_slice(env.notes.simprocs[i].1.as_slice()); }
+        }
+        for i in 0usize..env.noted_simprocs.len() {
+            if own.len() == 0usize && env.noted_simprocs[i].0 == n { own.extend_from_slice(env.noted_simprocs[i].1.as_slice()); }
+        }
+        if own.len() > 0usize {
+            let at: usize = s.keys.len();
+            s.keys.extend_from_slice(own.as_slice());
+            s.user_procs.push(UserProc.{ keys_at: at as% u32, keys_n: own.len() as% u32, post: post, name: n });
+            return true;
+        }
         for fi in 0usize..env.olean_buffers.len() {
             let tab: (usize, usize) = find_table(s, env, fi, X_PROC);
             let buf: &[u8] = env.olean_buffers[fi].as_slice();
@@ -6468,7 +7069,8 @@ fn injective(s: &mut Simp, env: &mut arena_ast.Env, e: u32, h: u32, xs: &[u32], 
 }
 
 // A definition given to `simp`: its equations are lemmas if Lean has stored them. Projections and
-// what is reducible are only opened, and so is a function without stored equations.
+// what is reducible are only opened, and so is a function without stored equations. A function that is not
+// recursive is opened besides (`Simp.unfoldEvenWithEqns`): a condition of its equations may stay open.
 pub fn add_definition(s: &mut Simp, env: &mut arena_ast.Env, n: u32) {
     let reducible: bool = proj_of(s, env, n).is_some() || status_of(s, env, n) == RS_REDUCIBLE;
     let mut found: bool = false;
@@ -6484,7 +7086,8 @@ pub fn add_definition(s: &mut Simp, env: &mut arena_ast.Env, n: u32) {
         i = i + 1u32;
     }
     let su: u32 = arena_ast.name_str(env, n, b"_sunfold");
-    if !found || decl_of(env, su).is_some() {
+    // Recursion on something else than the structure makes a function irreducible
+    if !found || decl_of(env, su).is_some() || status_of(s, env, n) != RS_IRREDUCIBLE {
         add_unfold(s, n);
     }
 }

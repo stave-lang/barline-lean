@@ -2061,9 +2061,27 @@ fn read_notes(env: &mut arena_ast.Env, file: usize) -> bool {
     let simp = ext_entries(env, file, dotted_name_hash(b"barline.simp"));
     let insts = ext_entries(env, file, dotted_name_hash(b"barline.instances"));
     let macros = ext_entries(env, file, dotted_name_hash(b"barline.macros"));
+    let procs = ext_entries(env, file, dotted_name_hash(b"barline.simprocs"));
     let base: u64 = env.olean_bases[file];
     let buf = mem.replace(&mut env.olean_buffers[file], vec.Vec::<u8>.new());
     let b: &[u8] = buf.as_slice();
+    for i in 0usize..procs.1 {
+        let Option.Some(at) = ptr_to_off(b, base, bytes_util.read_u64_le(b, procs.0 + i * 8usize)) else { continue; };
+        if !check_range(b, at, 24usize) { continue; }
+        let nm: u32 = note_name(env, b, base, obj_field(b, at, 0usize), 64u32);
+        let Option.Some((first, len)) = read_lean_string_slice(b, base, obj_field(b, at, 1usize)) else { continue; };
+        let mut keys = vec.Vec::<u64>.new();
+        let mut key: u64 = 0u64;
+        for k in first..first + len {
+            if b[k] == 32u8 {
+                keys.push(key);
+                key = 0u64;
+            } else if b[k] >= 48u8 && b[k] <= 57u8 {
+                key = key *% 10u64 +% ((b[k] - 48u8) as u64);
+            }
+        }
+        if nm != 0u32 { env.noted_simprocs.push((nm, keys)); }
+    }
     for i in 0usize..simp.1 {
         let nm: u32 = note_name(env, b, base, bytes_util.read_u64_le(b, simp.0 + i * 8usize), 64u32);
         if nm != 0u32 { env_register_simp(env, nm); }
@@ -4191,11 +4209,24 @@ fn w_notes(w: &mut OleanWriter, env: &arena_ast.Env, exts: &mut vec.Vec<u64>) {
     }
     let mut macros = vec.Vec::<u64>.new();
     for i in 0usize..env.notes.macros.len() { macros.push(w_string(w, env.notes.macros[i].as_slice())); }
+    let mut procs = vec.Vec::<u64>.new();
+    for i in 0usize..env.notes.simprocs.len() {
+        let mut text = vec.Vec::<u8>.new();
+        for k in 0usize..env.notes.simprocs[i].1.len() {
+            let key = bignat.bn_to_dec(&bignat.bn_from_u64(env.notes.simprocs[i].1[k]));
+            text.extend_from_slice(key.as_slice());
+            text.push(32u8);
+        }
+        let np: u64 = w_name(w, env, env.notes.simprocs[i].0);
+        let kp: u64 = w_string(w, text.as_slice());
+        procs.push(w_prod(w, np, kp));
+    }
     let version: [u64; 1] = [w_imm(1u64)];
     w_plain_ext(w, b"barline.notes", &version, exts);
     w_plain_ext(w, b"barline.simp", simp.as_slice(), exts);
     w_plain_ext(w, b"barline.instances", insts.as_slice(), exts);
     w_plain_ext(w, b"barline.macros", macros.as_slice(), exts);
+    w_plain_ext(w, b"barline.simprocs", procs.as_slice(), exts);
 }
 
 pub fn write_olean_file(env: &arena_ast.Env, out_path: &str, is_module: bool) -> Result<(), vec.Vec<u8>> {

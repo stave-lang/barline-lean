@@ -12,13 +12,14 @@ import tac_macro;
 import unify_elab;
 import omega_lin;
 import simp_engine;
+import delab;
 import bignat;
 import bytes_util;
 
 const KERNEL_DEPTH: u32 = 0u32;
 const MAX_MACRO_DEPTH: u32 = 32u32;
 const MAX_REPEAT_ITERS: u32 = 128u32;
-const SETTLE_DEPTH: u32 = 64u32;
+pub const SETTLE_DEPTH: u32 = 64u32;
 const MAX_SIMP_PASSES: u32 = 48u32;
 
 // ---------------------------------------------------------------------------
@@ -97,6 +98,16 @@ fn infer_ty_opt(env: &mut arena_ast.Env, e: u32) -> Option<u32> {
         return Option.None;
     }
     return Option.Some(ty);
+}
+
+// The type of `e` as Lean's `inferType` gives it
+fn infer_ty_shown(env: &mut arena_ast.Env, e: u32) -> Option<u32> {
+    let sv = save_err(env);
+    let st = remember_results(env);
+    let ty = unify_elab.infer_type_shown(env, e);
+    forget_results(env, st);
+    restore_err(env, sv);
+    return ty;
 }
 
 // The type of `e` with every part of `e` checked, or the kernel's objection
@@ -432,6 +443,16 @@ fn is_numeral(env: &mut arena_ast.Env, e: u32) -> bool {
     return k == arena_ast.EK_LIT_NAT || (k == arena_ast.EK_CONST && args.len() == 3usize && name_eq_str(env, arena_ast.node(env, h).a, b"OfNat.ofNat"));
 }
 
+// The same natural number, written `OfNat.ofNat Nat 0 _` in one place and as the bare `0` in the other
+fn same_number(env: &mut arena_ast.Env, a: u32, b: u32) -> bool {
+    if !is_numeral(env, a) || !is_numeral(env, b) {
+        return false;
+    }
+    let Option.Some(x) = nat_literal(env, a) else { return false; };
+    let Option.Some(y) = nat_literal(env, b) else { return false; };
+    return bignat.bn_eq(&x, &y);
+}
+
 // Whether `rw` looks at `sub` for the pattern `pat` at all: Lean asks for the same head and the same
 // number of arguments before it unifies
 fn head_fits(ctx: &unify_elab.ElabCtx, env: &mut arena_ast.Env, pat: u32, sub: u32) -> bool {
@@ -489,6 +510,19 @@ fn abstract_expr_at(
     return abstract_expr_mode(env, e, needle, offset, if exact_only then MATCH_EXACT else MATCH_DEFEQ, replaced, only_first);
 }
 
+// `have x := v; b` counts as `b` with `v` in it when `rw` looks for a pattern
+fn let_opened(env: &mut arena_ast.Env, e: u32) -> u32 {
+    let mut cur: u32 = e;
+    loop {
+        let bare: u32 = arena_ast.ex_consume_mdata(env, cur);
+        if arena_ast.node(env, bare).kind != arena_ast.EK_LET || arena_ast.ex_loose_bvar_range(env, bare) != 0u32 {
+            return cur;
+        }
+        let (v, b) = (arena_ast.node(env, bare).c, arena_ast.node(env, bare).d);
+        cur = lkernel.inst1(env, b, v);
+    }
+}
+
 rec fn abstract_expr_mode(
     env: &mut arena_ast.Env,
     e: u32,
@@ -502,12 +536,24 @@ rec fn abstract_expr_mode(
         return e;
     }
     let closed: bool = arena_ast.ex_loose_bvar_range(env, e) == 0u32;
+    if closed && mode == MATCH_REDUCIBLE && arena_ast.node(env, e).kind == arena_ast.EK_LET {
+        let opened: u32 = let_opened(env, e);
+        if opened == needle || (same_head(env, opened, needle) && is_def_eq_reducible(env, opened, needle, 0u32)) {
+            *replaced = *replaced + 1u32;
+            return arena_ast.ex_bvar(env, offset);
+        }
+    }
     if e == needle
         || (mode == MATCH_DEFEQ && closed && def_eq_safe(env, e, needle))
         || (mode == MATCH_SAME_HEAD && closed && same_head(env, e, needle) && def_eq_safe(env, e, needle))
-        || (mode == MATCH_REDUCIBLE && closed && same_head(env, e, needle) && is_def_eq_reducible(env, e, needle, 0u32)) {
+        || (mode == MATCH_REDUCIBLE && closed && same_head(env, e, needle) && is_def_eq_reducible(env, e, needle, 0u32))
+        || (mode == MATCH_REDUCIBLE && closed && same_number(env, e, needle)) {
         *replaced = *replaced + 1u32;
         return arena_ast.ex_bvar(env, offset);
+    }
+    if arena_ast.node(env, e).kind == arena_ast.EK_APP && is_numeral(env, e) && is_numeral(env, needle) {
+        // The digits in `(0 : Fin n)` are no natural number of the user
+        return e;
     }
     let k: u32 = arena_ast.node(env, e).kind;
     let a: u32 = arena_ast.node(env, e).a;
@@ -675,98 +721,6 @@ fn is_stuck_match(env: &arena_ast.Env, e: u32) -> bool {
         || bytes_util.bytes_eq(s.as_slice(), b"rec") || bytes_util.bytes_starts_with(s.as_slice(), b"match_");
 }
 
-// Move the loose bound variables of `e` from `cutoff` on up by `by_`
-rec fn lift_bvars(env: &mut arena_ast.Env, e: u32, by_: u32, cutoff: u32) -> u32 {
-    if by_ == 0u32 || arena_ast.ex_loose_bvar_range(env, e) <= cutoff {
-        return e;
-    }
-    let k: u32 = arena_ast.node(env, e).kind;
-    let a: u32 = arena_ast.node(env, e).a;
-    let b: u32 = arena_ast.node(env, e).b;
-    let c: u32 = arena_ast.node(env, e).c;
-    let d: u32 = arena_ast.node(env, e).d;
-    let bi: u32 = arena_ast.node(env, e).binder_info;
-    let nd: bool = arena_ast.ex_nondep(env, e);
-    if k == arena_ast.EK_BVAR {
-        return arena_ast.ex_bvar(env, a + by_);
-    }
-    if k == arena_ast.EK_APP {
-        let na: u32 = lift_bvars(env, a, by_, cutoff);
-        let nb: u32 = lift_bvars(env, b, by_, cutoff);
-        return arena_ast.ex_app(env, na, nb);
-    }
-    if k == arena_ast.EK_LAM || k == arena_ast.EK_FORALL {
-        let nb: u32 = lift_bvars(env, b, by_, cutoff);
-        let nc: u32 = lift_bvars(env, c, by_, cutoff + 1u32);
-        return if k == arena_ast.EK_LAM then arena_ast.ex_lam(env, a, bi, nb, nc) else arena_ast.ex_forall(env, a, bi, nb, nc);
-    }
-    if k == arena_ast.EK_LET {
-        let nb: u32 = lift_bvars(env, b, by_, cutoff);
-        let nc: u32 = lift_bvars(env, c, by_, cutoff);
-        let nd2: u32 = lift_bvars(env, d, by_, cutoff + 1u32);
-        return arena_ast.ex_let(env, a, nb, nc, nd2, nd);
-    }
-    if k == arena_ast.EK_MDATA {
-        let na: u32 = lift_bvars(env, a, by_, cutoff);
-        return arena_ast.ex_mdata(env, na);
-    }
-    if k == arena_ast.EK_PROJ {
-        let nc: u32 = lift_bvars(env, c, by_, cutoff);
-        return arena_ast.ex_proj(env, a, b, nc);
-    }
-    return e;
-}
-
-// `lkernel.inst1` for a value that may itself have loose bound variables, as below a binder that is
-// not opened: they have to be moved up under every binder of `body`
-fn inst1_open(env: &mut arena_ast.Env, body: u32, val: u32) -> u32 {
-    if arena_ast.ex_loose_bvar_range(env, val) == 0u32 {
-        return lkernel.inst1(env, body, val);
-    }
-    return inst_lifted(env, body, val, 0u32);
-}
-
-rec fn inst_lifted(env: &mut arena_ast.Env, e: u32, val: u32, depth: u32) -> u32 {
-    if arena_ast.ex_loose_bvar_range(env, e) <= depth {
-        return e;
-    }
-    let k: u32 = arena_ast.node(env, e).kind;
-    let a: u32 = arena_ast.node(env, e).a;
-    let b: u32 = arena_ast.node(env, e).b;
-    let c: u32 = arena_ast.node(env, e).c;
-    let d: u32 = arena_ast.node(env, e).d;
-    let bi: u32 = arena_ast.node(env, e).binder_info;
-    let nd: bool = arena_ast.ex_nondep(env, e);
-    if k == arena_ast.EK_BVAR {
-        return if a == depth then lift_bvars(env, val, depth, 0u32) else arena_ast.ex_bvar(env, a - 1u32);
-    }
-    if k == arena_ast.EK_APP {
-        let na: u32 = inst_lifted(env, a, val, depth);
-        let nb: u32 = inst_lifted(env, b, val, depth);
-        return arena_ast.ex_app(env, na, nb);
-    }
-    if k == arena_ast.EK_LAM || k == arena_ast.EK_FORALL {
-        let nb: u32 = inst_lifted(env, b, val, depth);
-        let nc: u32 = inst_lifted(env, c, val, depth + 1u32);
-        return if k == arena_ast.EK_LAM then arena_ast.ex_lam(env, a, bi, nb, nc) else arena_ast.ex_forall(env, a, bi, nb, nc);
-    }
-    if k == arena_ast.EK_LET {
-        let nb: u32 = inst_lifted(env, b, val, depth);
-        let nc: u32 = inst_lifted(env, c, val, depth);
-        let nd2: u32 = inst_lifted(env, d, val, depth + 1u32);
-        return arena_ast.ex_let(env, a, nb, nc, nd2, nd);
-    }
-    if k == arena_ast.EK_MDATA {
-        let na: u32 = inst_lifted(env, a, val, depth);
-        return arena_ast.ex_mdata(env, na);
-    }
-    if k == arena_ast.EK_PROJ {
-        let nc: u32 = inst_lifted(env, c, val, depth);
-        return arena_ast.ex_proj(env, a, b, nc);
-    }
-    return e;
-}
-
 // `0`, `3` and `n + 1` in the form of a constructor, which the kernel's rule for `Nat.casesOn` wants
 fn nat_as_ctor(env: &mut arena_ast.Env, e: u32) -> Option<u32> {
     let (x, k) = nat_offset(env, e);
@@ -796,7 +750,7 @@ rec fn dsimp_expr(env: &mut arena_ast.Env, e0: u32) -> u32 {
 
     if k == arena_ast.EK_LET {
         let nc: u32 = dsimp_expr(env, c);
-        let body: u32 = inst1_open(env, d, nc);
+        let body: u32 = simp_engine.inst1_open(env, d, nc);
         return dsimp_expr(env, body);
     }
     if k == arena_ast.EK_APP {
@@ -804,7 +758,7 @@ rec fn dsimp_expr(env: &mut arena_ast.Env, e0: u32) -> u32 {
         let nb: u32 = dsimp_expr(env, b);
         if arena_ast.node(env, na).kind == arena_ast.EK_LAM {
             let body: u32 = arena_ast.node(env, na).c;
-            let inst: u32 = inst1_open(env, body, nb);
+            let inst: u32 = simp_engine.inst1_open(env, body, nb);
             return dsimp_expr(env, inst);
         }
         let app: u32 = if na == a && nb == b then e else arena_ast.ex_app(env, na, nb);
@@ -823,6 +777,12 @@ rec fn dsimp_expr(env: &mut arena_ast.Env, e0: u32) -> u32 {
                             return r;
                         }
                     }
+                    Option.None => {}
+                }
+            }
+            if unify_elab.is_sparse_name(env, hnm) && arena_ast.ex_loose_bvar_range(env, app) == 0u32 {
+                match unify_elab.reduce_cases_on(env, app) {
+                    Option.Some((_, r)) => { return dsimp_expr(env, r); }
                     Option.None => {}
                 }
             }
@@ -1048,6 +1008,43 @@ fn ts_restore(ts: &mut TacState, ctx: &mut unify_elab.ElabCtx, env: &mut arena_a
     }
     env.has_err = snap.saved_err.has_err;
     env.err_msg = bytes_util.clone_bytes(snap.saved_err.err_msg.as_slice());
+}
+
+// The tag `parent.name` of a goal that comes from the goal with the tag `parent`
+fn joined_tag(parent: &[u8], name: &[u8]) -> vec.Vec<u8> {
+    if parent.len() == 0usize || bytes_util.bytes_eq(parent, b"goal") || bytes_util.bytes_eq(parent, b"_") {
+        return bytes_util.clone_bytes(name);
+    }
+    let mut out = bytes_util.clone_bytes(parent);
+    out.push(46u8);
+    out.extend_from_slice(name);
+    return out;
+}
+
+fn last_of_tag(tag: &[u8]) -> &[u8] from tag {
+    let mut i: usize = tag.len();
+    while i > 0usize && tag[i - 1usize] != 46u8 {
+        i = i - 1usize;
+    }
+    return &tag[i..tag.len()];
+}
+
+// The goal that `case tag` means: the one with this tag, or whose tag ends with it, or begins with it
+fn goal_by_tag(goals: &[Goal], tag: &[u8]) -> Option<usize> {
+    for gi in 0usize..goals.len() {
+        if bytes_util.bytes_eq(goals[gi].tag.as_slice(), tag) { return Option.Some(gi); }
+    }
+    for gi in 0usize..goals.len() {
+        let t: &[u8] = goals[gi].tag.as_slice();
+        if t.len() > tag.len() && t[t.len() - tag.len() - 1usize] == 46u8 && bytes_util.bytes_eq(&t[(t.len() - tag.len())..t.len()], tag) {
+            return Option.Some(gi);
+        }
+    }
+    for gi in 0usize..goals.len() {
+        let t: &[u8] = goals[gi].tag.as_slice();
+        if t.len() > tag.len() && t[tag.len()] == 46u8 && bytes_util.bytes_eq(&t[0usize..tag.len()], tag) { return Option.Some(gi); }
+    }
+    return Option.None;
 }
 
 fn ts_new_hole(ts: &mut TacState, ctx: &mut unify_elab.ElabCtx, env: &mut arena_ast.Env, target: u32, tag: &[u8]) -> (usize, u32) {
@@ -1323,6 +1320,33 @@ rec fn elab_in_goal(
     return elab_in_goal_ext(ctx, env, hyps, src, expected_ty, false);
 }
 
+// The type of `have h : T`, `show T`, `obtain p : T`: a Boolean stands for its being true
+rec fn elab_type_in_goal(ctx: &mut unify_elab.ElabCtx, env: &mut arena_ast.Env, hyps: &[u32], src: &[u8]) -> Result<u32, vec.Vec<u8>> {
+    match elab_in_goal_ext(ctx, env, hyps, src, arena_ast.NONE_ID, false) {
+        Result.Ok(v) => {
+            let e: u32 = unify_elab.zonk_expr(ctx, env, v);
+            let r: u32 = unify_elab.as_type(ctx, env, e);
+            return Result.Ok(unify_elab.zonk_expr(ctx, env, r));
+        }
+        Result.Err(e) => { return Result.Err(e); }
+    }
+}
+
+// The value of `have h := e`, `cases e`, `rcases e`: its hidden arguments belong to it, unlike those of a rule for `rw`
+rec fn elab_value_in_goal(ctx: &mut unify_elab.ElabCtx, env: &mut arena_ast.Env, hyps: &[u32], src: &[u8], expected_ty: u32) -> Result<u32, vec.Vec<u8>> {
+    match elab_in_goal_ext(ctx, env, hyps, src, expected_ty, false) {
+        Result.Ok(v) => {
+            let (a, _) = trim_slice(src);
+            if expected_ty != arena_ast.NONE_ID || (a < src.len() && src[a] == 64u8) {
+                return Result.Ok(v);
+            }
+            let r: u32 = unify_elab.with_hidden_args(ctx, env, v, false);
+            return Result.Ok(unify_elab.zonk_expr(ctx, env, r));
+        }
+        Result.Err(e) => { return Result.Err(e); }
+    }
+}
+
 rec fn elab_in_goal_ext(
     ctx: &mut unify_elab.ElabCtx,
     env: &mut arena_ast.Env,
@@ -1333,6 +1357,7 @@ rec fn elab_in_goal_ext(
 ) -> Result<u32, vec.Vec<u8>> {
     let outer = enter_goal(ctx, env, hyps);
     let mvar_base: usize = ctx.mvars.len();
+    ctx.misfits.clear();
     let r = if defer_open_by then unify_elab.parse_and_elab_open(ctx, env, src, 0usize, src.len(), expected_ty)
         else unify_elab.parse_and_elab_expr(ctx, env, src, 0usize, src.len(), expected_ty);
     let mut expr_id: u32 = 0u32;
@@ -1345,14 +1370,68 @@ rec fn elab_in_goal_ext(
     }
     let read: u32 = unify_elab.zonk_expr(ctx, env, expr_id);
     settle_open(ctx, env, read, SETTLE_DEPTH);
+    match misfit_in(ctx, env, read) {
+        Option.Some(m) => {
+            leave_goal(ctx, outer);
+            return Result.Err(m);
+        }
+        Option.None => {}
+    }
     let r2 = solve_inline_proofs(ctx, env, src, expr_id, mvar_base, defer_open_by);
     leave_goal(ctx, outer);
     return r2;
 }
 
+// Whether something in `e` waits for a proof
+fn has_open_goal(ctx: &mut unify_elab.ElabCtx, env: &mut arena_ast.Env, e: u32) -> bool {
+    let mut waits = vec.Vec::<usize>.new();
+    collect_unassigned_subgoal_mvars(ctx, env, e, 0usize, &mut waits);
+    for k in 0usize..waits.len() {
+        if ctx.mvars[waits[k]].is_subgoal || ctx.mvars[waits[k]].auto_tac.len() > 0usize { return true; }
+    }
+    return false;
+}
+
+// What is wrong with an argument of `e0` that did not have the type of its place when it was read, and does not
+// have it now, although nothing about that type is open. `first | have := h 1 rfl | have := h 2 rfl` needs to know.
+fn misfit_in(ctx: &mut unify_elab.ElabCtx, env: &mut arena_ast.Env, e0: u32) -> Option<vec.Vec<u8>> {
+    if ctx.misfits.len() == 0usize { return Option.None; }
+    let mut bad = vec.Vec::<u32>.new();
+    for i in 0usize..ctx.misfits.len() {
+        let m: u32 = ctx.misfits[i];
+        bad.push(unify_elab.zonk_expr(ctx, env, m));
+    }
+    let mut todo = vec.Vec::<u32>.new();
+    todo.push(unify_elab.zonk_expr(ctx, env, e0));
+    loop {
+        let e: u32 = arena_ast.ex_consume_mdata(env, todo.pop()?);
+        if arena_ast.node(env, e).kind != arena_ast.EK_APP || arena_ast.ex_loose_bvar_range(env, e) != 0u32 { continue; }
+        let (h, args) = arena_ast.ex_get_app_args(env, e);
+        for i in 0usize..args.len() {
+            todo.push(args[i]);
+            if !unify_elab.u32_vec_contains(bad.as_slice(), args[i]) { continue; }
+            let f: u32 = arena_ast.ex_mk_apps(env, h, &args.as_slice()[0usize..i]);
+            let Option.Some(f_ty0) = infer_ty_opt(env, f) else { continue; };
+            let f_ty1: u32 = unify_elab.zonk_expr(ctx, env, f_ty0);
+            let f_ty: u32 = whnf_safe(env, f_ty1);
+            if arena_ast.node(env, f_ty).kind != arena_ast.EK_FORALL { continue; }
+            let want: u32 = arena_ast.node(env, f_ty).b;
+            if unify_elab.expr_has_unassigned_mvar(ctx, env, want) { continue; }
+            let Option.Some(got0) = infer_ty_opt(env, args[i]) else { continue; };
+            let got: u32 = unify_elab.zonk_expr(ctx, env, got0);
+            if unify_elab.expr_has_unassigned_mvar(ctx, env, args[i]) {
+                // A proof that is still to be found can say more; `rfl` cannot
+                if arena_ast.node(env, args[i]).kind == arena_ast.EK_LAM || has_open_goal(ctx, env, args[i]) { continue; }
+            }
+            if unify_elab.unify_exprs(ctx, env, got, want) || def_eq_safe(env, got, want) { continue; }
+            return Option.Some(msg_two_terms(env, b"application type mismatch: expected ", want, b", got ", got));
+        }
+    }
+}
+
 // A question that got stuck while a term was read (`bs[i]? = some ?x` before `bs` was known) is asked
 // again when the whole term is there: the type of each argument against the one its function expects.
-rec fn settle_open(ctx: &mut unify_elab.ElabCtx, env: &mut arena_ast.Env, e0: u32, depth: u32) {
+pub rec fn settle_open(ctx: &mut unify_elab.ElabCtx, env: &mut arena_ast.Env, e0: u32, depth: u32) {
     let e: u32 = arena_ast.ex_consume_mdata(env, e0);
     if depth == 0u32 || !unify_elab.expr_has_unassigned_mvar(ctx, env, e) {
         return;
@@ -1482,6 +1561,39 @@ pub rec fn beta_all(env: &mut arena_ast.Env, e: u32) -> u32 {
     return if k == arena_ast.EK_LAM then arena_ast.ex_lam(env, nm, bi, dom, body) else arena_ast.ex_forall(env, nm, bi, dom, body);
 }
 
+// `(fun x => b) a` reduced where that function is one of `lams`: what `p a` becomes with a function put in
+// for `p`. A redex that the user wrote stays.
+rec fn beta_of(env: &mut arena_ast.Env, e: u32, lams: &[u32]) -> u32 {
+    if !has_redex(env, e) {
+        return e;
+    }
+    let k: u32 = arena_ast.node(env, e).kind;
+    if k == arena_ast.EK_APP {
+        let (h, args0) = arena_ast.ex_get_app_args(env, e);
+        let mut args = vec.Vec::<u32>.new();
+        for i in 0usize..args0.len() {
+            let x: u32 = beta_of(env, args0[i], lams);
+            args.push(x);
+        }
+        if unify_elab.u32_vec_contains(lams, h) && arena_ast.node(env, h).kind == arena_ast.EK_LAM {
+            return beta_apply(env, h, args.as_slice());
+        }
+        let nh: u32 = beta_of(env, h, lams);
+        return arena_ast.ex_mk_apps(env, nh, args.as_slice());
+    }
+    let nm: u32 = arena_ast.node(env, e).a;
+    let bi: u32 = arena_ast.node(env, e).binder_info;
+    let dom0: u32 = arena_ast.node(env, e).b;
+    let body0: u32 = arena_ast.node(env, e).c;
+    let dom: u32 = beta_of(env, dom0, lams);
+    let fv: u32 = arena_ast.env_mk_fvar(env, nm, bi, dom, arena_ast.NONE_ID);
+    let opened: u32 = lkernel.inst1(env, body0, fv);
+    let reduced: u32 = beta_of(env, opened, lams);
+    let one: [u32; 1] = [fv];
+    let body: u32 = lkernel.abstract_fvars_at(env, reduced, &one, 0u32);
+    return if k == arena_ast.EK_LAM then arena_ast.ex_lam(env, nm, bi, dom, body) else arena_ast.ex_forall(env, nm, bi, dom, body);
+}
+
 // Run the `by` blocks (and the tactics of auto params) of a term that has been elaborated from `src`,
 // for the metavariables from `mvar_base` on. A block below `fun h =>` knows `h`; when it runs, that
 // binder is closed, so its proof is put below the binder at the end.
@@ -1508,7 +1620,16 @@ pub rec fn solve_inline_proofs(
         }
         let tac_bytes = if has_by then laid_out(src, b_s, b_e) else bytes_util.clone_bytes(ctx.mvars[mi].auto_tac.as_slice());
         let gty: u32 = unify_elab.zonk_expr(ctx, env, ctx.mvars[mi].expected_ty);
-        if defer_open_by && unify_elab.expr_has_unassigned_mvar(ctx, env, gty) {
+        // `ite_eq_right fun c => by ..` finds out what `c` says only when the rule meets the goal
+        let mut open: bool = unify_elab.expr_has_unassigned_mvar(ctx, env, gty);
+        for i in 0usize..ctx.mvars[mi].captured_locals.len() {
+            let x: u32 = ctx.mvars[mi].captured_locals[i];
+            if arena_ast.node(env, x).kind == arena_ast.EK_FVAR {
+                let x_ty: u32 = hyp_type(env, x);
+                open = open || unify_elab.expr_has_unassigned_mvar(ctx, env, x_ty);
+            }
+        }
+        if defer_open_by && open {
             ctx.mvars[mi].auto_tac = tac_bytes;
             continue;
         }
@@ -1865,10 +1986,49 @@ fn ts_rename_hyp(ts: &mut TacState, ctx: &mut unify_elab.ElabCtx, env: &mut aren
 }
 
 // Lean's `generalize e = x` in the goal: a new variable for `e`, and with a name for it the equation `e = x`
-fn ts_generalize(ts: &mut TacState, ctx: &mut unify_elab.ElabCtx, env: &mut arena_ast.Env, e: u32, x_nm: u32, eq_nm: Option<u32>) -> Result<u32, vec.Vec<u8>> {
+// `f a _ _`, where the `_` are what they are at the first place in `ty` that has this form. Otherwise it stays as it is.
+rec fn filled_from(ctx: &mut unify_elab.ElabCtx, env: &mut arena_ast.Env, e: u32, ty: u32) -> u32 {
+    if arena_ast.ex_loose_bvar_range(env, ty) == 0u32 && head_fits(ctx, env, e, ty) {
+        let snap = unify_elab.ctx_snapshot(ctx, env);
+        if unify_elab.unify_exprs(ctx, env, e, ty) {
+            unify_elab.resolve_mvar_instances(ctx, env);
+            let z: u32 = unify_elab.zonk_expr(ctx, env, e);
+            if !unify_elab.expr_has_unassigned_mvar(ctx, env, z) && is_def_eq_reducible(env, z, ty, 0u32) {
+                return z;
+            }
+        }
+        unify_elab.ctx_restore(ctx, env, &snap);
+    }
+    let nd: arena_ast.ExprNode = *arena_ast.node(env, ty);
+    let mut parts: [u32; 3] = [arena_ast.NONE_ID; 3];
+    if nd.kind == arena_ast.EK_APP {
+        parts = [nd.a, nd.b, arena_ast.NONE_ID];
+    } else if nd.kind == arena_ast.EK_LAM || nd.kind == arena_ast.EK_FORALL {
+        parts = [nd.b, nd.c, arena_ast.NONE_ID];
+    } else if nd.kind == arena_ast.EK_LET {
+        parts = [nd.b, nd.c, nd.d];
+    } else if nd.kind == arena_ast.EK_MDATA {
+        parts = [nd.a, arena_ast.NONE_ID, arena_ast.NONE_ID];
+    } else if nd.kind == arena_ast.EK_PROJ {
+        parts = [nd.c, arena_ast.NONE_ID, arena_ast.NONE_ID];
+    }
+    for i in 0usize..3usize {
+        if parts[i] != arena_ast.NONE_ID {
+            let r: u32 = filled_from(ctx, env, e, parts[i]);
+            if r != e {
+                return r;
+            }
+        }
+    }
+    return e;
+}
+
+fn ts_generalize(ts: &mut TacState, ctx: &mut unify_elab.ElabCtx, env: &mut arena_ast.Env, e0: u32, x_nm: u32, eq_nm: Option<u32>) -> Result<u32, vec.Vec<u8>> {
     let g: Goal = clone_goal(&ts.goals[0usize]);
     let target: u32 = unify_elab.zonk_expr(ctx, env, g.target);
-    let Option.Some(ty0) = infer_ty_opt(env, e) else {
+    let e1: u32 = unify_elab.zonk_expr(ctx, env, e0);
+    let e: u32 = if unify_elab.expr_has_unassigned_mvar(ctx, env, e1) then filled_from(ctx, env, e1, target) else e1;
+    let Option.Some(ty0) = infer_ty_shown(env, e) else {
         return Result.Err(bytes_util.clone_bytes(b"generalize: could not infer the type of the term"));
     };
     let ty: u32 = unify_elab.zonk_expr(ctx, env, ty0);
@@ -1880,7 +2040,9 @@ fn ts_generalize(ts: &mut TacState, ctx: &mut unify_elab.ElabCtx, env: &mut aren
     // A proof does not occur in the goal but for proof irrelevance
     if !arena_ast.lv_is_zero(env, lv) {
         let mut hits: u32 = 0u32;
+        env.same_matches = true;
         let abs: u32 = abstract_expr_mode(env, target, e, 0u32, MATCH_REDUCIBLE, &mut hits, false);
+        env.same_matches = false;
         new_target = lkernel.inst1(env, abs, x);
         if hits > 0u32 && infer_ty_full_opt(env, new_target).is_none() {
             return Result.Err(msg_two_terms(env, b"generalize: the goal has no type any more when ", e, b" becomes a variable: ", target));
@@ -2586,6 +2748,22 @@ fn trim_slice(s: &[u8]) -> (usize, usize) {
     return (a, b);
 }
 
+// The same, without the comments that follow the text
+fn trim_step(s: &[u8]) -> (usize, usize) {
+    let (a, b) = trim_slice(s);
+    let mut end: usize = a;
+    let mut i: usize = a;
+    while i < b {
+        let j: usize = skip_comments_and_ws(s, i);
+        if j >= b { break; }
+        i = if s[j] == 34u8 then skip_str_lit(s, j)
+            else if s[j] == 39u8 && j + 2usize < b && s[j + 1usize] == 34u8 && s[j + 2usize] == 39u8 then j + 3usize
+            else j + 1usize;
+        end = if i < b then i else b;
+    }
+    return (a, end);
+}
+
 fn line_indent_at(s: &[u8], pos: usize) -> usize {
     let mut ls: usize = pos;
     while ls > 0usize && s[ls - 1usize] != 10u8 {
@@ -2685,6 +2863,31 @@ pub fn laid_out(src: &[u8], lo: usize, hi: usize) -> vec.Vec<u8> {
     return out;
 }
 
+// Whether the last thing in `s` is `<;>`, so that what follows belongs to the same tactic
+fn ends_with_focus(s: &[u8]) -> bool {
+    let mut n: usize = s.len();
+    while n > 0usize && is_ws(s[n - 1usize]) { n = n - 1usize; }
+    return n >= 3usize && s[n - 1usize] == 62u8 && s[n - 2usize] == 59u8 && s[n - 3usize] == 60u8;
+}
+
+fn ends_with_word(s: &[u8], w: &[u8]) -> bool {
+    if s.len() < w.len() || !bytes_util.bytes_eq(&s[(s.len() - w.len())..s.len()], w) { return false; }
+    return s.len() == w.len() || is_ws(s[s.len() - w.len() - 1usize]) || s[s.len() - w.len() - 1usize] == 59u8;
+}
+
+// Whether a term `have` or `let` begins at `s[i]`: behind `=>`, `:=`, `from` or `;` of the statement that starts at `start`
+fn starts_inline_let(s: &[u8], start: usize, i: usize) -> bool {
+    let word: usize = if bytes_util.bytes_starts_with(&s[i..s.len()], b"have") then 4usize else if bytes_util.bytes_starts_with(&s[i..s.len()], b"let") then 3usize else 0usize;
+    if word == 0usize || i + word >= s.len() || !is_ws(s[i + word]) || i <= start || !is_ws(s[i - 1usize]) {
+        return false;
+    }
+    let (a, b) = trim_slice(&s[start..i]);
+    let before: &[u8] = &s[(start + a)..(start + b)];
+    let n: usize = before.len();
+    if ends_with_word(before, b"exact") { return true; }
+    return n >= 2usize && (bytes_util.bytes_eq(&before[(n - 2usize)..n], b"=>") || bytes_util.bytes_eq(&before[(n - 2usize)..n], b":=") || (before[n - 1usize] == 59u8 && n > 2usize));
+}
+
 // Split a tactic block into top-level sequential tactics separated by ';' or
 // lines at indentation <= base_col (handling bullets `·` / `.` at base_col).
 fn split_tac_sequence(s: &[u8]) -> vec.Vec<(usize, usize)> {
@@ -2743,6 +2946,9 @@ fn split_tac_sequence(s: &[u8]) -> vec.Vec<(usize, usize)> {
     let mut brace: u32 = 0u32;
     let mut angle: u32 = 0u32;
     let mut saw_nl: bool = false;
+    let mut bars: usize = 1000000usize; // the column of the alternatives of this tactic
+    let mut in_dot: bool = false; // behind `<;> ·`: the block goes on after a `;`
+    let mut inline: u32 = 0u32; // terms `have x := v; b` that wait for their `;`
 
     while i < end0 {
         let ch: u8 = s[i];
@@ -2824,6 +3030,8 @@ fn split_tac_sequence(s: &[u8]) -> vec.Vec<(usize, usize)> {
 
         if ch == 10u8 {
             saw_nl = true;
+            // The end of the line serves as the `;` of a `have`
+            if paren == 0u32 && bracket == 0u32 && brace == 0u32 && angle == 0u32 { inline = 0u32; }
             i = i + 1usize;
             continue;
         }
@@ -2835,8 +3043,17 @@ fn split_tac_sequence(s: &[u8]) -> vec.Vec<(usize, usize)> {
         if paren == 0u32 && bracket == 0u32 && brace == 0u32 && angle == 0u32 {
             // Semicolon separator (but NOT `<;>`)
             let is_focus_all: bool = i > 0usize && i + 1usize < end0 && s[i - 1usize] == 60u8 && s[i + 1usize] == 62u8;
-            if ch == 59u8 && !is_focus_all && !opens_block(&s[cur_start..i]) {
-                let (ta, tb) = trim_slice(&s[cur_start..i]);
+            let goes_on: bool = ends_with_focus(&s[cur_start..i]);
+            in_dot = in_dot || (goes_on && is_utf8_bullet(s, i));
+            if starts_inline_let(s, cur_start, i) { inline = inline + 1u32; }
+            if ch == 59u8 && inline > 0u32 {
+                inline = inline - 1u32;
+                i = i + 1usize;
+                saw_nl = false;
+                continue;
+            }
+            if ch == 59u8 && !is_focus_all && !in_dot && !opens_block(&s[cur_start..i]) {
+                let (ta, tb) = trim_step(&s[cur_start..i]);
                 if ta < tb {
                     out.push((cur_start + ta, cur_start + tb));
                 }
@@ -2845,25 +3062,43 @@ fn split_tac_sequence(s: &[u8]) -> vec.Vec<(usize, usize)> {
                 saw_nl = false;
                 continue;
             }
-            if saw_nl {
+            if saw_nl && !goes_on {
                 let col: usize = line_indent_at(s, i);
                 let is_bullet: bool = is_utf8_bullet(s, i) || (ch == 46u8 && (i + 1usize >= end0 || is_ws(s[i + 1usize])));
                 let is_bar: bool = ch == 124u8;
+                if is_bar && col <= base_col && col < bars {
+                    let (_, till) = trim_slice(&s[cur_start..i]);
+                    if till >= 4usize && bytes_util.bytes_eq(&s[(cur_start + till - 4usize)..(cur_start + till)], b"with") {
+                        // The alternatives of `| a => cases x with` stand left of `cases`, and their bodies right of the bars
+                        bars = col;
+                    }
+                }
+                if !is_bar && bars < col {
+                    saw_nl = false;
+                    i = i + 1usize;
+                    continue;
+                }
                 // Split on lines at or left of base_col, unless continuation `|` for cases/with.
+                if col == base_col && opens_alternative(s, cur_start, i) {
+                    // The body of the last alternative in the column of the block: it is all the rest
+                    break;
+                }
                 if col <= base_col && !is_bar {
                     // Don't split before `else`, `with`, or `<;>`.
                     let starts_else: bool = bytes_util.bytes_starts_with(&s[i..end0], b"else");
                     let starts_with: bool = bytes_util.bytes_starts_with(&s[i..end0], b"with");
                     let starts_focus: bool = bytes_util.bytes_starts_with(&s[i..end0], b"<;>");
                     if !starts_else && !starts_with && !starts_focus {
-                        let (ta, tb) = trim_slice(&s[cur_start..i]);
+                        let (ta, tb) = trim_step(&s[cur_start..i]);
                         if ta < tb {
                             out.push((cur_start + ta, cur_start + tb));
                         }
                         cur_start = i;
+                        bars = 1000000usize;
+                        in_dot = false;
                     }
                 } else if is_bullet && col <= base_col {
-                    let (ta, tb) = trim_slice(&s[cur_start..i]);
+                    let (ta, tb) = trim_step(&s[cur_start..i]);
                     if ta < tb {
                         out.push((cur_start + ta, cur_start + tb));
                     }
@@ -2874,7 +3109,7 @@ fn split_tac_sequence(s: &[u8]) -> vec.Vec<(usize, usize)> {
         saw_nl = false;
         i = i + 1usize;
     }
-    let (ta, tb) = trim_slice(&s[cur_start..end0]);
+    let (ta, tb) = trim_step(&s[cur_start..end0]);
     if ta < tb {
         out.push((cur_start + ta, cur_start + tb));
     }
@@ -3032,10 +3267,16 @@ fn split_top_commas(s: &[u8]) -> vec.Vec<(usize, usize)> {
     let mut paren: u32 = 0u32;
     let mut bracket: u32 = 0u32;
     let mut brace: u32 = 0u32;
+    let mut binders: u32 = 0u32; // `∀ x` and `∃ x` whose comma has not come yet
     while i < s.len() {
         let ch: u8 = s[i];
         if ch == 34u8 {
             i = skip_str_lit(s, i);
+            continue;
+        }
+        if ch == 226u8 && i + 2usize < s.len() && s[i + 1usize] == 136u8 && (s[i + 2usize] == 128u8 || s[i + 2usize] == 131u8) {
+            if paren == 0u32 && bracket == 0u32 && brace == 0u32 { binders = binders + 1u32; }
+            i = i + 3usize;
             continue;
         }
         if ch == 40u8 || is_utf8_langle(s, i) {
@@ -3068,7 +3309,9 @@ fn split_top_commas(s: &[u8]) -> vec.Vec<(usize, usize)> {
             i = i + 1usize;
             continue;
         }
-        if paren == 0u32 && bracket == 0u32 && brace == 0u32 && ch == 44u8 {
+        if paren == 0u32 && bracket == 0u32 && brace == 0u32 && ch == 44u8 && binders > 0u32 {
+            binders = binders - 1u32;
+        } else if paren == 0u32 && bracket == 0u32 && brace == 0u32 && ch == 44u8 {
             let (ta, tb) = trim_slice(&s[start..i]);
             if ta < tb {
                 out.push((start + ta, start + tb));
@@ -3171,6 +3414,50 @@ fn find_top_kw(s: &[u8], kw: &[u8]) -> Option<usize> {
 
 // One step of head reduction that opens only definitions marked as reducible, also in the value that a
 // projection or a recursor looks at
+// A discriminant as far as a `match` can see it without opening ordinary definitions. A part that it cannot
+// see through is a variable, which `shut` pairs with that part.
+struct Shut {
+    xs: vec.Vec<u32>,
+    vals: vec.Vec<u32>,
+}
+
+rec fn shown_to_match(env: &mut arena_ast.Env, e: u32, depth: u32, shut: &mut Shut) -> u32 {
+    let w: u32 = whnf_reducible(env, e, depth);
+    match ctor_app(env, w) {
+        Option.Some((np, args)) => {
+            if depth > 40u32 {
+                return w;
+            }
+            let c: u32 = arena_ast.ex_get_app_fn(env, w);
+            let mut parts = lkernel.clone_u32_vec(args.as_slice());
+            for i in np..parts.len() {
+                parts[i] = shown_to_match(env, parts[i], depth + 1u32, shut);
+            }
+            return arena_ast.ex_mk_apps(env, c, parts.as_slice());
+        }
+        Option.None => {}
+    }
+    let h: u32 = arena_ast.ex_get_app_fn(env, w);
+    if arena_ast.node(env, h).kind != arena_ast.EK_CONST {
+        return w;
+    }
+    let nm: u32 = arena_ast.node(env, h).a;
+    if name_eq_str(env, nm, b"OfNat.ofNat") || name_eq_str(env, nm, b"HAdd.hAdd") || name_eq_str(env, nm, b"Nat.add")
+        || name_eq_str(env, nm, b"NatCast.natCast") || name_eq_str(env, nm, b"Nat.cast") || name_eq_str(env, nm, b"Neg.neg")
+        || name_eq_str(env, nm, b"Char.ofNat") || name_eq_str(env, nm, b"Fin.ofNat") || name_eq_str(env, nm, b"BitVec.ofNat") {
+        return w;
+    }
+    let Option.Some(di) = olean_io.env_ensure_decl(env, nm) else { return w; };
+    let Option.Some(ty) = infer_ty_opt(env, w) else { return w; };
+    if env.decls[di as usize].kind != arena_ast.DK_DEF {
+        return w;
+    }
+    let y: u32 = arena_ast.env_mk_fvar(env, nm, arena_ast.BI_DEFAULT, ty, arena_ast.NONE_ID);
+    shut.xs.push(y);
+    shut.vals.push(w);
+    return y;
+}
+
 rec fn step_reducible(env: &mut arena_ast.Env, e: u32, depth: u32) -> Option<u32> {
     let (h, args) = arena_ast.ex_get_app_args(env, e);
     let hk: u32 = arena_ast.node(env, h).kind;
@@ -3221,8 +3508,17 @@ rec fn step_reducible(env: &mut arena_ast.Env, e: u32, depth: u32) -> Option<u32
         }
         if matcher_shape(env, nm).is_some() {
             // As in Lean, a `match` is opened only when that chooses an alternative
-            let (_, r) = reduce_match_app(env, e)?;
-            return Option.Some(r);
+            let (np, nd, _) = matcher_shape(env, nm)?;
+            let mut shown = lkernel.clone_u32_vec(args.as_slice());
+            let mut shut = Shut.{ xs: vec.Vec::<u32>.new(), vals: vec.Vec::<u32>.new() };
+            for i in np + 1usize..np + 1usize + nd {
+                if i < shown.len() {
+                    shown[i] = shown_to_match(env, shown[i], depth + 1u32, &mut shut);
+                }
+            }
+            let e2: u32 = arena_ast.ex_mk_apps(env, h, shown.as_slice());
+            let (_, r0) = reduce_match_app(env, e2)?;
+            return Option.Some(replace_fvars(env, r0, shut.xs.as_slice(), shut.vals.as_slice()));
         }
         let val: u32 = env.decls[di].value;
         // The last ones are marked `[reducible]` and are no `abbrev`
@@ -3361,6 +3657,11 @@ rec fn nat_sum_value(env: &mut arena_ast.Env, e: u32) -> u32 {
     return if arena_ast.node(env, w).kind == arena_ast.EK_LIT_NAT then w else e;
 }
 
+fn is_match_name(env: &arena_ast.Env, nm: u32) -> bool {
+    let last = arena_ast.name_last_str(env, nm);
+    return bytes_util.bytes_starts_with(last.as_slice(), b"match_");
+}
+
 rec fn is_def_eq_reducible(env: &mut arena_ast.Env, a0: u32, b0: u32, depth: u32) -> bool {
     if a0 == b0 {
         return true;
@@ -3438,7 +3739,8 @@ rec fn is_def_eq_reducible(env: &mut arena_ast.Env, a0: u32, b0: u32, depth: u32
         let na: u32 = arena_ast.node(env, wa).a;
         let nb: u32 = arena_ast.node(env, wb).a;
         if na != nb {
-            return false;
+            // Two files have a function each for the same `match`
+            return env.same_matches && is_match_name(env, na) && is_match_name(env, nb) && def_eq_safe(env, wa, wb);
         }
         let lsa = arena_ast.ex_get_levels(env, wa);
         let lsb = arena_ast.ex_get_levels(env, wb);
@@ -3507,6 +3809,41 @@ rec fn is_def_eq_reducible(env: &mut arena_ast.Env, a0: u32, b0: u32, depth: u32
     return false;
 }
 
+// `is_def_eq_reducible` for terms with parts that are still open: such a part becomes what stands in its place on
+// the other side
+rec fn meets_reducibly(ctx: &mut unify_elab.ElabCtx, env: &mut arena_ast.Env, a0: u32, b0: u32, depth: u32) -> bool {
+    let a: u32 = unify_elab.zonk_expr(ctx, env, a0);
+    let b: u32 = unify_elab.zonk_expr(ctx, env, b0);
+    if a == b { return true; }
+    let (open_a, open_b) = (unify_elab.expr_has_unassigned_mvar(ctx, env, a), unify_elab.expr_has_unassigned_mvar(ctx, env, b));
+    if !open_a && !open_b { return is_def_eq_reducible(env, a, b, depth); }
+    if depth > 48u32 { return false; }
+    let (ha, args_a) = arena_ast.ex_get_app_args(env, a);
+    let (hb, args_b) = arena_ast.ex_get_app_args(env, b);
+    if unify_elab.is_open_mvar(ctx, env, ha) || unify_elab.is_open_mvar(ctx, env, hb) {
+        return unify_elab.unify_exprs(ctx, env, a, b);
+    }
+    if args_a.len() > 0usize && args_a.len() == args_b.len() && meets_reducibly(ctx, env, ha, hb, depth + 1u32) {
+        let mut same: bool = true;
+        for i in 0usize..args_a.len() {
+            same = same && meets_reducibly(ctx, env, args_a[i], args_b[i], depth + 1u32);
+        }
+        if same { return true; }
+    }
+    let (ka, kb) = (arena_ast.node(env, a).kind, arena_ast.node(env, b).kind);
+    if ka == kb && (ka == arena_ast.EK_LAM || ka == arena_ast.EK_FORALL) {
+        let (nm, bi, dom_a, body_a) = (arena_ast.node(env, a).a, arena_ast.node(env, a).binder_info, arena_ast.node(env, a).b, arena_ast.node(env, a).c);
+        let (dom_b, body_b) = (arena_ast.node(env, b).b, arena_ast.node(env, b).c);
+        if !meets_reducibly(ctx, env, dom_a, dom_b, depth + 1u32) { return false; }
+        let x: u32 = arena_ast.env_mk_fvar(env, nm, bi, dom_a, arena_ast.NONE_ID);
+        let (in_a, in_b) = (lkernel.inst1(env, body_a, x), lkernel.inst1(env, body_b, x));
+        return meets_reducibly(ctx, env, in_a, in_b, depth + 1u32);
+    }
+    let wa: u32 = whnf_reducible(env, a, 0u32);
+    let wb: u32 = whnf_reducible(env, b, 0u32);
+    return (wa != a || wb != b) && meets_reducibly(ctx, env, wa, wb, depth + 1u32);
+}
+
 fn tac_rfl_reducible(ts: &mut TacState, ctx: &mut unify_elab.ElabCtx, env: &mut arena_ast.Env) -> Result<(), vec.Vec<u8>> {
     if ts.goals.len() == 0usize {
         return Result.Err(bytes_util.clone_bytes(b"no goals to be solved"));
@@ -3520,7 +3857,7 @@ fn tac_rfl_reducible(ts: &mut TacState, ctx: &mut unify_elab.ElabCtx, env: &mut 
             let ty: u32 = args[0usize];
             let lhs: u32 = args[1usize];
             let rhs: u32 = args[2usize];
-            if is_def_eq_reducible(env, lhs, rhs, 0u32) {
+            if meets_reducibly(ctx, env, lhs, rhs, 0u32) {
                 let lhs_z: u32 = unify_elab.zonk_expr(ctx, env, lhs);
                 let ty_z: u32 = unify_elab.zonk_expr(ctx, env, ty);
                 let lv: u32 = match infer_sort_lv_opt(env, ty_z) {
@@ -3528,19 +3865,21 @@ fn tac_rfl_reducible(ts: &mut TacState, ctx: &mut unify_elab.ElabCtx, env: &mut 
                     Option.None => env.l_one,
                 };
                 let refl: u32 = mk_eq_refl(env, lv, ty_z, lhs_z);
-                if check_pf_ty(env, refl, goal_ty) {
+                let goal_z: u32 = unify_elab.zonk_expr(ctx, env, goal_ty);
+                if check_pf_ty(env, refl, goal_z) {
                     ts_close_goal(ts, ctx, env, refl);
                     return Result.Ok(());
                 }
             }
         }
         if name_eq_str(env, hn, b"Iff") && args.len() == 2usize {
-            if is_def_eq_reducible(env, args[0usize], args[1usize], 0u32) {
+            if meets_reducibly(ctx, env, args[0usize], args[1usize], 0u32) {
                 match mk_const0(env, b"Iff.rfl") {
                     Option.Some(c) => {
                         let a0_z: u32 = unify_elab.zonk_expr(ctx, env, args[0usize]);
                         let pf: u32 = mk_app1(env, c, a0_z);
-                        if check_pf_ty(env, pf, goal_ty) {
+                        let goal_z: u32 = unify_elab.zonk_expr(ctx, env, goal_ty);
+                        if check_pf_ty(env, pf, goal_z) {
                             ts_close_goal(ts, ctx, env, pf);
                             return Result.Ok(());
                         }
@@ -3923,13 +4262,28 @@ rec fn tac_exact(ts: &mut TacState, ctx: &mut unify_elab.ElabCtx, env: &mut aren
     let goal_ty: u32 = unify_elab.zonk_expr(ctx, env, ts.goals[0usize].target);
     let mut hyps = vec.Vec::<u32>.new();
     for i in 0usize..ts.goals[0usize].hyps.len() { hyps.push(ts.goals[0usize].hyps[i]); }
+    let mvar_start: usize = ctx.mvars.len();
     let mut e: u32 = 0u32;
     match elab_in_goal(ctx, env, hyps.as_slice(), arg_src, goal_ty) {
         Result.Ok(v) => { e = v; }
         Result.Err(msg) => { return Result.Err(msg); }
     }
-    let ez: u32 = unify_elab.zonk_expr(ctx, env, e);
+    let mut ez: u32 = unify_elab.zonk_expr(ctx, env, e);
     let _ = strict_kernel;
+    if unify_elab.expr_has_unassigned_mvar(ctx, env, ez) {
+        // The kernel has no answer for a term with open places, and can take forever for it: ask the goal first
+        match infer_ty_opt(env, ez) {
+            Option.Some(ty) => { let _ = unify_elab.unify_exprs(ctx, env, ty, goal_ty); }
+            Option.None => {}
+        }
+        ez = unify_elab.zonk_expr(ctx, env, ez);
+        settle_open(ctx, env, ez, SETTLE_DEPTH);
+        ez = unify_elab.zonk_expr(ctx, env, ez);
+        match left_open(ctx, env, ez, mvar_start, hyps.as_slice()) {
+            Option.Some(m) => { return Result.Err(m); }
+            Option.None => {}
+        }
+    }
     let mut got_ty: u32 = 0u32;
     match infer_ty_full(env, ez) {
         Result.Ok(t) => { got_ty = t; }
@@ -3949,8 +4303,25 @@ rec fn tac_exact(ts: &mut TacState, ctx: &mut unify_elab.ElabCtx, env: &mut aren
         arena_ast.ex_append_pp(env, got_z, &mut m, 8u32);
         return Result.Err(m);
     }
+    // All that the term itself has left open must be known now
+    let done: u32 = unify_elab.zonk_expr(ctx, env, ez);
+    match left_open(ctx, env, done, mvar_start, hyps.as_slice()) {
+        Option.Some(m) => { return Result.Err(m); }
+        Option.None => {}
+    }
     ts_close_goal(ts, ctx, env, ez);
     return Result.Ok(());
+}
+
+// What to say about a place that nothing has filled in the term of `exact`
+fn left_open(ctx: &mut unify_elab.ElabCtx, env: &mut arena_ast.Env, e: u32, mvar_start: usize, hyps: &[u32]) -> Option<vec.Vec<u8>> {
+    let mut left = vec.Vec::<usize>.new();
+    collect_unassigned_subgoal_mvars(ctx, env, e, mvar_start, &mut left);
+    if left.len() == 0usize { return Option.None; }
+    let ty0: u32 = goal_of_mvar(ctx, env, left[0usize]);
+    let mut m = bytes_util.clone_bytes(b"don't know how to synthesize a term of type\n  ");
+    m.extend_from_slice(delab.show_expr(env, ty0, hyps).as_slice());
+    return Option.Some(m);
 }
 
 fn collect_unassigned_subgoal_mvars(ctx: &unify_elab.ElabCtx, env: &arena_ast.Env, e: u32, start_mvar: usize, out: &mut vec.Vec<usize>) {
@@ -3961,6 +4332,21 @@ fn collect_unassigned_subgoal_mvars(ctx: &unify_elab.ElabCtx, env: &arena_ast.En
         }
         i = i + 1usize;
     }
+}
+
+// Whether `e` has the type `goal` when the type of a hole may speak about the binders around the hole
+fn fits_with_holes(ctx: &mut unify_elab.ElabCtx, env: &mut arena_ast.Env, e: u32, start: usize, hyps: &[u32], goal: u32) -> bool {
+    let snap = unify_elab.ctx_snapshot(ctx, env);
+    let (whole, lifted) = lift_holes(ctx, env, e, start, hyps);
+    let mut ok: bool = false;
+    if lifted.len() > 0usize {
+        match infer_ty_opt(env, whole) {
+            Option.Some(ty) => { ok = unify_elab.unify_exprs(ctx, env, ty, goal) || def_eq_safe(env, ty, goal); }
+            Option.None => {}
+        }
+    }
+    unify_elab.ctx_restore(ctx, env, &snap);
+    return ok;
 }
 
 rec fn tac_refine(ts: &mut TacState, ctx: &mut unify_elab.ElabCtx, env: &mut arena_ast.Env, arg_src: &[u8]) -> Result<(), vec.Vec<u8>> {
@@ -3978,8 +4364,8 @@ rec fn tac_refine(ts: &mut TacState, ctx: &mut unify_elab.ElabCtx, env: &mut are
     let ez: u32 = unify_elab.zonk_expr(ctx, env, e);
     match infer_ty_opt(env, ez) {
         Option.Some(got_ty) => {
-            if !unify_elab.unify_exprs(ctx, env, got_ty, goal_ty) && !def_eq_safe(env, got_ty, goal_ty) {
-                return Result.Err(bytes_util.clone_bytes(b"refine: type mismatch"));
+            if !unify_elab.unify_exprs(ctx, env, got_ty, goal_ty) && !def_eq_safe(env, got_ty, goal_ty) && !fits_with_holes(ctx, env, ez, mvar_start, g.hyps.as_slice(), goal_ty) {
+                return Result.Err(msg_two_terms(env, b"refine: type mismatch: ", got_ty, b" for ", goal_ty));
             }
         }
         Option.None => {}
@@ -3990,13 +4376,26 @@ rec fn tac_refine(ts: &mut TacState, ctx: &mut unify_elab.ElabCtx, env: &mut are
         ts_close_goal(ts, ctx, env, ez);
         return Result.Ok(());
     }
+    let mut n_unnamed: usize = 0usize;
+    for i in 0usize..open_mvars.len() {
+        let t: &[u8] = ctx.mvars[open_mvars[i]].tag_name.as_slice();
+        if t.len() == 0usize || bytes_util.bytes_eq(t, b"_") { n_unnamed = n_unnamed + 1usize; }
+    }
+    let mut unnamed: usize = 0usize;
     let mut slots = vec.Vec::<SubSlot>.new();
     let mut new_goals = vec.Vec::<Goal>.new();
     for i in 0usize..open_mvars.len() {
         let mi: usize = open_mvars[i];
         let m_fv: u32 = ctx.mvars[mi].fvar_expr;
         let m_ty: u32 = goal_of_mvar(ctx, env, mi);
-        let m_tag = bytes_util.clone_bytes(ctx.mvars[mi].tag_name.as_slice());
+        let mut m_tag = bytes_util.clone_bytes(ctx.mvars[mi].tag_name.as_slice());
+        if m_tag.len() == 0usize || bytes_util.bytes_eq(m_tag.as_slice(), b"_") {
+            // `?_`: numbered if there are several of them
+            unnamed = unnamed + 1usize;
+            let mut own = bytes_util.clone_bytes(b"refine_");
+            bytes_util.push_u32_dec(&mut own, unnamed as% u32);
+            m_tag = if n_unnamed == 1usize then bytes_util.clone_bytes(g.tag.as_slice()) else joined_tag(g.tag.as_slice(), own.as_slice());
+        }
         let hid: usize = ts.holes.len();
         ts.holes.push(HoleDef.{
             kind: HOLE_OPEN,
@@ -4046,6 +4445,14 @@ rec fn tac_refine(ts: &mut TacState, ctx: &mut unify_elab.ElabCtx, env: &mut are
     return Result.Ok(());
 }
 
+// The proofs that `elab_in_goal_ext` left for later in `e`
+rec fn solve_left_open(ctx: &mut unify_elab.ElabCtx, env: &mut arena_ast.Env, hyps: &[u32], e: u32, start: usize) -> Result<u32, vec.Vec<u8>> {
+    let outer = enter_goal(ctx, env, hyps);
+    let r = solve_inline_proofs(ctx, env, b"", e, start, false);
+    leave_goal(ctx, outer);
+    return r;
+}
+
 rec fn tac_apply(ts: &mut TacState, ctx: &mut unify_elab.ElabCtx, env: &mut arena_ast.Env, arg_src: &[u8]) -> Result<(), vec.Vec<u8>> {
     if ts.goals.len() == 0usize {
         return Result.Err(bytes_util.clone_bytes(b"no goals to be solved"));
@@ -4054,7 +4461,8 @@ rec fn tac_apply(ts: &mut TacState, ctx: &mut unify_elab.ElabCtx, env: &mut aren
     let goal_ty: u32 = unify_elab.zonk_expr(ctx, env, g.target);
     let mvar_start: usize = ctx.mvars.len();
     let mut f0: u32 = 0u32;
-    match elab_in_goal(ctx, env, g.hyps.as_slice(), arg_src, arena_ast.NONE_ID) {
+    // `apply f _ (by ..)`: the proof is made when the goal has told what it is about
+    match elab_in_goal_ext(ctx, env, g.hyps.as_slice(), arg_src, arena_ast.NONE_ID, true) {
         Result.Ok(v) => { f0 = v; }
         Result.Err(msg) => { return Result.Err(msg); }
     }
@@ -4094,6 +4502,10 @@ rec fn tac_apply(ts: &mut TacState, ctx: &mut unify_elab.ElabCtx, env: &mut aren
     }
     if !matched {
         return Result.Err(bytes_util.clone_bytes(b"apply failed: could not unify conclusion with goal"));
+    }
+    match solve_left_open(ctx, env, g.hyps.as_slice(), cur_f, mvar_start) {
+        Result.Ok(v) => { cur_f = v; }
+        Result.Err(e) => { return Result.Err(e); }
     }
     let ez: u32 = unify_elab.zonk_expr(ctx, env, cur_f);
     // First the goals that no other one depends on
@@ -4144,7 +4556,7 @@ rec fn tac_apply(ts: &mut TacState, ctx: &mut unify_elab.ElabCtx, env: &mut aren
         let mut tag = bytes_util.clone_bytes(g.tag.as_slice());
         for j in 0usize..created.len() {
             if open_mvars.len() > 1usize && created[j].0 == mi {
-                tag = arena_ast.name_last_str(env, created[j].1);
+                tag = joined_tag(g.tag.as_slice(), arena_ast.name_last_str(env, created[j].1).as_slice());
             }
         }
         let mut hs = vec.Vec::<u32>.new();
@@ -4265,11 +4677,59 @@ rec fn tac_exfalso(ts: &mut TacState, ctx: &mut unify_elab.ElabCtx, env: &mut ar
     return tac_apply(ts, ctx, env, b"False.elim");
 }
 
-rec fn tac_have(ts: &mut TacState, ctx: &mut unify_elab.ElabCtx, env: &mut arena_ast.Env, arg_src: &[u8], is_let: bool) -> Result<(), vec.Vec<u8>> {
+// The first `:` outside of brackets that is not part of `:=`
+fn top_colon(s: &[u8]) -> Option<usize> {
+    let mut deep: u32 = 0u32;
+    let mut i: usize = 0usize;
+    while i < s.len() {
+        let c: u8 = s[i];
+        if c == 40u8 || c == 91u8 || c == 123u8 { deep = deep + 1u32; }
+        if (c == 41u8 || c == 93u8 || c == 125u8) && deep > 0u32 { deep = deep - 1u32; }
+        if deep == 0u32 && c == 58u8 && (i + 1usize >= s.len() || s[i + 1usize] != 61u8) {
+            return Option.Some(i);
+        }
+        i = i + 1usize;
+    }
+    return Option.None;
+}
+
+// `have h (x : A) : B := v` is `have h : ∀ (x : A), B := fun (x : A) => v`; empty when `h` has no binders
+fn have_with_binders(src: &[u8]) -> vec.Vec<u8> {
+    let mut out = vec.Vec::<u8>.new();
+    let Option.Some(asgn) = find_top_kw(src, b":=") else { return out; };
+    let hdr: &[u8] = &src[0usize..asgn];
+    let (ha, _) = trim_slice(hdr);
+    if ha >= hdr.len() || is_utf8_langle(hdr, ha) { return out; }
+    let (_, len) = read_ident(&hdr[ha..hdr.len()]);
+    if len == 0usize { return out; }
+    let name_end: usize = ha + len;
+    let colon: Option<usize> = top_colon(hdr);
+    let binders_end: usize = colon.unwrap_or(hdr.len());
+    if binders_end < name_end { return out; }
+    let (ba, bb) = trim_slice(&hdr[name_end..binders_end]);
+    if ba >= bb { return out; }
+    let binders: &[u8] = &hdr[(name_end + ba)..(name_end + bb)];
+    out.extend_from_slice(&src[0usize..name_end]);
+    if colon.is_some() {
+        out.extend_from_slice(b" : \xE2\x88\x80 ");
+        out.extend_from_slice(binders);
+        out.extend_from_slice(b", ");
+        out.extend_from_slice(laid_out(src, binders_end + 1usize, asgn).as_slice());
+    }
+    out.extend_from_slice(b" := fun ");
+    out.extend_from_slice(binders);
+    out.extend_from_slice(b" => ");
+    out.extend_from_slice(laid_out(src, asgn + 2usize, src.len()).as_slice());
+    return out;
+}
+
+rec fn tac_have(ts: &mut TacState, ctx: &mut unify_elab.ElabCtx, env: &mut arena_ast.Env, arg_src0: &[u8], is_let: bool) -> Result<(), vec.Vec<u8>> {
     if ts.goals.len() == 0usize {
         return Result.Err(bytes_util.clone_bytes(b"no goals to be solved"));
     }
     let g: Goal = clone_goal(&ts.goals[0usize]);
+    let moved = have_with_binders(arg_src0);
+    let arg_src: &[u8] = if moved.len() > 0usize then moved.as_slice() else arg_src0;
     // Split at top-level `:=`
     let Option.Some(asgn_pos) = find_top_kw(arg_src, b":=") else {
         return Result.Err(bytes_util.clone_bytes(b"have/let: expected ':='"));
@@ -4299,7 +4759,7 @@ rec fn tac_have(ts: &mut TacState, ctx: &mut unify_elab.ElabCtx, env: &mut arena
         }
         let (ta, tb) = trim_slice(&hdr[(colon_pos + 1usize)..hdr.len()]);
         if ta < tb {
-            match elab_in_goal(ctx, env, g.hyps.as_slice(), &hdr[(colon_pos + 1usize + ta)..(colon_pos + 1usize + tb)], arena_ast.NONE_ID) {
+            match elab_type_in_goal(ctx, env, g.hyps.as_slice(), &hdr[(colon_pos + 1usize + ta)..(colon_pos + 1usize + tb)]) {
                 Result.Ok(t) => { exp_ty = unify_elab.zonk_expr(ctx, env, t); }
                 Result.Err(e) => { return Result.Err(e); }
             }
@@ -4312,13 +4772,17 @@ rec fn tac_have(ts: &mut TacState, ctx: &mut unify_elab.ElabCtx, env: &mut arena
     }
 
     let mut val: u32 = 0u32;
-    match elab_in_goal(ctx, env, g.hyps.as_slice(), val_src.as_slice(), exp_ty) {
+    let first_mvar: usize = ctx.mvars.len();
+    match elab_value_in_goal(ctx, env, g.hyps.as_slice(), val_src.as_slice(), exp_ty) {
         Result.Ok(v) => { val = unify_elab.zonk_expr(ctx, env, v); }
         Result.Err(e) => { return Result.Err(e); }
     }
+    // `have := h ?_`: what is left open comes behind the main goal
+    let (val_lifted, lifted) = lift_holes(ctx, env, val, first_mvar, g.hyps.as_slice());
+    val = val_lifted;
     let mut final_ty: u32 = exp_ty;
     if exp_ty == arena_ast.NONE_ID {
-        match infer_ty_opt(env, val) {
+        match infer_ty_shown(env, val) {
             Option.Some(t) => { final_ty = t; }
             Option.None => { return Result.Err(bytes_util.clone_bytes(b"have/let: could not infer type")); }
         }
@@ -4329,7 +4793,19 @@ rec fn tac_have(ts: &mut TacState, ctx: &mut unify_elab.ElabCtx, env: &mut arena
     let mut nh = vec.Vec::<u32>.new();
     for i in 0usize..g.hyps.len() { nh.push(g.hyps[i]); }
     nh.push(fv);
-    ts_wrap_single_subgoal(ts, ctx, env, g.target, nh, arena_ast.NONE_ID, vec.Vec::<u32>.new(), true, nm, final_ty, val, fv);
+    let mut slots = vec.Vec::<SubSlot>.new();
+    let mut ng = vec.Vec::<Goal>.new();
+    let (shid, sfv) = ts_new_hole(ts, ctx, env, g.target, g.tag.as_slice());
+    slots.push(SubSlot.{ hole_id: shid, hole_fvar: sfv, binders: vec.Vec::<u32>.new(), lam_captured: vec.Vec::<u32>.new(), is_let: true, let_name: nm, let_ty: final_ty, let_val: val, let_fvar: fv });
+    ng.push(Goal.{ target: g.target, hyps: nh, hole_id: shid, hole_fvar: sfv, tag: bytes_util.clone_bytes(g.tag.as_slice()) });
+    let mut n_open = vec.Vec::<usize>.new();
+    for i in first_mvar..ctx.mvars.len() {
+        if ctx.mvars[i].is_subgoal && ctx.mvars[i].assigned == arena_ast.NONE_ID && contains_fvar(env, val, ctx.mvars[i].fvar_id) { n_open.push(i); }
+    }
+    if n_open.len() > 0usize {
+        open_side_goals(ts, ctx, env, val, n_open[0usize], g.hyps.as_slice(), lifted.as_slice(), &mut slots, &mut ng);
+    }
+    ts_replace_goal(ts, g.hole_id, sfv, slots, ng);
     return Result.Ok(());
 }
 
@@ -4352,7 +4828,7 @@ rec fn tac_change(ts: &mut TacState, ctx: &mut unify_elab.ElabCtx, env: &mut are
         Option.None => {}
     }
     let mut new_ty: u32 = 0u32;
-    match elab_in_goal(ctx, env, g.hyps.as_slice(), ty_src, arena_ast.NONE_ID) {
+    match elab_type_in_goal(ctx, env, g.hyps.as_slice(), ty_src) {
         Result.Ok(t) => {
             // `show b` for a Boolean `b` is `show b = true`
             let ty: u32 = unify_elab.as_type(ctx, env, t);
@@ -4422,7 +4898,7 @@ fn instantiate_eq_rule(
     let mut steps: u32 = 0u32;
     while steps < 24u32 {
         steps = steps + 1u32;
-        let Option.Some(ty0) = infer_ty_opt(env, cur_pf) else { return Option.None; };
+        let Option.Some(ty0) = infer_ty_shown(env, cur_pf) else { return Option.None; };
         let ty_z: u32 = unify_elab.zonk_expr(ctx, env, ty0);
         let ty: u32 = whnf_safe(env, ty_z);
         if arena_ast.node(env, ty).kind == arena_ast.EK_FORALL {
@@ -4450,7 +4926,9 @@ fn instantiate_eq_rule(
                     Option.None => { arg = unify_elab.elab_ctx_mk_mvar(ctx, env, dom, b"", false); }
                 }
             } else {
-                arg = unify_elab.elab_ctx_mk_mvar(ctx, env, dom, b"", false);
+                // A premise that stays open is a goal with the name it has in the rule
+                let tag = arena_ast.name_last_str(env, arena_ast.node(env, ty).a);
+                arg = unify_elab.elab_ctx_mk_mvar(ctx, env, dom, tag.as_slice(), false);
             }
             cur_pf = arena_ast.ex_app(env, cur_pf, arg);
             continue;
@@ -4633,7 +5111,12 @@ rec fn may_fit_reducible(ctx: &unify_elab.ElabCtx, env: &mut arena_ast.Env, p: u
     if p == s || depth > 24u32 {
         return true;
     }
-    if !unify_elab.expr_has_unassigned_mvar(ctx, env, p) {
+    if unify_elab.expr_has_unassigned_mvar(ctx, env, s) {
+        let s_head: u32 = arena_ast.ex_get_app_fn(env, s);
+        if arena_ast.node(env, s_head).kind == arena_ast.EK_FVAR && unify_elab.elab_ctx_is_mvar_fvar(ctx, arena_ast.node(env, s_head).a).is_some() {
+            return true;
+        }
+    } else if !unify_elab.expr_has_unassigned_mvar(ctx, env, p) {
         return is_def_eq_reducible(env, p, s, 0u32) || is_proof_term(env, s);
     }
     let pw: u32 = whnf_reducible(env, p, 0u32);
@@ -4664,7 +5147,7 @@ rec fn may_fit_reducible(ctx: &unify_elab.ElabCtx, env: &mut arena_ast.Env, p: u
 rec fn match_rule_subterm(
     ctx: &mut unify_elab.ElabCtx,
     env: &mut arena_ast.Env,
-    sub: u32,
+    sub0: u32,
     pat_lhs: u32,
     mvar_base: usize,
     mvar_end: usize,
@@ -4675,6 +5158,7 @@ rec fn match_rule_subterm(
     open_side: bool,
     shallow: bool,
 ) -> Option<u32> {
+    let sub: u32 = if open_side then let_opened(env, sub0) else sub0;
     let mut fits: bool = arena_ast.ex_loose_bvar_range(env, sub) == 0u32 && (!open_side || head_fits(ctx, env, pat_lhs, sub));
     if fits && shallow {
         let pat: u32 = unify_elab.zonk_expr(ctx, env, pat_lhs);
@@ -4692,7 +5176,7 @@ rec fn match_rule_subterm(
                 if ctx.mvars[mi].assigned == arena_ast.NONE_ID {
                     let mty_raw: u32 = ctx.mvars[mi].expected_ty;
                     let mty: u32 = unify_elab.zonk_expr(ctx, env, mty_raw);
-                    if ctx.mvars[mi].auto_tac.len() > 0usize {
+                    if ctx.mvars[mi].auto_tac.len() > 0usize && !(open_side && is_below_binder(ctx, env, mi, goal_hyps)) {
                         let tac_src = bytes_util.clone_bytes(ctx.mvars[mi].auto_tac.as_slice());
                         let outer = enter_goal(ctx, env, goal_hyps);
                         match prove_by_tactic_src(ctx, env, tac_src.as_slice(), mty) {
@@ -4741,7 +5225,8 @@ rec fn match_rule_subterm(
                     }
                 }
             }
-            if all_ok && shallow && lhs_z != sub && !is_def_eq_reducible(env, lhs_z, sub, 0u32) {
+            let sub_z: u32 = if open_side then unify_elab.zonk_expr(ctx, env, sub) else sub;
+            if all_ok && shallow && lhs_z != sub_z && !is_def_eq_reducible(env, lhs_z, sub_z, 0u32) {
                 // Equal only after unfolding: `(1 : UInt64)` is no place for `UInt64.ofNat ?n`
                 all_ok = false;
             }
@@ -4806,12 +5291,23 @@ rec fn match_rule_subterm(
     return Option.None;
 }
 
+// Has the block for the metavariable `mi` a variable of a `fun` around it?
+fn is_below_binder(ctx: &unify_elab.ElabCtx, env: &arena_ast.Env, mi: usize, goal_hyps: &[u32]) -> bool {
+    for i in 0usize..ctx.mvars[mi].captured_locals.len() {
+        let x: u32 = ctx.mvars[mi].captured_locals[i];
+        if arena_ast.node(env, x).kind == arena_ast.EK_FVAR && !unify_elab.u32_vec_contains(goal_hyps, x) {
+            return true;
+        }
+    }
+    return false;
+}
+
 // Match pattern `pat` (possibly containing mvars from ctx) against `target`
 // and build an Eq proof `lhs_inst = rhs_inst` for a single rewrite step.
 rec fn apply_rule_at_goal_ext(
     ctx: &mut unify_elab.ElabCtx,
     env: &mut arena_ast.Env,
-    target: u32,
+    target0: u32,
     pf_expr: u32,
     symm: bool,
     exact_only: bool,
@@ -4820,6 +5316,7 @@ rec fn apply_rule_at_goal_ext(
     goal_hyps: &[u32],
     open_side: bool,
 ) -> Option<(u32, u32)> {
+    let mut target: u32 = target0;
     // Returns (new_target, eq_pf : target = new_target).
     let mvar_base: usize = if extra_mvar_base < ctx.mvars.len() then extra_mvar_base else ctx.mvars.len();
     let snap0 = unify_elab.ctx_snapshot(ctx, env);
@@ -4829,7 +5326,11 @@ rec fn apply_rule_at_goal_ext(
     };
     let mvar_end: usize = ctx.mvars.len();
     let mut matched_sub: u32 = arena_ast.NONE_ID;
-    if mvar_end > mvar_base {
+    // `rw` may settle what is open in the target as well
+    let open_target: bool = open_side && unify_elab.expr_has_unassigned_mvar(ctx, env, target);
+    // A hypothesis below `fun k =>` may speak about what the term around the block leaves open
+    let open_rule: bool = open_side && unify_elab.expr_has_unassigned_mvar(ctx, env, rule.lhs);
+    if mvar_end > mvar_base || open_target || open_rule {
         let mut hit: Option<u32> = if open_side
             then match_rule_subterm(ctx, env, target, rule.lhs, mvar_base, mvar_end, rule.eq_pf, rule.rhs, orient_perm, goal_hyps, true, true)
             else Option.None;
@@ -4844,6 +5345,24 @@ rec fn apply_rule_at_goal_ext(
             }
         }
     }
+    if open_target {
+        target = unify_elab.zonk_expr(ctx, env, target);
+        matched_sub = unify_elab.zonk_expr(ctx, env, matched_sub);
+    }
+    let mut eq_pf_z: u32 = unify_elab.zonk_expr(ctx, env, rule.eq_pf);
+    if open_side {
+        // The blocks below `fun c =>` know now what `c` says
+        let outer = enter_goal(ctx, env, goal_hyps);
+        let done = solve_inline_proofs(ctx, env, b"", eq_pf_z, mvar_base, false);
+        leave_goal(ctx, outer);
+        match done {
+            Result.Ok(p) => { eq_pf_z = p; }
+            Result.Err(_) => {
+                unify_elab.ctx_restore(ctx, env, &snap0);
+                return Option.None;
+            }
+        }
+    }
     let lhs_z: u32 = unify_elab.zonk_expr(ctx, env, rule.lhs);
     let rhs_z: u32 = unify_elab.zonk_expr(ctx, env, rule.rhs);
     if orient_perm && is_permutative_pair(env, lhs_z, rhs_z) {
@@ -4853,7 +5372,7 @@ rec fn apply_rule_at_goal_ext(
         }
     }
     let ty_z: u32 = unify_elab.zonk_expr(ctx, env, rule.ty);
-    let eq_pf_z: u32 = unify_elab.zonk_expr(ctx, env, rule.eq_pf);
+    eq_pf_z = unify_elab.zonk_expr(ctx, env, eq_pf_z);
 
     // Search for a subterm syntactically matching `matched_sub` (or `lhs_z`) first in O(N).
     let mut replaced: u32 = 0u32;
@@ -4896,7 +5415,7 @@ rec fn apply_rule_at_goal_ext(
     let nm: u32 = arena_ast.name_str(env, 0u32, b"_rw");
     let f_lam: u32 = arena_ast.ex_lam(env, nm, arena_ast.BI_DEFAULT, ty_z, abs_body);
     let new_target: u32 = lkernel.inst1(env, abs_body, rhs_z);
-    if new_target == target {
+    if new_target == target && !open_side {
         unify_elab.ctx_restore(ctx, env, &snap0);
         return Option.None;
     }
@@ -4921,21 +5440,71 @@ rec fn apply_rule_at_goal_ext(
 
 // The type of a metavariable as a goal: a function put in for `?f` in `?f a` meets its argument
 fn goal_of_mvar(ctx: &unify_elab.ElabCtx, env: &mut arena_ast.Env, mi: usize) -> u32 {
-    let ty: u32 = unify_elab.zonk_expr(ctx, env, ctx.mvars[mi].expected_ty);
-    return beta_all(env, ty);
+    return unify_elab.zonk_expr(ctx, env, ctx.mvars[mi].expected_ty);
+}
+
+// `?_` below the binders of a `fun` of the term `e`, which the kernel is to check before the hole has a proof: it
+// becomes `?n x..` with a new `?n : ∀ x.., T`. Gives the term, and each `?n` with its `x..`.
+fn lift_holes(ctx: &mut unify_elab.ElabCtx, env: &mut arena_ast.Env, e: u32, start: usize, hyps: &[u32]) -> (u32, vec.Vec<(u32, vec.Vec<u32>)>) {
+    let mut lifted = vec.Vec::<(u32, vec.Vec<u32>)>.new();
+    let mut out: u32 = unify_elab.zonk_expr(ctx, env, e);
+    let mut open = vec.Vec::<usize>.new();
+    collect_unassigned_subgoal_mvars(ctx, env, out, start, &mut open);
+    for i in 0usize..open.len() {
+        let mi: usize = open[i];
+        // A block that waits for the rule to meet the goal is no hole
+        if !ctx.mvars[mi].is_subgoal || ctx.mvars[mi].auto_tac.len() > 0usize { continue; }
+        let mut own = vec.Vec::<u32>.new();
+        for j in 0usize..ctx.mvars[mi].captured_locals.len() {
+            let x: u32 = ctx.mvars[mi].captured_locals[j];
+            if arena_ast.node(env, x).kind == arena_ast.EK_FVAR && !unify_elab.u32_vec_contains(hyps, x) { own.push(x); }
+        }
+        if own.len() == 0usize { continue; }
+        for j in 0usize..own.len() { let _ = unify_elab.zonk_expr(ctx, env, own[j]); }
+        let ty0: u32 = goal_of_mvar(ctx, env, mi);
+        let ty: u32 = wrap_foralls_for_fvars(env, ty0, own.as_slice());
+        let tag = bytes_util.clone_bytes(ctx.mvars[mi].tag_name.as_slice());
+        let n: u32 = unify_elab.elab_ctx_mk_mvar(ctx, env, ty, tag.as_slice(), true);
+        let args = vars_without_value(env, own.as_slice());
+        let val: u32 = arena_ast.ex_mk_apps(env, n, args.as_slice());
+        let fid: u32 = ctx.mvars[mi].fvar_id;
+        let mut below = vec.Vec::<u32>.new();
+        out = place_proof(env, out, fid, val, own.as_slice(), &mut below);
+        lifted.push((n, own));
+    }
+    return (out, lifted);
 }
 
 // The metavariables made since `start` that a proof still contains become goals behind the first one
-fn open_side_goals(ts: &mut TacState, ctx: &mut unify_elab.ElabCtx, env: &mut arena_ast.Env, pf: u32, start: usize, hyps: &[u32], slots: &mut vec.Vec<SubSlot>, goals: &mut vec.Vec<Goal>) {
+fn open_side_goals(ts: &mut TacState, ctx: &mut unify_elab.ElabCtx, env: &mut arena_ast.Env, pf: u32, start: usize, hyps: &[u32], lifted: &[(u32, vec.Vec<u32>)], slots: &mut vec.Vec<SubSlot>, goals: &mut vec.Vec<Goal>) {
     let mut open = vec.Vec::<usize>.new();
     collect_unassigned_subgoal_mvars(ctx, env, pf, start, &mut open);
     for i in 0usize..open.len() {
         let fv: u32 = ctx.mvars[open[i]].fvar_expr;
-        let ty: u32 = goal_of_mvar(ctx, env, open[i]);
+        let mut ty: u32 = goal_of_mvar(ctx, env, open[i]);
+        let mut hs = lkernel.clone_u32_vec(hyps);
+        let mut binders = vec.Vec::<u32>.new();
+        for k in 0usize..lifted.len() {
+            if lifted[k].0 != fv { continue; }
+            // The variables of the binders are those of the goal
+            let own: &[u32] = lifted[k].1.as_slice();
+            for j in 0usize..own.len() {
+                let _ = unify_elab.zonk_expr(ctx, env, own[j]);
+                hs.push(own[j]);
+                binders.push(own[j]);
+                if arena_ast.node(env, ty).kind == arena_ast.EK_FORALL {
+                    let body: u32 = arena_ast.node(env, ty).c;
+                    ty = lkernel.inst1(env, body, own[j]);
+                } else if arena_ast.node(env, ty).kind == arena_ast.EK_LET {
+                    let body: u32 = arena_ast.node(env, ty).d;
+                    ty = lkernel.inst1(env, body, own[j]);
+                }
+            }
+        }
         let hid: usize = ts.holes.len();
         ts.holes.push(HoleDef.{ kind: HOLE_OPEN, exact_expr: arena_ast.NONE_ID, tmpl: fv, slots: vec.Vec::<SubSlot>.new() });
-        slots.push(plain_slot(hid, fv, vec.Vec::<u32>.new()));
-        goals.push(Goal.{ target: ty, hyps: lkernel.clone_u32_vec(hyps), hole_id: hid, hole_fvar: fv, tag: bytes_util.clone_bytes(ctx.mvars[open[i]].tag_name.as_slice()) });
+        slots.push(plain_slot(hid, fv, binders));
+        goals.push(Goal.{ target: ty, hyps: hs, hole_id: hid, hole_fvar: fv, tag: bytes_util.clone_bytes(ctx.mvars[open[i]].tag_name.as_slice()) });
     }
 }
 
@@ -4965,6 +5534,24 @@ rec fn try_rewrite_one_lemma(
         Result.Ok(e) => { pf_expr = e; }
         Result.Err(msg) => { return Result.Err(msg); }
     }
+    return rewrite_by_proof(ts, ctx, env, pf_expr, pre_mvar, symm, at_hyp, exact_only);
+}
+
+// `rw` with the rule that `pf_expr0` proves. Its open places were made since the metavariable `pre_mvar`.
+rec fn rewrite_by_proof(
+    ts: &mut TacState,
+    ctx: &mut unify_elab.ElabCtx,
+    env: &mut arena_ast.Env,
+    pf_expr0: u32,
+    pre_mvar: usize,
+    symm: bool,
+    at_hyp: Option<u32>,
+    exact_only: bool,
+) -> Result<(), vec.Vec<u8>> {
+    let g: Goal = clone_goal(&ts.goals[0usize]);
+    let mut pf_expr: u32 = pf_expr0;
+    let (pf_lifted, lifted) = lift_holes(ctx, env, pf_expr, pre_mvar, g.hyps.as_slice());
+    pf_expr = pf_lifted;
     let mut old_ty: u32 = g.target;
     match at_hyp {
         Option.Some(fv) => {
@@ -4974,20 +5561,32 @@ rec fn try_rewrite_one_lemma(
         Option.None => {}
     }
     let Option.Some((raw_ty, prop_eq)) = apply_rule_at_goal_ext(ctx, env, old_ty, pf_expr, symm, exact_only, false, pre_mvar, g.hyps.as_slice(), true) else {
-        let rule_ty: u32 = infer_ty_opt(env, pf_expr).unwrap_or(pf_expr);
-        let head: &[u8] = if at_hyp.is_some() then b"rewrite failed: pattern not found in hypothesis: " else b"rewrite failed: pattern not found in goal: ";
-        return Result.Err(msg_two_terms(env, head, old_ty, b", rule ", rule_ty));
+        let rule_ty: u32 = infer_ty_shown(env, pf_expr).unwrap_or(pf_expr);
+        let ty_z: u32 = unify_elab.zonk_expr(ctx, env, old_ty);
+        let rule_z: u32 = unify_elab.zonk_expr(ctx, env, rule_ty);
+        let mut m = bytes_util.clone_bytes(b"Tactic `rewrite` failed: Did not find an occurrence of the pattern of\n  ");
+        m.extend_from_slice(delab.show_expr(env, rule_z, g.hyps.as_slice()).as_slice());
+        m.extend_from_slice(if at_hyp.is_some() then b"\nin the hypothesis\n  " else b"\nin the target expression\n  ");
+        m.extend_from_slice(delab.show_expr(env, ty_z, g.hyps.as_slice()).as_slice());
+        return Result.Err(m);
     };
-    // A function put in for a variable of the lemma meets its arguments, as `f b a` of `List.foldl_cons`
-    let zonked_ty: u32 = unify_elab.zonk_expr(ctx, env, raw_ty);
-    let new_ty: u32 = if has_redex(env, old_ty) then raw_ty else beta_all(env, zonked_ty);
+    match at_hyp {
+        Option.Some(fv) => {
+            let _ = unify_elab.zonk_expr(ctx, env, fv);
+            old_ty = hyp_type(env, fv);
+        }
+        Option.None => { old_ty = unify_elab.zonk_expr(ctx, env, old_ty); }
+    }
+    // A function put in for a variable of the lemma has met its arguments, as `f b a` of `List.foldl_cons`. One
+    // that takes the place of a local has not, as in Lean.
+    let new_ty: u32 = unify_elab.zonk_expr(ctx, env, raw_ty);
     let mut slots = vec.Vec::<SubSlot>.new();
     let mut ng = vec.Vec::<Goal>.new();
     let mut tmpl: u32 = 0u32;
     match at_hyp {
         Option.None => {
             let (shid, sfv) = ts_new_hole(ts, ctx, env, new_ty, g.tag.as_slice());
-            let Option.Some(mpr_pf) = mk_eq_mpr(env, g.target, new_ty, prop_eq, sfv) else {
+            let Option.Some(mpr_pf) = mk_eq_mpr(env, old_ty, new_ty, prop_eq, sfv) else {
                 return Result.Err(bytes_util.clone_bytes(b"rewrite failed: missing Eq.mpr"));
             };
             tmpl = mpr_pf;
@@ -5020,7 +5619,7 @@ rec fn try_rewrite_one_lemma(
             ng.push(Goal.{ target: g.target, hyps: nh, hole_id: shid, hole_fvar: sfv, tag: bytes_util.clone_bytes(g.tag.as_slice()) });
         }
     }
-    open_side_goals(ts, ctx, env, prop_eq, pre_mvar, g.hyps.as_slice(), &mut slots, &mut ng);
+    open_side_goals(ts, ctx, env, prop_eq, pre_mvar, g.hyps.as_slice(), lifted.as_slice(), &mut slots, &mut ng);
     ts_replace_goal(ts, g.hole_id, tmpl, slots, ng);
     return Result.Ok(());
 }
@@ -5169,6 +5768,7 @@ const SIMP_ALL: u32 = 1u32;
 const SIMP_SIMPA: u32 = 2u32;
 const SIMP_DSIMP: u32 = 3u32;
 const SIMP_CASTS: u32 = 4u32;
+const SIMP_NORM: u32 = 5u32; // `norm_cast`
 
 fn simp_err(a: &[u8], b: &[u8], c: &[u8]) -> vec.Vec<u8> {
     let mut m = bytes_util.clone_bytes(a);
@@ -5338,7 +5938,7 @@ fn is_word_at(s: &[u8], w: &[u8]) -> bool {
 rec fn read_simp_args(ctx: &mut unify_elab.ElabCtx, env: &mut arena_ast.Env, hyps: &[u32], src: &[u8], kind: u32) -> Result<SimpArgs, vec.Vec<u8>> {
     let mut cfg: simp_engine.SimpCfg = simp_engine.cfg_default();
     cfg.contextual = kind == SIMP_ALL;
-    if kind == SIMP_SIMPA || kind == SIMP_CASTS {
+    if kind == SIMP_SIMPA || kind == SIMP_CASTS || kind == SIMP_NORM {
         cfg.fail_unchanged = false;
     }
     let mut only: bool = false;
@@ -5386,7 +5986,9 @@ rec fn read_simp_args(ctx: &mut unify_elab.ElabCtx, env: &mut arena_ast.Env, hyp
         target: true,
         places: vec.Vec::<u32>.new(),
     };
-    if kind == SIMP_CASTS && !only {
+    if kind == SIMP_NORM {
+        simp_engine.use_norm_cast(&mut out.engine);
+    } else if kind == SIMP_CASTS && !only {
         // Not even `a = a` is closed: the next tactic of the script waits for it
         simp_engine.use_push_cast(&mut out.engine);
     } else if only {
@@ -5867,7 +6469,185 @@ fn simp_moved(env: &mut arena_ast.Env, ty: u32, new: u32, eq: u32, pf: u32) -> u
     };
 }
 
+// `exact_mod_cast e`: `e` proves the goal once the casts of both types are normal
+rec fn tac_exact_mod_cast(ts: &mut TacState, ctx: &mut unify_elab.ElabCtx, env: &mut arena_ast.Env, src: &[u8]) -> Result<(), vec.Vec<u8>> {
+    if ts.goals.len() == 0usize {
+        return no_goals_err();
+    }
+    let hyps = lkernel.clone_u32_vec(ts.goals[0usize].hyps.as_slice());
+    zonk_hyps(ctx, env, hyps.as_slice());
+    let t0: u32 = ts.goals[0usize].target;
+    let start: u32 = unify_elab.zonk_expr(ctx, env, t0);
+    ts.goals[0usize].target = start;
+    let mut engine = simp_engine.simp_new(env, simp_engine.cfg_default(), false);
+    simp_engine.use_norm_cast(&mut engine);
+    let (goal, eq) = simp_engine.simp_expr(&mut engine, ctx, env, start);
+    let mut e: u32 = arena_ast.NONE_ID;
+    match elab_in_goal(ctx, env, hyps.as_slice(), src, arena_ast.NONE_ID) {
+        Result.Ok(x) => { e = x; }
+        Result.Err(m) => {
+            match elab_in_goal(ctx, env, hyps.as_slice(), src, goal) {
+                Result.Ok(x) => { e = x; }
+                Result.Err(_) => { return Result.Err(m); }
+            }
+        }
+    }
+    e = unify_elab.zonk_expr(ctx, env, e);
+    let Option.Some(ty0) = infer_ty_shown(env, e) else {
+        return err_bytes(b"exact_mod_cast: could not infer the type of the term");
+    };
+    let ty: u32 = unify_elab.zonk_expr(ctx, env, ty0);
+    let (have, have_eq) = simp_engine.simp_expr(&mut engine, ctx, env, ty);
+    if !unify_elab.unify_exprs(ctx, env, have, goal) {
+        let shown = arena_ast.pp_expr(env, have);
+        let wanted = arena_ast.pp_expr(env, goal);
+        let mut m = simp_err(b"Type mismatch: After casts are normal, the term has type\n  ", shown.as_slice(), b"\nbut is expected to have type\n  ");
+        m.extend_from_slice(wanted.as_slice());
+        return Result.Err(m);
+    }
+    let pf0: u32 = simp_moved(env, ty, have, have_eq, e);
+    let pf: u32 = unify_elab.zonk_expr(ctx, env, pf0);
+    if eq != arena_ast.NONE_ID {
+        let Option.Some(p) = mk_eq_mpr(env, start, goal, eq, pf) else { return err_bytes(b"simp: a theorem of the library is missing"); };
+        ts_close_goal(ts, ctx, env, p);
+        return Result.Ok(());
+    }
+    ts_close_goal(ts, ctx, env, pf);
+    return Result.Ok(());
+}
+
 rec fn tac_simp(ts: &mut TacState, ctx: &mut unify_elab.ElabCtx, env: &mut arena_ast.Env, src: &[u8], kind: u32) -> Result<(), vec.Vec<u8>> {
+    // Once more if a `match` waited for equations that did not exist yet
+    for _ in 0u32..4u32 {
+        let snap = ts_snapshot(ts, ctx, env);
+        env.eq_wanted.clear();
+        let r = simp_once(ts, ctx, env, src, kind);
+        let mut made: bool = false;
+        while env.eq_wanted.len() > 0usize {
+            let Option.Some(nm) = env.eq_wanted.pop() else { break; };
+            if matcher_equations(ctx, env, nm) || declare_text_equation(ctx, env, nm) { made = true; }
+        }
+        if !made { return r; }
+        ts_restore(ts, ctx, env, snap);
+    }
+    return simp_once(ts, ctx, env, src, kind);
+}
+
+// `f.eq_def : ∀ xs, f xs = body` for a function by structural recursion of this file
+fn declare_text_equation(ctx: &mut unify_elab.ElabCtx, env: &mut arena_ast.Env, nm: u32) -> bool {
+    if matcher_shape(env, nm).is_some() { return false; }
+    let Option.Some(di) = olean_io.env_ensure_decl(env, nm) else { return false; };
+    let lps = lkernel.clone_u32_vec(env.decls[di as usize].lparams.as_slice());
+    let mut lvs = vec.Vec::<u32>.new();
+    for i in 0usize..lps.len() { lvs.push(arena_ast.lv_param(env, lps[i])); }
+    let c: u32 = arena_ast.ex_const(env, nm, lvs.as_slice());
+    let Option.Some(fact) = recursion_fact(ctx, env, c) else { return false; };
+    let mut xs = vec.Vec::<u32>.new();
+    let mut body: u32 = fact.rhs;
+    while xs.len() < fact.arity && arena_ast.node(env, body).kind == arena_ast.EK_LAM {
+        let nd: arena_ast.ExprNode = *arena_ast.node(env, body);
+        let x: u32 = arena_ast.env_mk_fvar(env, nd.a, nd.binder_info, nd.b, arena_ast.NONE_ID);
+        xs.push(x);
+        body = lkernel.inst1(env, nd.c, x);
+    }
+    let lhs: u32 = arena_ast.ex_mk_apps(env, c, xs.as_slice());
+    let Option.Some(t) = infer_ty_opt(env, lhs) else { return false; };
+    let Option.Some(lv) = infer_sort_lv_opt(env, t) else { return false; };
+    let eq: u32 = mk_eq_ty(env, lv, t, lhs, body);
+    let goal: u32 = wrap_foralls_for_fvars(env, eq, xs.as_slice());
+    let eq_nm: u32 = arena_ast.name_str(env, nm, b"eq_def");
+    return declare_theorem(env, eq_nm, lps.as_slice(), goal, fact.pf);
+}
+
+fn declare_theorem(env: &mut arena_ast.Env, nm: u32, lps: &[u32], ty: u32, pf: u32) -> bool {
+    let (range, simp) = (env.next_decl_range, env.next_decl_simp);
+    env.next_decl_range = arena_ast.decl_range_none();
+    env.next_decl_simp = false;
+    let ok: bool = lkernel.check_def_like(env, arena_ast.DK_THM, nm, lkernel.clone_u32_vec(lps), ty, pf, arena_ast.HINT_OPAQUE, 0u32, arena_ast.SAFETY_SAFE);
+    env.next_decl_range = range;
+    env.next_decl_simp = simp;
+    env.has_err = false;
+    return ok;
+}
+
+// `match_1.eq_2` for each alternative that needs others not to fit:
+// `∀ .., (x = 0 → False) → match_1 motive x [] h_1 h_2 = h_2 x`. Tells whether there is a new one.
+rec fn matcher_equations(ctx: &mut unify_elab.ElabCtx, env: &mut arena_ast.Env, nm: u32) -> bool {
+    let Option.Some((np, nd, na)) = matcher_shape(env, nm) else { return false; };
+    let Option.Some(di) = olean_io.env_ensure_decl(env, nm) else { return false; };
+    let lps = lkernel.clone_u32_vec(env.decls[di as usize].lparams.as_slice());
+    let ty: u32 = env.decls[di as usize].ty;
+    let mut lvs = vec.Vec::<u32>.new();
+    for i in 0usize..lps.len() { lvs.push(arena_ast.lv_param(env, lps[i])); }
+    let c: u32 = arena_ast.ex_const(env, nm, lvs.as_slice());
+    let first: usize = np + 1usize + nd;
+    let (all, _) = open_foralls(env, ty, first + na);
+    if all.len() != first + na { return false; }
+    let whole: u32 = arena_ast.ex_mk_apps(env, c, all.as_slice());
+    let Result.Ok(info) = match_info(env, whole) else { return false; };
+    let mut any: bool = false;
+    for i in 0usize..na {
+        if info.alts[i].others.len() == 0usize { continue; }
+        let eq_nm: u32 = simp_engine.condition_name(env, nm, i as% u32);
+        if olean_io.env_ensure_decl(env, eq_nm).is_some() { continue; }
+        let mut binders = lkernel.clone_u32_vec(&all.as_slice()[0usize..np + 1usize]);
+        binders.extend_from_slice(&all.as_slice()[first..first + na]);
+        binders.extend_from_slice(info.alts[i].vars.as_slice());
+        let h_nm: u32 = arena_ast.name_str(env, 0u32, b"x");
+        for j in 0usize..info.alts[i].others.len() {
+            binders.push(arena_ast.env_mk_fvar(env, h_nm, arena_ast.BI_DEFAULT, info.alts[i].others[j], arena_ast.NONE_ID));
+        }
+        let mut lhs: u32 = arena_ast.ex_mk_apps(env, c, &all.as_slice()[0usize..np + 1usize]);
+        lhs = arena_ast.ex_mk_apps(env, lhs, info.alts[i].pats.as_slice());
+        lhs = arena_ast.ex_mk_apps(env, lhs, &all.as_slice()[first..first + na]);
+        let mut rhs: u32 = arena_ast.ex_mk_apps(env, all[first + i], info.alts[i].vars.as_slice());
+        if info.alts[i].unit {
+            let Option.Some(c_unit) = mk_const0(env, b"Unit.unit") else { continue; };
+            rhs = mk_app1(env, rhs, c_unit);
+        }
+        let t: u32 = arena_ast.ex_mk_apps(env, all[np], info.alts[i].pats.as_slice());
+        let Option.Some(lv) = infer_sort_lv_opt(env, t) else { continue; };
+        let eq: u32 = mk_eq_ty(env, lv, t, lhs, rhs);
+        let goal: u32 = wrap_foralls_for_fvars(env, eq, binders.as_slice());
+        // By the cases of the `match`; where its type depends on the discriminants, by those of the variables
+        let n_vars: usize = info.alts[i].vars.len();
+        let mut script = bytes_util.clone_bytes(b"intro");
+        for j in 0usize..binders.len() {
+            script.extend_from_slice(b" v");
+            bytes_util.push_u32_dec(&mut script, j as% u32);
+        }
+        script.extend_from_slice(b"\nfirst | rfl | (split <;> first | rfl | contradiction | simp_all)");
+        for j in 0usize..n_vars {
+            script.extend_from_slice(b" | (cases v");
+            bytes_util.push_u32_dec(&mut script, (np + 1usize + na + j) as% u32);
+            script.extend_from_slice(b" <;> first | rfl | contradiction | simp_all");
+        }
+        for _ in 0usize..n_vars { script.push(41u8); }
+        let Option.Some(pf) = prove_closed(ctx, env, script.as_slice(), goal) else { continue; };
+        any = declare_theorem(env, eq_nm, lps.as_slice(), goal, pf) || any;
+    }
+    return any;
+}
+
+// A proof of the closed `goal` by `script`, without the variables of the context
+rec fn prove_closed(ctx: &mut unify_elab.ElabCtx, env: &mut arena_ast.Env, script: &[u8], goal: u32) -> Option<u32> {
+    let names = lkernel.clone_u32_vec(ctx.local_names.as_slice());
+    let fvars = lkernel.clone_u32_vec(ctx.local_fvars.as_slice());
+    unify_elab.cut_locals(ctx, 0usize);
+    let mark = unify_elab.ctx_snapshot(ctx, env);
+    let mut out: Option<u32> = Option.None;
+    match prove_by_tactic_src(ctx, env, script, goal) {
+        Result.Ok(p) => { out = Option.Some(unify_elab.zonk_expr(ctx, env, p)); }
+        Result.Err(_) => {}
+    }
+    env.has_err = false;
+    unify_elab.ctx_restore(ctx, env, &mark);
+    unify_elab.cut_locals(ctx, 0usize);
+    for i in 0usize..fvars.len() { unify_elab.elab_ctx_push_local(ctx, names[i], fvars[i]); }
+    return out;
+}
+
+rec fn simp_once(ts: &mut TacState, ctx: &mut unify_elab.ElabCtx, env: &mut arena_ast.Env, src: &[u8], kind: u32) -> Result<(), vec.Vec<u8>> {
     if ts.goals.len() == 0usize {
         return no_goals_err();
     }
@@ -5998,10 +6778,16 @@ rec fn run_simpa(ts: &mut TacState, ctx: &mut unify_elab.ElabCtx, env: &mut aren
         match elab_in_goal(ctx, env, hyps.as_slice(), term, arena_ast.NONE_ID) {
             Result.Ok(x) => { e = x; }
             Result.Err(m) => {
-                // Some terms say what they prove only when they are asked for it
-                match elab_in_goal(ctx, env, hyps.as_slice(), term, start) {
+                // Some terms say what they prove only when they are asked for it: `fun e => h e.symm`
+                let simpler: u32 = ts.goals[0usize].target;
+                match elab_in_goal(ctx, env, hyps.as_slice(), term, simpler) {
                     Result.Ok(x) => { e = x; }
-                    Result.Err(_) => { return Result.Err(m); }
+                    Result.Err(_) => {
+                        match elab_in_goal(ctx, env, hyps.as_slice(), term, start) {
+                            Result.Ok(x) => { e = x; }
+                            Result.Err(_) => { return Result.Err(m); }
+                        }
+                    }
                 }
             }
         }
@@ -6012,7 +6798,7 @@ rec fn run_simpa(ts: &mut TacState, ctx: &mut unify_elab.ElabCtx, env: &mut aren
             Option.None => { return tac_assumption(ts, ctx, env); }
         }
     }
-    let Option.Some(ty0) = infer_ty_opt(env, e) else {
+    let Option.Some(ty0) = infer_ty_shown(env, e) else {
         return err_bytes(b"simpa: could not infer the type of the term");
     };
     let ty1: u32 = unify_elab.zonk_expr(ctx, env, ty0);
@@ -6217,8 +7003,8 @@ rec fn tac_by_cases(ts: &mut TacState, ctx: &mut unify_elab.ElabCtx, env: &mut a
     hn.push(fv_neg);
 
     let mut ng = vec.Vec::<Goal>.new();
-    ng.push(Goal.{ target: g.target, hyps: hp, hole_id: hid_p, hole_fvar: sfv_p, tag: bytes_util.clone_bytes(b"pos") });
-    ng.push(Goal.{ target: g.target, hyps: hn, hole_id: hid_n, hole_fvar: sfv_n, tag: bytes_util.clone_bytes(b"neg") });
+    ng.push(Goal.{ target: g.target, hyps: hp, hole_id: hid_p, hole_fvar: sfv_p, tag: joined_tag(g.tag.as_slice(), b"pos") });
+    ng.push(Goal.{ target: g.target, hyps: hn, hole_id: hid_n, hole_fvar: sfv_n, tag: joined_tag(g.tag.as_slice(), b"neg") });
     ts_replace_goal(ts, g.hole_id, tmpl, slots, ng);
     return Result.Ok(());
 }
@@ -6277,10 +7063,10 @@ fn rewrite_exact(env: &mut arena_ast.Env, ty: u32, a: u32, b: u32, pf: u32) -> O
 fn cases_on_scrut(env: &mut arena_ast.Env, h: u32, args: &[u32]) -> Option<u32> {
     let hnm: u32 = arena_ast.node(env, h).a;
     let hlast = arena_ast.name_last_str(env, hnm);
+    let mut ind_nm: u32 = env.names[hnm as usize].parent;
     if !bytes_util.bytes_eq(hlast.as_slice(), b"casesOn") {
-        return Option.None;
+        ind_nm = unify_elab.sparse_shape(env, hnm)?.ind;
     }
-    let ind_nm: u32 = env.names[hnm as usize].parent;
     let Option.Some(pdi) = olean_io.env_ensure_decl(env, ind_nm) else { return Option.None; };
     if env.decls[pdi as usize].kind != arena_ast.DK_IND {
         return Option.None;
@@ -6607,6 +7393,14 @@ rec fn meet_patterns(env: &mut arena_ast.Env, own: &[u32], p0: u32, vars: &[u32]
     let q: u32 = arena_ast.ex_consume_mdata(env, q0);
     let at: usize = pattern_var(vars, q);
     if at < vars.len() {
+        // A hypothesis about an earlier discriminant has the same type only if the patterns are the same
+        let q_ty0: u32 = hyp_type(env, q);
+        let q_ty: u32 = replace_fvars(env, q_ty0, vars, got.as_slice());
+        let p_ty: u32 = infer_ty_opt(env, p).unwrap_or(q_ty);
+        if p_ty != q_ty && mentions_any(env, q_ty0, vars) && !def_eq_safe(env, p_ty, q_ty) {
+            eqs.push((p, q));
+            return true;
+        }
         got[at] = p;
         return true;
     }
@@ -6632,6 +7426,20 @@ rec fn meet_patterns(env: &mut arena_ast.Env, own: &[u32], p0: u32, vars: &[u32]
     return true;
 }
 
+// `p = q`, or `HEq p q` if the types differ or `het` asks for it
+fn eq_or_heq(env: &mut arena_ast.Env, p: u32, q: u32, het: bool) -> u32 {
+    let ty: u32 = infer_ty_opt(env, p).unwrap_or(p);
+    let lv: u32 = infer_sort_lv_opt(env, ty).unwrap_or(env.l_one);
+    let q_ty: u32 = infer_ty_opt(env, q).unwrap_or(ty);
+    if het || (q_ty != ty && !def_eq_safe(env, ty, q_ty)) {
+        match mk_const1(env, b"HEq", lv) {
+            Option.Some(c) => { return mk_app4(env, c, ty, p, q_ty, q); }
+            Option.None => {}
+        }
+    }
+    return mk_eq_ty(env, lv, ty, p, q);
+}
+
 // `∀ vars, p1 = q1 → .. → False` for every earlier alternative that shares values with alternative `i`
 fn earlier_excluded(env: &mut arena_ast.Env, alts: &[MatchAlt], i: usize) -> vec.Vec<u32> {
     let mut out = vec.Vec::<u32>.new();
@@ -6653,9 +7461,7 @@ fn earlier_excluded(env: &mut arena_ast.Env, alts: &[MatchAlt], i: usize) -> vec
             r = r - 1usize;
             let (p, q0) = eqs[r];
             let q: u32 = replace_fvars(env, q0, vars.as_slice(), got.as_slice());
-            let ty: u32 = infer_ty_opt(env, p).unwrap_or(p);
-            let lv: u32 = infer_sort_lv_opt(env, ty).unwrap_or(env.l_one);
-            let eq: u32 = mk_eq_ty(env, lv, ty, p, q);
+            let eq: u32 = eq_or_heq(env, p, q, false);
             cur = arena_ast.ex_forall(env, nm, arena_ast.BI_DEFAULT, eq, cur);
         }
         let mut free = vec.Vec::<u32>.new();
@@ -6671,8 +7477,96 @@ fn earlier_excluded(env: &mut arena_ast.Env, alts: &[MatchAlt], i: usize) -> vec
     return out;
 }
 
+// Closes the goal `False` with the hypothesis `h : a = b` if `nots` say that this is wrong, or if it says that
+// two different literals are the same
+fn refute_eq(ts: &mut TacState, ctx: &mut unify_elab.ElabCtx, env: &mut arena_ast.Env, h: u32, nots: &[NotLit]) -> bool {
+    let ht: u32 = hyp_type(env, h);
+    let Option.Some((ety, a, b)) = as_eq(env, ht) else { return false; };
+    for k in 0usize..nots.len() {
+        if nots[k].y == a && def_eq_safe(env, nots[k].lit, b) {
+            let clash: u32 = mk_app1(env, nots[k].pf, h);
+            return close_by_false(ts, ctx, env, clash);
+        }
+    }
+    if !is_value_pattern(env, b) || arena_ast.ex_has_fvar(env, ht) {
+        return false;
+    }
+    // Two literals: by computation
+    let c_false: u32 = mk_false_ty(env);
+    let not_ty: u32 = arena_ast.ex_forall(env, 0u32, arena_ast.BI_DEFAULT, ht, c_false);
+    let c_dec: u32 = mk_const0(env, b"Decidable").unwrap_or(ety);
+    let want: u32 = mk_app1(env, c_dec, ht);
+    let Option.Some(inst0) = unify_elab.synth_typeclass(ctx, env, want) else { return false; };
+    let inst: u32 = unify_elab.zonk_expr(ctx, env, inst0);
+    let l_one: u32 = env.l_one;
+    let bool_ty: u32 = mk_bool_ty(env);
+    let no_nm: u32 = env.n_bool_false;
+    let none: [u32; 0] = [];
+    let no: u32 = arena_ast.ex_const(env, no_nm, &none);
+    let refl: u32 = mk_eq_refl(env, l_one, bool_ty, no);
+    let c: u32 = mk_const0(env, b"of_decide_eq_false").unwrap_or(ety);
+    let pf: u32 = mk_app3(env, c, ht, inst, refl);
+    if !check_pf_ty(env, pf, not_ty) {
+        return false;
+    }
+    let clash: u32 = mk_app1(env, pf, h);
+    return close_by_false(ts, ctx, env, clash);
+}
+
+// Whether `a` and `b` are different constructors, or have such arguments at one place
+rec fn ctors_clash(env: &mut arena_ast.Env, a: u32, b: u32) -> bool {
+    if a == b { return false; }
+    let Option.Some((ca, xs)) = ctor_parts(env, a) else { return false; };
+    let Option.Some((cb, ys)) = ctor_parts(env, b) else { return false; };
+    if ca != cb { return true; }
+    let Option.Some(cdi) = olean_io.env_ensure_decl(env, ca) else { return false; };
+    for i in (env.decls[cdi as usize].num_params as usize)..xs.len() {
+        if i < ys.len() && ctors_clash(env, xs[i], ys[i]) { return true; }
+    }
+    return false;
+}
+
+// `False` from `h : a = b` for such terms
+rec fn clash_proof(env: &mut arena_ast.Env, ty: u32, a: u32, b: u32, h: u32) -> Option<u32> {
+    let (ca, xs) = ctor_parts(env, a)?;
+    let (cb, ys) = ctor_parts(env, b)?;
+    if ca != cb { return refute_ctor_eq(env, ty, a, b, h); }
+    let cdi: u32 = olean_io.env_ensure_decl(env, ca)?;
+    let np: usize = env.decls[cdi as usize].num_params as usize;
+    for i in np..xs.len() {
+        if i >= ys.len() || !ctors_clash(env, xs[i], ys[i]) { continue; }
+        let x_ty: u32 = infer_ty_opt(env, xs[i])?;
+        let lv: u32 = infer_sort_lv_opt(env, x_ty)?;
+        let pred: u32 = mk_ctor_predicate(env, ty, ca, i - np, xs[i])?;
+        let pred_a: u32 = mk_app1(env, pred, a);
+        let pred_w: u32 = whnf_safe(env, pred_a);
+        if as_heq(env, pred_w).is_some() { return Option.None; }
+        let refl: u32 = mk_eq_refl(env, lv, x_ty, xs[i]);
+        let inner: u32 = transport_predicate(env, ty, a, b, h, pred, refl)?;
+        return clash_proof(env, x_ty, xs[i], ys[i], inner);
+    }
+    return Option.None;
+}
+
+// The same as `prove_excluded` for the usual case, without the tactics
+fn prove_clash(env: &mut arena_ast.Env, ty: u32) -> Option<u32> {
+    let (hs, _) = open_foralls(env, ty, 4096usize);
+    for i in 0usize..hs.len() {
+        let h_ty: u32 = hyp_type(env, hs[i]);
+        let Option.Some((a_ty, a, b)) = as_eq(env, h_ty) else { continue; };
+        if !ctors_clash(env, a, b) { continue; }
+        let at_h: u32 = clash_proof(env, a_ty, a, b, hs[i])?;
+        return Option.Some(wrap_lambdas_for_fvars(env, at_h, hs.as_slice()));
+    }
+    return Option.None;
+}
+
 // A proof of `∀ .., v1 = q1 → .. → False` when one of the equations cannot hold
 fn prove_excluded(ctx: &mut unify_elab.ElabCtx, env: &mut arena_ast.Env, ty: u32, locals: &[u32], nots: &[NotLit]) -> Option<u32> {
+    match prove_clash(env, ty) {
+        Option.Some(pf) => { return Option.Some(pf); }
+        Option.None => {}
+    }
     let snap = unify_elab.ctx_snapshot(ctx, env);
     let (mut ts, root) = ts_start(ctx, env, ty);
     ts.goals[0usize].hyps = lkernel.clone_u32_vec(locals);
@@ -6691,54 +7585,36 @@ fn prove_excluded(ctx: &mut unify_elab.ElabCtx, env: &mut arena_ast.Env, ty: u32
     }
     let mut closed: bool = false;
     for i in 0usize..eqs.len() {
-        let ht: u32 = hyp_type(env, eqs[i]);
-        let Option.Some((ety, a, b)) = as_eq(env, ht) else { continue; };
-        for k in 0usize..nots.len() {
-            if !closed && nots[k].y == a && def_eq_safe(env, nots[k].lit, b) {
-                let clash: u32 = mk_app1(env, nots[k].pf, eqs[i]);
-                closed = close_by_false(&mut ts, ctx, env, clash);
-            }
-        }
-        if !closed && is_value_pattern(env, b) && !arena_ast.ex_has_fvar(env, ht) {
-            // Two literals: by computation
-            let c_false: u32 = mk_false_ty(env);
-            let not_ty: u32 = arena_ast.ex_forall(env, 0u32, arena_ast.BI_DEFAULT, ht, c_false);
-            let c_dec: u32 = mk_const0(env, b"Decidable").unwrap_or(ety);
-            let want: u32 = mk_app1(env, c_dec, ht);
-            match unify_elab.synth_typeclass(ctx, env, want) {
-                Option.Some(inst0) => {
-                    let inst: u32 = unify_elab.zonk_expr(ctx, env, inst0);
-                    let l_one: u32 = env.l_one;
-                    let bool_ty: u32 = mk_bool_ty(env);
-                    let no_nm: u32 = env.n_bool_false;
-                    let none: [u32; 0] = [];
-                    let no: u32 = arena_ast.ex_const(env, no_nm, &none);
-                    let refl: u32 = mk_eq_refl(env, l_one, bool_ty, no);
-                    let c: u32 = mk_const0(env, b"of_decide_eq_false").unwrap_or(ety);
-                    let pf: u32 = mk_app3(env, c, ht, inst, refl);
-                    if check_pf_ty(env, pf, not_ty) {
-                        let clash: u32 = mk_app1(env, pf, eqs[i]);
-                        closed = close_by_false(&mut ts, ctx, env, clash);
-                    }
-                }
-                Option.None => {}
-            }
-        }
-        if closed {
-            break;
-        }
+        closed = closed || refute_eq(&mut ts, ctx, env, eqs[i], nots);
     }
     // Into the constructors
     let mut i: usize = 0usize;
     while !closed && i < eqs.len() {
         let before = ts_snapshot(&ts, ctx, env);
         let (r, more) = solve_eq_hyp(&mut ts, ctx, env, eqs[i]);
+        let mut parts: bool = false;
         if r == EQ_CLOSED {
             closed = true;
         } else if r == EQ_USED && more > 0usize {
+            let inside = ts_snapshot(&ts, ctx, env);
             closed = solve_eq_premises(&mut ts, ctx, env, more).is_ok() && ts.goals.len() == 0usize;
+            if !closed {
+                // Each part may be what `nots` refutes
+                ts_restore(&mut ts, ctx, env, inside);
+                parts = true;
+                for _ in 0usize..more {
+                    match tac_intro_one(&mut ts, ctx, env, b"h") {
+                        Result.Ok(fv) => {
+                            eqs.push(fv);
+                            closed = closed || refute_eq(&mut ts, ctx, env, fv, nots);
+                        }
+                        Result.Err(_) => {}
+                    }
+                    if closed { break; }
+                }
+            }
         }
-        if !closed {
+        if !closed && !parts {
             ts_restore(&mut ts, ctx, env, before);
         }
         i = i + 1usize;
@@ -6771,18 +7647,39 @@ fn follow_match(env: &mut arena_ast.Env, tree: &MatchTree, which: usize, vals: &
     let mut all = lkernel.clone_u32_vec(vals);
     all.extend_from_slice(marks.as_slice());
     let start: u32 = lkernel.inst_rev_at(env, tree.matches[which].term, all.as_slice(), 0u32);
+    let (pf, _) = follow_from(env, start, marks.as_slice(), nots)?;
+    return if pf == arena_ast.NONE_ID then Option.Some(pf) else Option.Some(replace_fvars(env, pf, marks.as_slice(), alt_vals.as_slice()));
+}
+
+// The proof, and the end: one of `marks` with its arguments
+rec fn follow_from(env: &mut arena_ast.Env, start: u32, marks: &[u32], nots: &[NotLit]) -> Option<(u32, u32)> {
     let start_ty: u32 = infer_ty_opt(env, start)?;
     let lv: u32 = infer_sort_lv_opt(env, start_ty)?;
+    if arena_ast.node(env, start).kind == arena_ast.EK_LAM {
+        // A `match` below binders: for every value of the variable, and so as functions
+        let (nm, dom, body) = (arena_ast.node(env, start).a, arena_ast.node(env, start).b, arena_ast.node(env, start).c);
+        let x: u32 = arena_ast.env_mk_fvar(env, nm, arena_ast.BI_DEFAULT, dom, arena_ast.NONE_ID);
+        let only: [u32; 1] = [x];
+        let at_x: u32 = lkernel.inst1(env, body, x);
+        let (pf0, end0) = follow_from(env, at_x, marks, nots)?;
+        let end: u32 = wrap_lambdas_for_fvars(env, end0, &only);
+        if pf0 == arena_ast.NONE_ID { return Option.Some((pf0, end)); }
+        let x_lv: u32 = infer_sort_lv_opt(env, dom)?;
+        let cod: u32 = infer_ty_opt(env, at_x)?;
+        let c_lv: u32 = infer_sort_lv_opt(env, cod)?;
+        let fam: u32 = wrap_lambdas_for_fvars(env, cod, &only);
+        let each: u32 = wrap_lambdas_for_fvars(env, pf0, &only);
+        let c: u32 = mk_const2(env, b"funext", x_lv, c_lv)?;
+        let f: u32 = mk_app4(env, c, dom, fam, start, end);
+        return Option.Some((mk_app1(env, f, each), end));
+    }
     let mut cur: u32 = start;
     let mut pf: u32 = arena_ast.NONE_ID;
     for _ in 0u32..256u32 {
         cur = whnf_core_safe(env, cur);
         let (h, args) = arena_ast.ex_get_app_args(env, cur);
-        if arena_ast.node(env, h).kind == arena_ast.EK_FVAR && unify_elab.u32_vec_contains(marks.as_slice(), h) {
-            if pf == arena_ast.NONE_ID {
-                return Option.Some(pf);
-            }
-            return Option.Some(replace_fvars(env, pf, marks.as_slice(), alt_vals.as_slice()));
+        if arena_ast.node(env, h).kind == arena_ast.EK_FVAR && unify_elab.u32_vec_contains(marks, h) {
+            return Option.Some((pf, cur));
         }
         if arena_ast.node(env, h).kind != arena_ast.EK_CONST {
             return Option.None;
@@ -6795,19 +7692,23 @@ fn follow_match(env: &mut arena_ast.Env, tree: &MatchTree, which: usize, vals: &
         let lvs = arena_ast.ex_get_levels(env, h);
         let inst: u32 = whnf_safe(env, args[2usize]);
         let (ih, iargs) = arena_ast.ex_get_app_args(env, inst);
-        if arena_ast.node(env, ih).kind == arena_ast.EK_CONST && iargs.len() == 2usize {
-            // Decided by computation
-            let yes: bool = name_eq_str(env, arena_ast.node(env, ih).a, b"Decidable.isTrue");
-            cur = mk_app1(env, if yes then args[3usize] else args[4usize], iargs[1usize]);
-            continue;
+        if arena_ast.node(env, ih).kind == arena_ast.EK_CONST && iargs.len() == 3usize {
+            // `Decidable.intro p answer proof`: decided by computation
+            let answer: u32 = whnf_safe(env, iargs[1usize]);
+            let ah: u32 = arena_ast.ex_get_app_fn(env, answer);
+            if arena_ast.node(env, ah).kind == arena_ast.EK_CONST && (arena_ast.node(env, ah).a == env.n_bool_true || arena_ast.node(env, ah).a == env.n_bool_false) {
+                let yes: bool = arena_ast.node(env, ah).a == env.n_bool_true;
+                cur = mk_app1(env, if yes then args[3usize] else args[4usize], iargs[2usize]);
+                continue;
+            }
         }
         let (_, a, b) = as_eq(env, args[1usize])?;
         let mut step: u32 = arena_ast.NONE_ID;
         for k in 0usize..nots.len() {
             if nots[k].y == a && def_eq_safe(env, nots[k].lit, b) {
                 let c: u32 = mk_const1(env, b"dite_eq_right", lvs[0usize])?;
-                let f: u32 = mk_app4(env, c, args[0usize], args[1usize], args[2usize], args[3usize]);
-                step = mk_app2(env, f, args[4usize], nots[k].pf);
+                let f: u32 = mk_app4(env, c, args[1usize], args[2usize], nots[k].pf, args[0usize]);
+                step = mk_app2(env, f, args[3usize], args[4usize]);
                 cur = mk_app1(env, args[4usize], nots[k].pf);
                 break;
             }
@@ -6819,6 +7720,34 @@ fn follow_match(env: &mut arena_ast.Env, tree: &MatchTree, which: usize, vals: &
         pf = if pf == arena_ast.NONE_ID then step else mk_eq_trans(env, lv, start_ty, start, from_e, cur, pf, step)?;
     }
     return Option.None;
+}
+
+fn by_contradiction(ctx: &mut unify_elab.ElabCtx, env: &mut arena_ast.Env, goal: u32, locals: &[u32]) -> Option<u32> {
+    let snap = unify_elab.ctx_snapshot(ctx, env);
+    let (mut ts, root) = ts_start(ctx, env, goal);
+    ts.goals[0usize].hyps = lkernel.clone_u32_vec(locals);
+    let mut out: Option<u32> = Option.None;
+    if tac_contradiction(&mut ts, ctx, env).is_ok() && ts.goals.len() == 0usize {
+        match materialize_hole(ctx, env, ts.holes.as_slice(), root) {
+            Result.Ok(pf) => { out = Option.Some(pf); }
+            Result.Err(_) => {}
+        }
+    }
+    unify_elab.ctx_restore(ctx, env, &snap);
+    return out;
+}
+
+// Whether a number among the patterns is too big for going down one by one: then all numbers are compared
+fn has_large_number(env: &mut arena_ast.Env, alts: &[MatchAlt]) -> bool {
+    for i in 0usize..alts.len() {
+        for k in 0usize..alts[i].pats.len() {
+            let p: u32 = arena_ast.ex_consume_mdata(env, alts[i].pats[k]);
+            if nat_literal(env, p).is_some() && is_value_pattern(env, p) {
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 // The proof of the goal for the discriminants `vals`, by cases on their variables until an alternative fits
@@ -6899,32 +7828,34 @@ rec fn match_tree_proof(ctx: &mut unify_elab.ElabCtx, env: &mut arena_ast.Env, t
         }
         return Option.Some(pf);
     }
-    if y == arena_ast.NONE_ID || arena_ast.node(env, y).kind != arena_ast.EK_FVAR {
+    if y == arena_ast.NONE_ID {
+        // No alternative is for these values: a hypothesis says that there are none
+        let here: u32 = goal_at(env, tree, vals);
+        return by_contradiction(ctx, env, here, locals.as_slice());
+    }
+    if arena_ast.node(env, y).kind != arena_ast.EK_FVAR {
         return Option.None;
     }
     let y_ty0: u32 = hyp_type(env, y);
     let y_ty: u32 = whnf_safe(env, y_ty0);
     let y_id: u32 = arena_ast.node(env, y).a;
     let only_y: [u32; 1] = [y];
-    for i in 0usize..locals.len() {
-        // A variable whose type depends on `y`
-        if hyp_mentions_any(env, locals[i], &only_y) {
-            return Option.None;
-        }
-    }
-    let here: u32 = goal_at(env, tree, vals);
+    // The variables whose types depend on `y` go into the motive
+    let none: [u32; 0] = [];
+    let deps = dependent_hyps(env, locals.as_slice(), &only_y, &none);
+    let plain_here: u32 = goal_at(env, tree, vals);
+    let here: u32 = wrap_foralls_for_fvars(env, plain_here, deps.as_slice());
     let motive: u32 = wrap_lambdas_for_fvars(env, here, &only_y);
-    if is_value_pattern(env, pat) {
+    if is_value_pattern(env, pat) || (nat_literal(env, pat).is_some() && has_large_number(env, tree.alts.as_slice())) {
         let y_lv: u32 = infer_sort_lv_opt(env, y_ty)?;
         let eq: u32 = mk_eq_ty(env, y_lv, y_ty, y, pat);
         let h_nm: u32 = arena_ast.name_str(env, 0u32, b"h");
         let h: u32 = arena_ast.env_mk_fvar(env, h_nm, arena_ast.BI_DEFAULT, eq, arena_ast.NONE_ID);
-        let mut at_lit = vec.Vec::<u32>.new();
-        for k in 0usize..vals.len() {
-            let v: u32 = subst_fvar(env, vals[k], y_id, pat);
-            at_lit.push(v);
-        }
-        let yes0: u32 = match_tree_proof(ctx, env, tree, at_lit.as_slice(), locals, nots)?;
+        let outer = lkernel.clone_u32_vec(locals.as_slice());
+        let (at_lit, copies) = at_value(env, vals, locals, y, pat, deps.as_slice());
+        let yes_sub: Option<u32> = match_tree_proof(ctx, env, tree, at_lit.as_slice(), locals, nots);
+        *locals = outer;
+        let yes0: u32 = wrap_lambdas_for_fvars(env, yes_sub?, copies.as_slice());
         let back: u32 = mk_eq_symm(env, y_lv, y_ty, y, pat, h)?;
         let c_rec: u32 = mk_const2(env, b"Eq.ndrec", tree.lv, y_lv)?;
         let f: u32 = mk_app4(env, c_rec, y_ty, pat, motive, yes0);
@@ -6938,12 +7869,14 @@ rec fn match_tree_proof(ctx: &mut unify_elab.ElabCtx, env: &mut arena_ast.Env, t
         let no0: Option<u32> = match_tree_proof(ctx, env, tree, vals, locals, nots);
         let _ = nots.pop();
         let only_n: [u32; 1] = [hn];
-        let no: u32 = wrap_lambdas_for_fvars(env, no0?, &only_n);
+        let no1: u32 = wrap_lambdas_for_fvars(env, no0?, deps.as_slice());
+        let no: u32 = wrap_lambdas_for_fvars(env, no1, &only_n);
         let c_dec: u32 = mk_const0(env, b"Classical.propDecidable")?;
         let inst: u32 = mk_app1(env, c_dec, eq);
         let c_by: u32 = mk_const1(env, b"Decidable.byCases", tree.lv)?;
         let g: u32 = mk_app3(env, c_by, eq, here, inst);
-        return Option.Some(mk_app2(env, g, yes, no));
+        let both: u32 = mk_app2(env, g, yes, no);
+        return Option.Some(arena_ast.ex_mk_apps(env, both, deps.as_slice()));
     }
     let (th, targs) = arena_ast.ex_get_app_args(env, y_ty);
     let di: usize = head_decl(env, y_ty)?;
@@ -6971,19 +7904,33 @@ rec fn match_tree_proof(ctx: &mut unify_elab.ElabCtx, env: &mut arena_ast.Env, t
         let c_ty: u32 = infer_ty_opt(env, c1)?;
         let (fields, _) = open_foralls(env, c_ty, nf);
         let val: u32 = arena_ast.ex_mk_apps(env, c1, fields.as_slice());
-        let mut at_ctor = vec.Vec::<u32>.new();
-        for k in 0usize..vals.len() {
-            let v: u32 = subst_fvar(env, vals[k], y_id, val);
-            at_ctor.push(v);
-        }
-        let n_locals: usize = locals.len();
+        let outer = lkernel.clone_u32_vec(locals.as_slice());
         locals.extend_from_slice(fields.as_slice());
+        let (at_ctor, copies) = at_value(env, vals, locals, y, val, deps.as_slice());
         let sub: Option<u32> = match_tree_proof(ctx, env, tree, at_ctor.as_slice(), locals, nots);
-        locals.truncate(n_locals);
-        let minor: u32 = wrap_lambdas_for_fvars(env, sub?, fields.as_slice());
+        *locals = outer;
+        let inner: u32 = wrap_lambdas_for_fvars(env, sub?, copies.as_slice());
+        let minor: u32 = wrap_lambdas_for_fvars(env, inner, fields.as_slice());
         out = mk_app1(env, out, minor);
     }
-    return Option.Some(out);
+    return Option.Some(arena_ast.ex_mk_apps(env, out, deps.as_slice()));
+}
+
+// `vals` where the variable `y` is `value`, with new variables for `deps`, whose types depend on `y`
+fn at_value(env: &mut arena_ast.Env, vals: &[u32], locals: &mut vec.Vec<u32>, y: u32, value: u32, deps: &[u32]) -> (vec.Vec<u32>, vec.Vec<u32>) {
+    let mut olds = vec.Vec::<u32>.new();
+    let mut news = vec.Vec::<u32>.new();
+    olds.push(y);
+    news.push(value);
+    let copies = copy_hyps(env, deps, &mut olds, &mut news);
+    let mut out = vec.Vec::<u32>.new();
+    for k in 0usize..vals.len() {
+        out.push(replace_fvars(env, vals[k], olds.as_slice(), news.as_slice()));
+    }
+    let mut kept = hyps_without(locals.as_slice(), deps);
+    kept.extend_from_slice(copies.as_slice());
+    *locals = kept;
+    return (out, copies);
 }
 
 // The `match` number `which` for the discriminants `vals`
@@ -7007,7 +7954,8 @@ fn goal_at(env: &mut arena_ast.Env, tree: &MatchTree, vals: &[u32]) -> u32 {
 
 // The matches in `e` with the function `h_nm` and the discriminants `ds`, the outermost ones. As Lean
 // does, all of them take the alternative of a goal of `split`, not only the one it was called for.
-rec fn matches_like(env: &mut arena_ast.Env, e: u32, h_nm: u32, params: &[u32], ds: &[u32], n: usize, seen: &mut vec.Vec<u32>, out: &mut vec.Vec<u32>) {
+// One below binders, whose types are `under`, is given as the function of them that it is.
+rec fn matches_like(env: &mut arena_ast.Env, e: u32, h_nm: u32, params: &[u32], ds: &[u32], n: usize, under: &mut vec.Vec<u32>, seen: &mut vec.Vec<u32>, out: &mut vec.Vec<FoundMatch>) {
     let kind: u32 = arena_ast.node(env, e).kind;
     if kind == arena_ast.EK_CONST || kind == arena_ast.EK_FVAR || kind == arena_ast.EK_BVAR || kind == arena_ast.EK_SORT || kind == arena_ast.EK_LIT_NAT
         || kind == arena_ast.EK_LIT_STR || unify_elab.u32_vec_contains(seen.as_slice(), e) {
@@ -7016,21 +7964,73 @@ rec fn matches_like(env: &mut arena_ast.Env, e: u32, h_nm: u32, params: &[u32], 
     seen.push(e);
     if kind == arena_ast.EK_APP {
         let (h, args) = arena_ast.ex_get_app_args(env, e);
-        if args.len() == n && arena_ast.node(env, h).kind == arena_ast.EK_CONST && arena_ast.node(env, h).a == h_nm && arena_ast.ex_loose_bvar_range(env, e) == 0u32 {
+        if args.len() == n && arena_ast.node(env, h).kind == arena_ast.EK_CONST && arena_ast.node(env, h).a == h_nm {
             let mut same: bool = true;
             for i in 0usize..params.len() { same = same && args[i] == params[i]; }
             for i in 0usize..ds.len() { same = same && args[params.len() + 1usize + i] == ds[i]; }
-            if same {
-                out.push(e);
-                return;
+            match if same then as_function_of(env, e, under.as_slice()) else Option.None {
+                Option.Some(m) => {
+                    out.push(m);
+                    return;
+                }
+                Option.None => {}
             }
         }
     }
     let nd: arena_ast.ExprNode = *arena_ast.node(env, e);
-    if kind == arena_ast.EK_APP || kind == arena_ast.EK_MDATA { matches_like(env, nd.a, h_nm, params, ds, n, seen, out); }
-    if kind != arena_ast.EK_PROJ && kind != arena_ast.EK_MDATA { matches_like(env, nd.b, h_nm, params, ds, n, seen, out); }
-    if kind != arena_ast.EK_APP && kind != arena_ast.EK_MDATA { matches_like(env, nd.c, h_nm, params, ds, n, seen, out); }
-    if kind == arena_ast.EK_LET { matches_like(env, nd.d, h_nm, params, ds, n, seen, out); }
+    if kind == arena_ast.EK_APP || kind == arena_ast.EK_MDATA { matches_like(env, nd.a, h_nm, params, ds, n, under, seen, out); }
+    if kind != arena_ast.EK_PROJ && kind != arena_ast.EK_MDATA { matches_like(env, nd.b, h_nm, params, ds, n, under, seen, out); }
+    let binds: bool = kind == arena_ast.EK_LAM || kind == arena_ast.EK_FORALL;
+    if binds { under.push(nd.b); }
+    if kind != arena_ast.EK_APP && kind != arena_ast.EK_MDATA { matches_like(env, nd.c, h_nm, params, ds, n, under, seen, out); }
+    if kind == arena_ast.EK_LET {
+        // The value is not known in a function of the variable. Whether something needs it shows at the end, when the
+        // type of the whole is asked for.
+        under.push(nd.b);
+        matches_like(env, nd.d, h_nm, params, ds, n, under, seen, out);
+    }
+    if binds || kind == arena_ast.EK_LET { let _ = under.pop(); }
+}
+
+// A `match` in the goal of `split`
+struct FoundMatch {
+    // As it stands there
+    e: u32,
+    // A function of `binders` variables around it; `e` itself if it needs none
+    closed: u32,
+    binders: u32,
+}
+
+fn as_function_of(env: &mut arena_ast.Env, e: u32, under: &[u32]) -> Option<FoundMatch> {
+    let mut closed: u32 = e;
+    let mut n: usize = 0usize;
+    let nm: u32 = arena_ast.name_str(env, 0u32, b"x");
+    while arena_ast.ex_loose_bvar_range(env, closed) > 0u32 {
+        if n == under.len() || under[under.len() - 1usize - n] == arena_ast.NONE_ID { return Option.None; }
+        closed = arena_ast.ex_lam(env, nm, arena_ast.BI_DEFAULT, under[under.len() - 1usize - n], closed);
+        n = n + 1usize;
+    }
+    return Option.Some(FoundMatch.{ e: e, closed: closed, binders: n as% u32 });
+}
+
+// `f` for the variables of the binders around the place
+fn at_binders(env: &mut arena_ast.Env, f: u32, binders: u32) -> u32 {
+    let mut out: u32 = f;
+    let mut i: u32 = binders;
+    while i > 0u32 {
+        i = i - 1u32;
+        let v: u32 = arena_ast.ex_bvar(env, i);
+        out = mk_app1(env, out, v);
+    }
+    return out;
+}
+
+// `fun x.. => b` with the binders of `f`, a function of as many variables
+rec fn under_binders_of(env: &mut arena_ast.Env, f: u32, binders: u32, b: u32) -> u32 {
+    if binders == 0u32 { return b; }
+    let (nm, ty, rest) = (arena_ast.node(env, f).a, arena_ast.node(env, f).b, arena_ast.node(env, f).c);
+    let inner: u32 = under_binders_of(env, rest, binders - 1u32, b);
+    return arena_ast.ex_lam(env, nm, arena_ast.BI_DEFAULT, ty, inner);
 }
 
 // What the type of `f.match_1` says: its alternatives, with variables for all that they bind
@@ -7139,6 +8139,13 @@ fn split_matcher(ts: &mut TacState, ctx: &mut unify_elab.ElabCtx, env: &mut aren
         // The parameters of the `match` stay as they are
         let one: [u32; 1] = [ds[k]];
         plain = plain && !mentions_any(env, with_params, &one);
+        if plain && k > 0usize {
+            // A hypothesis about an earlier discriminant that is no variable has another type
+            let d_ty0: u32 = hyp_type(env, ds[k]);
+            let d_ty: u32 = replace_fvars(env, d_ty0, var_ds.as_slice(), var_xs.as_slice());
+            let x_ty: u32 = hyp_type(env, xs[k]);
+            plain = def_eq_safe(env, d_ty, x_ty);
+        }
         is_var.push(plain);
         if plain {
             var_ds.push(ds[k]);
@@ -7148,28 +8155,46 @@ fn split_matcher(ts: &mut TacState, ctx: &mut unify_elab.ElabCtx, env: &mut aren
     let none: [u32; 0] = [];
     let moved = if var_ds.len() == 0usize then vec.Vec::<u32>.new() else dependent_hyps(env, g.hyps.as_slice(), var_ds.as_slice(), &none);
     // goal := fun xs ms => (ds = xs) → ∀ moved, target[ms]
-    let mut found = vec.Vec::<u32>.new();
-    found.push(e);
+    let mut found = vec.Vec::<FoundMatch>.new();
+    // One that speaks about binders around it is found again below, with them
+    if arena_ast.ex_loose_bvar_range(env, e) == 0u32 { found.push(FoundMatch.{ e: e, closed: e, binders: 0u32 }); }
     let mut seen = vec.Vec::<u32>.new();
+    let mut under = vec.Vec::<u32>.new();
     let e_nm: u32 = arena_ast.node(env, e_h).a;
-    matches_like(env, target, e_nm, &args.as_slice()[0usize..np], ds.as_slice(), args.len(), &mut seen, &mut found);
+    matches_like(env, target, e_nm, &args.as_slice()[0usize..np], ds.as_slice(), args.len(), &mut under, &mut seen, &mut found);
+    if found.len() == 0usize {
+        return Result.Err(msg_two_terms(env, b"split: the match speaks about the value of a `let` around it: ", e, b" in ", target));
+    }
     let m_nm: u32 = arena_ast.name_str(env, 0u32, b"m");
     let mut at_m: u32 = target;
     let mut ms = vec.Vec::<u32>.new();
-    let mut es = vec.Vec::<u32>.new();
+    let mut es = vec.Vec::<FoundMatch>.new();
     for i in 0usize..found.len() {
+        let one = FoundMatch.{ e: found[i].e, closed: found[i].closed, binders: found[i].binders };
+        if one.binders > 0u32 {
+            let Option.Some(f_ty) = infer_ty_opt(env, one.closed) else { continue; };
+            let f_fv: u32 = arena_ast.env_mk_fvar(env, m_nm, arena_ast.BI_DEFAULT, f_ty, arena_ast.NONE_ID);
+            let there: u32 = at_binders(env, f_fv, one.binders);
+            let now: u32 = replace_term(env, at_m, one.e, there);
+            if now != at_m {
+                at_m = now;
+                ms.push(f_fv);
+                es.push(one);
+            }
+            continue;
+        }
         let mut hits: u32 = 0u32;
-        let holed: u32 = abstract_expr_at(env, at_m, found[i], 0u32, true, &mut hits, false);
+        let holed: u32 = abstract_expr_at(env, at_m, found[i].e, 0u32, true, &mut hits, false);
         if hits == 0u32 {
             if i == 0usize { return err_bytes(b"split: the match does not occur in the goal"); }
             // It was in an alternative of one before it
             continue;
         }
-        let Option.Some(m_ty) = infer_ty_opt(env, found[i]) else { return err_bytes(b"split: the match has no type"); };
+        let Option.Some(m_ty) = infer_ty_opt(env, found[i].e) else { return err_bytes(b"split: the match has no type"); };
         let m_fv: u32 = arena_ast.env_mk_fvar(env, m_nm, arena_ast.BI_DEFAULT, m_ty, arena_ast.NONE_ID);
         at_m = lkernel.inst1(env, holed, m_fv);
         ms.push(m_fv);
-        es.push(found[i]);
+        es.push(one);
     }
     let mut body: u32 = wrap_foralls_for_fvars(env, at_m, moved.as_slice());
     body = replace_fvars(env, body, var_ds.as_slice(), var_xs.as_slice());
@@ -7177,17 +8202,27 @@ fn split_matcher(ts: &mut TacState, ctx: &mut unify_elab.ElabCtx, env: &mut aren
     let mut eq_nms = vec.Vec::<u32>.new();
     let mut eq_tys = vec.Vec::<u32>.new();
     let mut refls = vec.Vec::<u32>.new();
+    let mut het = vec.Vec::<bool>.new();
+    for _ in 0usize..nd { het.push(false); }
     for k in 0usize..nd {
         if is_var[k] {
             continue;
         }
         let Option.Some(dt) = infer_ty_opt(env, ds[k]) else { return err_bytes(b"split: a discriminant has no type"); };
         let Option.Some(dlv) = infer_sort_lv_opt(env, dt) else { return err_bytes(b"split: a discriminant has no sort"); };
-        let eq: u32 = mk_eq_ty(env, dlv, dt, ds[k], xs[k]);
+        let x_ty: u32 = hyp_type(env, xs[k]);
+        het[k] = !def_eq_safe(env, dt, x_ty);
+        // A discriminant may speak about one that is a variable, as in `match q, f q with`
+        let d_at_xs: u32 = replace_fvars(env, ds[k], var_ds.as_slice(), var_xs.as_slice());
+        let eq: u32 = eq_or_heq(env, d_at_xs, xs[k], het[k]);
         eq_nms.push(heq_nm);
         eq_tys.push(eq);
-        let r: u32 = mk_eq_refl(env, dlv, dt, ds[k]);
-        refls.push(r);
+        if het[k] {
+            let Option.Some(c_refl) = mk_const1(env, b"HEq.refl", dlv) else { return err_bytes(b"split: missing HEq.refl"); };
+            refls.push(mk_app2(env, c_refl, dt, ds[k]));
+        } else {
+            refls.push(mk_eq_refl(env, dlv, dt, ds[k]));
+        }
     }
     let mut k: usize = eq_tys.len();
     while k > 0usize {
@@ -7203,14 +8238,23 @@ fn split_matcher(ts: &mut TacState, ctx: &mut unify_elab.ElabCtx, env: &mut aren
     let mut matches = vec.Vec::<MatchTerm>.new();
     let mut alts_of = vec.Vec::<vec.Vec<u32>>.new();
     for w in 0usize..es.len() {
-        let (wh, wargs) = arena_ast.ex_get_app_args(env, es[w]);
+        let (wh, wargs) = arena_ast.ex_get_app_args(env, es[w].e);
         let motive_e: u32 = replace_fvars(env, wargs[np], var_ds.as_slice(), var_xs.as_slice());
         let t0: u32 = arena_ast.ex_mk_apps(env, wh, &wargs.as_slice()[0usize..np]);
         let t1: u32 = mk_app1(env, t0, motive_e);
         let t2: u32 = arena_ast.ex_mk_apps(env, t1, xs.as_slice());
-        let t3: u32 = arena_ast.ex_mk_apps(env, t2, alt_fvs.as_slice());
+        let mut t3: u32 = t2;
+        for i in 0usize..alt_fvs.len() {
+            let alt_here: u32 = at_binders(env, alt_fvs[i], es[w].binders);
+            t3 = mk_app1(env, t3, alt_here);
+        }
+        let bound: u32 = replace_fvars(env, es[w].closed, var_ds.as_slice(), var_xs.as_slice());
+        t3 = under_binders_of(env, bound, es[w].binders, t3);
         let term_abs: u32 = lkernel.abstract_fvars_at(env, t3, term_vars.as_slice(), 0u32);
-        let alt_vals = lkernel.clone_u32_vec(&wargs.as_slice()[(np + 1usize + nd)..wargs.len()]);
+        let mut alt_vals = vec.Vec::<u32>.new();
+        for i in (np + 1usize + nd)..wargs.len() {
+            alt_vals.push(under_binders_of(env, es[w].closed, es[w].binders, wargs[i]));
+        }
         let mut alts_x = vec.Vec::<u32>.new();
         for i in 0usize..alt_vals.len() {
             let a: u32 = replace_fvars(env, alt_vals[i], var_ds.as_slice(), var_xs.as_slice());
@@ -7219,7 +8263,7 @@ fn split_matcher(ts: &mut TacState, ctx: &mut unify_elab.ElabCtx, env: &mut aren
         matches.push(MatchTerm.{ term: term_abs, alt_vals: alts_x });
         alts_of.push(alt_vals);
     }
-    let mut tree = MatchTree.{ alts: vec.Vec::<MatchAlt>.new(), subs: vec.Vec::<u32>.new(), goal: goal_abs, matches: matches, xs: lkernel.clone_u32_vec(xs.as_slice()), lv: goal_lv, fuel: 4096u32, by_computing: 0u32 };
+    let mut tree = MatchTree.{ alts: vec.Vec::<MatchAlt>.new(), subs: vec.Vec::<u32>.new(), goal: goal_abs, matches: matches, xs: lkernel.clone_u32_vec(xs.as_slice()), lv: goal_lv, fuel: 200000u32, by_computing: 0u32 };
     // Before anything is built on it: is the goal still a goal with variables for the discriminants?
     let general: u32 = goal_at(env, &tree, xs.as_slice());
     if infer_ty_full_opt(env, general).is_none() {
@@ -7237,11 +8281,17 @@ fn split_matcher(ts: &mut TacState, ctx: &mut unify_elab.ElabCtx, env: &mut aren
         let mut same = lkernel.clone_u32_vec(vars.as_slice());
         let mut gone = vec.Vec::<u32>.new();
         let mut to_subst = vec.Vec::<(u32, u32, u32)>.new();
+        let mut replaced = vec.Vec::<u32>.new();
         for k2 in 0usize..nd {
             let p: u32 = arena_ast.ex_consume_mdata(env, alts[i].pats[k2]);
             let at: usize = pattern_var(vars.as_slice(), p);
-            if is_var[k2] && at < vars.len() && same[at] == vars[at] {
+            if !is_var[k2] {
+                continue;
+            }
+            if at < vars.len() && same[at] == vars[at] && !hyp_mentions_any(env, ds[k2], replaced.as_slice()) {
                 same[at] = ds[k2];
+            } else {
+                replaced.push(ds[k2]);
             }
         }
         for k2 in 0usize..nd {
@@ -7288,22 +8338,22 @@ fn split_matcher(ts: &mut TacState, ctx: &mut unify_elab.ElabCtx, env: &mut aren
                 continue;
             }
             let p: u32 = replace_fvars(env, alts[i].pats[k2], vars.as_slice(), same.as_slice());
-            let Option.Some(dt) = infer_ty_opt(env, ds[k2]) else { return err_bytes(b"split: a discriminant has no type"); };
-            let Option.Some(dlv) = infer_sort_lv_opt(env, dt) else { return err_bytes(b"split: a discriminant has no sort"); };
             let d2: u32 = replace_fvars(env, ds[k2], olds.as_slice(), news.as_slice());
-            let eq: u32 = mk_eq_ty(env, dlv, dt, d2, p);
+            let eq: u32 = eq_or_heq(env, d2, p, het[k2]);
             let fv: u32 = arena_ast.env_mk_fvar(env, heq_nm, arena_ast.BI_DEFAULT, eq, arena_ast.NONE_ID);
             binders.push(fv);
             hyps_new.push(fv);
-            if unify_elab.u32_vec_contains(hyps_new.as_slice(), p) {
+            if !het[k2] && unify_elab.u32_vec_contains(hyps_new.as_slice(), p) {
                 // The pattern is a variable: it is the discriminant itself
                 to_subst.push((fv, p, d2));
             }
         }
         let changed = if gone.len() == 0usize then vec.Vec::<u32>.new() else dependent_hyps(env, moved.as_slice(), gone.as_slice(), &none);
         let mut opens = vec.Vec::<u32>.new();
+        let mut at_alt: u32 = at_m;
         for w in 0usize..alts_of.len() {
             let mut alt: u32 = alts_of[w][i];
+            for _ in 0u32..es[w].binders { alt = arena_ast.node(env, alt).c; }
             if alts[i].unit {
                 let Option.Some(c_unit) = mk_const0(env, b"Unit.unit") else { return err_bytes(b"split: missing Unit.unit"); };
                 alt = mk_app1(env, alt, c_unit);
@@ -7312,12 +8362,28 @@ fn split_matcher(ts: &mut TacState, ctx: &mut unify_elab.ElabCtx, env: &mut aren
             }
             let alt_open: u32 = beta_all(env, alt);
             opens.push(alt_open);
+            if es[w].binders > 0u32 {
+                let there: u32 = at_binders(env, ms[w], es[w].binders);
+                at_alt = replace_term(env, at_alt, there, alt_open);
+            }
         }
-        let opened: u32 = replace_fvars(env, at_m, ms.as_slice(), opens.as_slice());
+        let opened: u32 = replace_fvars(env, at_alt, ms.as_slice(), opens.as_slice());
         let copies = copy_hyps(env, changed.as_slice(), &mut olds, &mut news);
         let new_target: u32 = replace_fvars(env, opened, olds.as_slice(), news.as_slice());
         let mut hyps = hyps_without(g.hyps.as_slice(), gone.as_slice());
         hyps = hyps_without(hyps.as_slice(), changed.as_slice());
+        // Lean leaves a variable for each discriminant behind, which `rename_i` counts
+        let mut left = vec.Vec::<u32>.new();
+        let mut left_vals = vec.Vec::<u32>.new();
+        for k2 in 0usize..nd {
+            let d2: u32 = replace_fvars(env, ds[k2], olds.as_slice(), news.as_slice());
+            let x_ty: u32 = hyp_type(env, xs[k2]);
+            let d_ty: u32 = replace_fvars(env, x_ty, &xs.as_slice()[0usize..k2], left.as_slice());
+            let fv: u32 = arena_ast.env_mk_fvar(env, x_nm, arena_ast.BI_DEFAULT, d_ty, arena_ast.NONE_ID);
+            left.push(fv);
+            left_vals.push(d2);
+        }
+        hyps.extend_from_slice(left.as_slice());
         hyps.extend_from_slice(hyps_new.as_slice());
         hyps.extend_from_slice(copies.as_slice());
         for k2 in 0usize..moved.len() {
@@ -7337,8 +8403,17 @@ fn split_matcher(ts: &mut TacState, ctx: &mut unify_elab.ElabCtx, env: &mut aren
         let mut tag = bytes_util.clone_bytes(b"h_");
         tag.extend_from_slice(bignat.bn_to_dec(&bignat.bn_from_u64((i + 1usize) as u64)).as_slice());
         let (hid, sfv) = ts_new_hole(ts, ctx, env, new_target, tag.as_slice());
+        let (in_id, in_fv) = ts_new_hole(ts, ctx, env, new_target, tag.as_slice());
+        let mut inner = vec.Vec::<SubSlot>.new();
+        inner.push(plain_slot(in_id, in_fv, left));
+        ts.holes[hid] = HoleDef.{
+            kind: HOLE_TMPL,
+            exact_expr: arena_ast.NONE_ID,
+            tmpl: arena_ast.ex_mk_apps(env, in_fv, left_vals.as_slice()),
+            slots: inner,
+        };
         slots.push(plain_slot(hid, sfv, binders));
-        goals.push(Goal.{ target: new_target, hyps: hyps, hole_id: hid, hole_fvar: sfv, tag: tag });
+        goals.push(Goal.{ target: new_target, hyps: hyps, hole_id: in_id, hole_fvar: in_fv, tag: tag });
         later.push(to_subst);
     }
     tree.alts = alts;
@@ -7364,7 +8439,15 @@ fn split_matcher(ts: &mut TacState, ctx: &mut unify_elab.ElabCtx, env: &mut aren
         if r == 0u32 { tmpl = t; } else { whole = t; }
     }
     if !check_pf_ty(env, whole, target) {
-        return Result.Err(msg_two_terms(env, b"split: the kernel rejects the proof by cases on ", e, b" in ", target));
+        let mut m = msg_two_terms(env, b"split: the kernel rejects the proof by cases on ", e, b" in ", target);
+        match infer_ty_full(env, whole) {
+            Result.Ok(_) => {}
+            Result.Err(why) => {
+                m.extend_from_slice(b"\nThe kernel says: ");
+                m.extend_from_slice(why.as_slice());
+            }
+        }
+        return Result.Err(m);
     }
     ts_replace_goal(ts, g.hole_id, tmpl, slots, goals);
     // A discriminant that meets a plain variable in the pattern takes its place
@@ -7385,8 +8468,39 @@ fn split_matcher(ts: &mut TacState, ctx: &mut unify_elab.ElabCtx, env: &mut aren
     return Result.Ok(());
 }
 
-// The `if` with the condition `cond`, wherever it is in `e`
-rec fn find_if_on(env: &mut arena_ast.Env, e: u32, cond: u32, seen: &mut vec.Vec<u32>) -> Option<u32> {
+// Whether one of the hypotheses, the newest first, proves or refutes `cond`, and the proof of that
+fn decided_by(ctx: &mut unify_elab.ElabCtx, env: &mut arena_ast.Env, hyps: &[u32], cond: u32) -> Option<(bool, u32)> {
+    let not_c: u32 = mk_const0(env, b"Not")?;
+    let neg: u32 = mk_app1(env, not_c, cond);
+    let (ch, cargs) = arena_ast.ex_get_app_args(env, cond);
+    let is_not: bool = cargs.len() == 1usize && ch == not_c;
+    for back in 0usize..hyps.len() {
+        let h: u32 = hyps[hyps.len() - 1usize - back];
+        if has_value(env, h) {
+            continue;
+        }
+        let ty0: u32 = hyp_type(env, h);
+        let ty1: u32 = unify_elab.zonk_expr(ctx, env, ty0);
+        let ty: u32 = arena_ast.ex_consume_mdata(env, ty1);
+        if ty == cond || (same_head(env, ty, cond) && is_def_eq_reducible(env, ty, cond, 0u32)) {
+            return Option.Some((true, h));
+        }
+        let head: u32 = arena_ast.ex_get_app_fn(env, ty);
+        let negative: bool = arena_ast.node(env, head).kind == arena_ast.EK_CONST
+            && (name_eq_str(env, arena_ast.node(env, head).a, b"Not") || name_eq_str(env, arena_ast.node(env, head).a, b"Ne"));
+        if negative && is_def_eq_reducible(env, ty, neg, 0u32) {
+            return Option.Some((false, h));
+        }
+        if is_not && same_head(env, ty, cargs[0usize]) && is_def_eq_reducible(env, ty, cargs[0usize], 0u32) {
+            let intro: u32 = mk_const0(env, b"not_not_intro")?;
+            return Option.Some((false, mk_app2(env, intro, cargs[0usize], h)));
+        }
+    }
+    return Option.None;
+}
+
+// An `if` in `e` that the hypotheses decide, whether its condition holds, and the proof of that
+rec fn find_decided_if(ctx: &mut unify_elab.ElabCtx, env: &mut arena_ast.Env, hyps: &[u32], e: u32, seen: &mut vec.Vec<u32>) -> Option<(u32, bool, u32)> {
     let k: u32 = arena_ast.node(env, e).kind;
     let a: u32 = arena_ast.node(env, e).a;
     let b: u32 = arena_ast.node(env, e).b;
@@ -7400,34 +8514,76 @@ rec fn find_if_on(env: &mut arena_ast.Env, e: u32, cond: u32, seen: &mut vec.Vec
     seen.push(e);
     if k == arena_ast.EK_APP {
         let (h, args) = arena_ast.ex_get_app_args(env, e);
-        if args.len() == 5usize && args[1usize] == cond && arena_ast.ex_loose_bvar_range(env, e) == 0u32 && arena_ast.node(env, h).kind == arena_ast.EK_CONST
+        if args.len() == 5usize && arena_ast.ex_loose_bvar_range(env, e) == 0u32 && arena_ast.node(env, h).kind == arena_ast.EK_CONST
             && (name_eq_str(env, arena_ast.node(env, h).a, b"ite") || name_eq_str(env, arena_ast.node(env, h).a, b"dite")) {
-            return Option.Some(e);
+            match decided_by(ctx, env, hyps, args[1usize]) {
+                Option.Some((is_pos, pf)) => { return Option.Some((e, is_pos, pf)); }
+                Option.None => {}
+            }
         }
     }
     let first: u32 = if k == arena_ast.EK_PROJ then c else if k == arena_ast.EK_APP || k == arena_ast.EK_MDATA then a else b;
-    let r: Option<u32> = find_if_on(env, first, cond, seen);
+    let r = find_decided_if(ctx, env, hyps, first, seen);
     if r.is_some() || k == arena_ast.EK_PROJ || k == arena_ast.EK_MDATA {
         return r;
     }
-    return find_if_on(env, if k == arena_ast.EK_APP then b else c, cond, seen);
+    return find_decided_if(ctx, env, hyps, if k == arena_ast.EK_APP then b else c, seen);
 }
 
-// Every `if` on the condition `cond` in the first goal, or in its hypothesis `at`, now that `h` proves
-// or refutes it
-fn settle_ifs(ts: &mut TacState, ctx: &mut unify_elab.ElabCtx, env: &mut arena_ast.Env, at: Option<u32>, cond: u32, is_pos: bool, h: u32) -> Result<(), vec.Vec<u8>> {
+// `e` where every `if` has the instance that its condition gets as it is written now
+rec fn fresh_instances(ctx: &mut unify_elab.ElabCtx, env: &mut arena_ast.Env, e: u32) -> u32 {
+    let kind: u32 = arena_ast.node(env, e).kind;
+    let (na, nb, nc) = (arena_ast.node(env, e).a, arena_ast.node(env, e).b, arena_ast.node(env, e).c);
+    if kind == arena_ast.EK_LAM || kind == arena_ast.EK_FORALL {
+        let bi: u32 = arena_ast.node(env, e).binder_info;
+        let t: u32 = fresh_instances(ctx, env, nb);
+        let c: u32 = fresh_instances(ctx, env, nc);
+        if t == nb && c == nc { return e; }
+        return if kind == arena_ast.EK_LAM then arena_ast.ex_lam(env, na, bi, t, c) else arena_ast.ex_forall(env, na, bi, t, c);
+    }
+    if kind != arena_ast.EK_APP { return e; }
+    let (h, args) = arena_ast.ex_get_app_args(env, e);
+    let mut out = vec.Vec::<u32>.new();
+    for i in 0usize..args.len() { out.push(fresh_instances(ctx, env, args[i])); }
+    let is_if: bool = arena_ast.node(env, h).kind == arena_ast.EK_CONST && args.len() >= 5usize
+        && (name_eq_str(env, arena_ast.node(env, h).a, b"ite") || name_eq_str(env, arena_ast.node(env, h).a, b"dite"));
+    if is_if && arena_ast.ex_loose_bvar_range(env, args[1usize]) == 0u32 && arena_ast.ex_loose_bvar_range(env, args[2usize]) == 0u32 {
+        let snap = unify_elab.ctx_snapshot(ctx, env);
+        match unify_elab.synth_decidable(ctx, env, args[1usize]) {
+            Option.Some(i0) => {
+                let inst: u32 = unify_elab.zonk_expr(ctx, env, i0);
+                if inst != args[2usize] && def_eq_safe(env, inst, args[2usize]) { out[2usize] = inst; }
+            }
+            Option.None => {}
+        }
+        unify_elab.ctx_restore(ctx, env, &snap);
+    }
+    return arena_ast.ex_mk_apps(env, h, out.as_slice());
+}
+
+// Every `if` in the first goal, or in its hypothesis `at`, that a hypothesis decides, as Lean does it after a split:
+// the new hypothesis settles the `if` that was split, and older ones those that came to light
+fn settle_ifs(ts: &mut TacState, ctx: &mut unify_elab.ElabCtx, env: &mut arena_ast.Env, at: Option<u32>) -> Result<(), vec.Vec<u8>> {
     let mut place: Option<u32> = at;
     for _ in 0u32..64u32 {
         let ty: u32 = place_type(ts, ctx, env, place);
+        let hyps = lkernel.clone_u32_vec(ts.goals[0usize].hyps.as_slice());
         let mut seen = vec.Vec::<u32>.new();
-        let Option.Some(e) = find_if_on(env, ty, cond, &mut seen) else {
+        let Option.Some((e, is_pos, h)) = find_decided_if(ctx, env, hyps.as_slice(), ty, &mut seen) else {
             break;
         };
         let Option.Some((branch, pf)) = if_equation(env, e, is_pos, h) else {
             return err_bytes(b"split: missing ite_eq_left");
         };
         let Option.Some((new_ty, eq)) = rewrite_exact(env, ty, e, branch, pf) else {
-            break;
+            // `simp` leaves the instance of an outer `if` as it was, and it does not speak about `e` then
+            let ty2: u32 = fresh_instances(ctx, env, ty);
+            if ty2 == ty { break; }
+            match put_type(ts, ctx, env, place, ty, ty2, arena_ast.NONE_ID) {
+                Result.Ok(p) => { place = p; }
+                Result.Err(m) => { return Result.Err(m); }
+            }
+            continue;
         };
         match put_type(ts, ctx, env, place, ty, new_ty, eq) {
             Result.Ok(p) => { place = p; }
@@ -7495,15 +8651,15 @@ fn split_ite(ts: &mut TacState, ctx: &mut unify_elab.ElabCtx, env: &mut arena_as
     hp.push(fv_pos);
     hn.push(fv_neg);
     let mut ng = vec.Vec::<Goal>.new();
-    ng.push(Goal.{ target: g.target, hyps: hp, hole_id: hid_p, hole_fvar: sfv_p, tag: bytes_util.clone_bytes(b"isTrue") });
-    ng.push(Goal.{ target: g.target, hyps: hn, hole_id: hid_n, hole_fvar: sfv_n, tag: bytes_util.clone_bytes(b"isFalse") });
+    ng.push(Goal.{ target: g.target, hyps: hp, hole_id: hid_p, hole_fvar: sfv_p, tag: joined_tag(g.tag.as_slice(), b"isTrue") });
+    ng.push(Goal.{ target: g.target, hyps: hn, hole_id: hid_n, hole_fvar: sfv_n, tag: joined_tag(g.tag.as_slice(), b"isFalse") });
     ts_replace_goal(ts, g.hole_id, tmpl, slots, ng);
-    match settle_ifs(ts, ctx, env, at, cond, true, fv_pos) {
+    match settle_ifs(ts, ctx, env, at) {
         Result.Ok(()) => {}
         Result.Err(m) => { return Result.Err(m); }
     }
     let g_pos_done: Goal = goals_pop_front(&mut ts.goals);
-    match settle_ifs(ts, ctx, env, at, cond, false, fv_neg) {
+    match settle_ifs(ts, ctx, env, at) {
         Result.Ok(()) => {}
         Result.Err(m) => { return Result.Err(m); }
     }
@@ -7769,7 +8925,7 @@ fn tac_split(ts: &mut TacState, ctx: &mut unify_elab.ElabCtx, env: &mut arena_as
 }
 
 // Splits the first goal at its first `if` or `match`, or at the one of its hypothesis `at`
-fn split_within(ts: &mut TacState, ctx: &mut unify_elab.ElabCtx, env: &mut arena_ast.Env, at: Option<u32>) -> Result<(), vec.Vec<u8>> {
+rec fn split_within(ts: &mut TacState, ctx: &mut unify_elab.ElabCtx, env: &mut arena_ast.Env, at: Option<u32>) -> Result<(), vec.Vec<u8>> {
     let place: u32 = place_type(ts, ctx, env, at);
     let mut skip = vec.Vec::<u32>.new();
     let mut last_err = bytes_util.clone_bytes(b"split: no `if` or `match` to split in the goal");
@@ -7790,6 +8946,14 @@ fn split_within(ts: &mut TacState, ctx: &mut unify_elab.ElabCtx, env: &mut arena
             e = e2;
         }
         if kind == SPLIT_NONE {
+            // A `match` of this program on a constructor is a `casesOn` that hides the one that can be split
+            let less: u32 = dsimp_expr(env, place);
+            if skip.len() == 0usize && less != place {
+                match put_type(ts, ctx, env, at, place, less, arena_ast.NONE_ID) {
+                    Result.Ok(now) => { return split_within(ts, ctx, env, now); }
+                    Result.Err(m) => { return Result.Err(m); }
+                }
+            }
             return Result.Err(last_err);
         }
         let snap = ts_snapshot(ts, ctx, env);
@@ -7912,7 +9076,6 @@ fn open_shown(env: &mut arena_ast.Env, e: u32) -> Option<u32> {
 // whether this went far enough.
 fn whnf_shown(env: &mut arena_ast.Env, e: u32) -> u32 {
     let k: u32 = whnf_safe(env, e);
-    if k != 0xFFFF_FFFFu32 { return k; }
     let mut cur: u32 = e;
     let (kh, k_args) = arena_ast.ex_get_app_args(env, k);
     for _ in 0u32..256u32 {
@@ -7997,7 +9160,6 @@ rec fn consts_named(env: &arena_ast.Env, e: u32, nm: u32, out: &mut vec.Vec<u32>
 
 const OPEN_HEAD: u32 = 0u32;  // put the value there and apply it
 const OPEN_MATCH: u32 = 1u32; // and take the alternative of the `match` that comes first, if it is known
-const OPEN_CASES: u32 = 2u32; // and compute as far as `casesOn` goes
 const OPEN_MARK: u32 = 3u32;  // only put the value there
 
 // `e` with `by_` for the constant `c` wherever that has `arity` arguments. Binders are opened, so that
@@ -8019,13 +9181,13 @@ rec fn open_const(env: &mut arena_ast.Env, e: u32, c: u32, arity: usize, by_: u3
                 return arena_ast.ex_mk_apps(env, by_, news.as_slice());
             }
             let opened: u32 = beta_apply(env, by_, news.as_slice());
-            if how == OPEN_CASES {
-                return dsimp_expr(env, opened);
-            }
             if how == OPEN_MATCH {
-                match reduce_match_app(env, opened) {
-                    Option.Some((_, r)) => { return r; }
-                    Option.None => {}
+                // Only by computing: `match i, none with | some a, some b => .. | _, _ => ..` stays
+                if unify_elab.match_opened_once(env, opened).is_some() {
+                    match reduce_match_app(env, opened) {
+                        Option.Some((_, r)) => { return r; }
+                        Option.None => {}
+                    }
                 }
             }
             return opened;
@@ -8186,6 +9348,21 @@ rec fn replace_term(env: &mut arena_ast.Env, e: u32, old: u32, new: u32) -> u32 
         if t == nb && c == nc { return e; }
         return if kind == arena_ast.EK_LAM then arena_ast.ex_lam(env, na, bi, t, c) else arena_ast.ex_forall(env, na, bi, t, c);
     }
+    if kind == arena_ast.EK_LET {
+        let (nd, nondep) = (arena_ast.node(env, e).d, arena_ast.ex_nondep(env, e));
+        let t: u32 = replace_term(env, nb, old, new);
+        let v: u32 = replace_term(env, nc, old, new);
+        let d: u32 = replace_term(env, nd, old, new);
+        return if t == nb && v == nc && d == nd then e else arena_ast.ex_let(env, na, t, v, d, nondep);
+    }
+    if kind == arena_ast.EK_MDATA {
+        let a: u32 = replace_term(env, na, old, new);
+        return if a == na then e else arena_ast.ex_mdata(env, a);
+    }
+    if kind == arena_ast.EK_PROJ {
+        let c: u32 = replace_term(env, nc, old, new);
+        return if c == nc then e else arena_ast.ex_proj(env, na, nb, c);
+    }
     return e;
 }
 
@@ -8205,7 +9382,7 @@ rec fn prove_by_matches(ctx: &mut unify_elab.ElabCtx, env: &mut arena_ast.Env, g
         let mut seen = vec.Vec::<u32>.new();
         let (kind, e) = find_split(env, b, skip.as_slice(), &mut seen);
         if kind == SPLIT_NONE {
-            return Option.None;
+            break;
         }
         skip.push(e);
         if kind == SPLIT_CASES {
@@ -8258,7 +9435,96 @@ rec fn prove_by_matches(ctx: &mut unify_elab.ElabCtx, env: &mut arena_ast.Env, g
             Option.None => {}
         }
     }
+    return prove_by_stuck(ctx, env, goal, locals, depth);
+}
+
+// The variable whose value a recursor needs before `e` can compute
+fn stuck_variable(env: &mut arena_ast.Env, e: u32) -> Option<u32> {
+    let mut cur: u32 = e;
+    for _ in 0u32..64u32 {
+        cur = arena_ast.ex_consume_mdata(env, cur);
+        cur = whnf_safe(env, cur);
+        let (h, args) = arena_ast.ex_get_app_args(env, cur);
+        let kind: u32 = arena_ast.node(env, h).kind;
+        if kind == arena_ast.EK_FVAR {
+            return if args.len() == 0usize then Option.Some(h) else Option.None;
+        }
+        if kind == arena_ast.EK_PROJ {
+            cur = arena_ast.node(env, h).c;
+            continue;
+        }
+        if kind != arena_ast.EK_CONST {
+            return Option.None;
+        }
+        let nm: u32 = arena_ast.node(env, h).a;
+        let di: usize = olean_io.env_ensure_decl(env, nm)? as usize;
+        if env.decls[di].kind == arena_ast.DK_DEF {
+            // The kernel gives back a call that does not get anywhere as it was
+            let lvs = arena_ast.ex_get_levels(env, h);
+            let val: u32 = const_value(env, nm, lvs.as_slice())?;
+            cur = beta_apply(env, val, args.as_slice());
+            continue;
+        }
+        if env.decls[di].kind != arena_ast.DK_REC {
+            return Option.None;
+        }
+        let at: usize = (env.decls[di].num_params + env.decls[di].num_motives + env.decls[di].num_minors + env.decls[di].num_indices) as usize;
+        if at >= args.len() {
+            return Option.None;
+        }
+        cur = args[at];
+    }
     return Option.None;
+}
+
+// The last step of `prove_by_matches`: in `f : | _, [] => true | n + 1, k :: ks => ..` the recursion does not start
+// before `n` is known, so that `f n [] = true` holds by cases on `n`
+rec fn prove_by_stuck(ctx: &mut unify_elab.ElabCtx, env: &mut arena_ast.Env, goal: u32, locals: &mut vec.Vec<u32>, depth: u32) -> Option<u32> {
+    let (_, a, _) = as_eq(env, goal)?;
+    let x: u32 = stuck_variable(env, a)?;
+    if !unify_elab.u32_vec_contains(locals.as_slice(), x) {
+        return Option.None;
+    }
+    let ty0: u32 = hyp_type(env, x);
+    let ty: u32 = whnf_safe(env, ty0);
+    let (ty_h, params) = arena_ast.ex_get_app_args(env, ty);
+    if arena_ast.node(env, ty_h).kind != arena_ast.EK_CONST {
+        return Option.None;
+    }
+    let ind_nm: u32 = arena_ast.node(env, ty_h).a;
+    let di: usize = olean_io.env_ensure_decl(env, ind_nm)? as usize;
+    if env.decls[di].kind != arena_ast.DK_IND || env.decls[di].num_indices != 0u32 || params.len() != env.decls[di].num_params as usize {
+        return Option.None;
+    }
+    let ctors = lkernel.clone_u32_vec(env.decls[di].ctors.as_slice());
+    let lvs = arena_ast.ex_get_levels(env, ty_h);
+    let cases_nm: u32 = arena_ast.name_str(env, ind_nm, b"casesOn");
+    let ci_di: usize = olean_io.env_ensure_decl(env, cases_nm)? as usize;
+    let mut c_lvs = vec.Vec::<u32>.new();
+    if env.decls[ci_di].lparams.len() == lvs.len() + 1usize {
+        c_lvs.push(env.l_zero);
+    }
+    c_lvs.extend_from_slice(lvs.as_slice());
+    let only: [u32; 1] = [x];
+    let c0: u32 = arena_ast.ex_const(env, cases_nm, c_lvs.as_slice());
+    let mut pf: u32 = arena_ast.ex_mk_apps(env, c0, params.as_slice());
+    let motive: u32 = wrap_lambdas_for_fvars(env, goal, &only);
+    pf = arena_ast.ex_app(env, pf, motive);
+    pf = arena_ast.ex_app(env, pf, x);
+    for ci in 0usize..ctors.len() {
+        let cc: u32 = arena_ast.ex_const(env, ctors[ci], lvs.as_slice());
+        let c_app: u32 = arena_ast.ex_mk_apps(env, cc, params.as_slice());
+        let c_ty: u32 = infer_ty_opt(env, c_app)?;
+        let (ys, _) = open_foralls(env, c_ty, 64usize);
+        let val: u32 = arena_ast.ex_mk_apps(env, c_app, ys.as_slice());
+        let g: u32 = replace_fvars(env, goal, &[x], &[val]);
+        let mut inner = lkernel.clone_u32_vec(locals.as_slice());
+        inner.extend_from_slice(ys.as_slice());
+        let sub: u32 = prove_by_matches(ctx, env, g, &mut inner, depth - 1u32)?;
+        let minor: u32 = wrap_lambdas_for_fvars(env, sub, ys.as_slice());
+        pf = arena_ast.ex_app(env, pf, minor);
+    }
+    return Option.Some(pf);
 }
 
 // What is known about a definition by recursion: `f x.. = rhs x..`
@@ -8301,7 +9567,7 @@ fn recursion_fact(ctx: &mut unify_elab.ElabCtx, env: &mut arena_ast.Env, c: u32)
                 let (_, l, r) = as_eq(env, eq)?;
                 let (h, args) = arena_ast.ex_get_app_args(env, l);
                 let mut seen = vec.Vec::<u32>.new();
-                if h == c && args.len() == xs.len() && (su.is_some() || mentions_expr(env, r, c, &mut seen)) {
+                if h == c && args.len() == xs.len() && (su.is_some() || mentions_expr(env, r, c, &mut seen) || simp_engine.is_fixpoint(env, nm)) {
                     let thm: u32 = arena_ast.ex_const(env, eq_nm, lvs.as_slice());
                     let pf0: u32 = arena_ast.ex_mk_apps(env, thm, xs.as_slice());
                     return Option.Some(DefFact.{
@@ -8372,30 +9638,6 @@ fn fact_as_functions(env: &mut arena_ast.Env, c: u32, fact: &DefFact) -> Option<
     return Option.Some(pf);
 }
 
-// Does the program's own `casesOn` occur in `e`, not hidden behind a function `f.match_1`?
-rec fn has_cases_on(env: &arena_ast.Env, e: u32, seen: &mut vec.Vec<u32>) -> bool {
-    let k: u32 = arena_ast.node(env, e).kind;
-    if k == arena_ast.EK_CONST {
-        let last = arena_ast.name_last_str(env, arena_ast.node(env, e).a);
-        return bytes_util.bytes_eq(last.as_slice(), b"casesOn");
-    }
-    if (k != arena_ast.EK_APP && k != arena_ast.EK_LAM && k != arena_ast.EK_LET && k != arena_ast.EK_MDATA && k != arena_ast.EK_PROJ) || unify_elab.u32_vec_contains(seen.as_slice(), e) {
-        return false;
-    }
-    seen.push(e);
-    let a: u32 = arena_ast.node(env, e).a;
-    let b: u32 = arena_ast.node(env, e).b;
-    let c: u32 = arena_ast.node(env, e).c;
-    let d: u32 = arena_ast.node(env, e).d;
-    if k == arena_ast.EK_APP {
-        return has_cases_on(env, a, seen) || has_cases_on(env, b, seen);
-    }
-    if k == arena_ast.EK_MDATA {
-        return has_cases_on(env, a, seen);
-    }
-    return has_cases_on(env, c, seen) || (k == arena_ast.EK_LET && has_cases_on(env, d, seen));
-}
-
 // `ty` with the definition `c` opened everywhere, and a proof of `ty = (new type)` where computing
 // does not show it
 fn unfold_const(ctx: &mut unify_elab.ElabCtx, env: &mut arena_ast.Env, ty: u32, c: u32) -> Option<(u32, u32)> {
@@ -8426,8 +9668,10 @@ fn unfold_const(ctx: &mut unify_elab.ElabCtx, env: &mut arena_ast.Env, ty: u32, 
         Option.None => {}
     }
     let val: u32 = const_value(env, nm, lvs.as_slice())?;
-    let mut seen = vec.Vec::<u32>.new();
-    let how: u32 = if has_cases_on(env, val, &mut seen) then OPEN_CASES else OPEN_HEAD;
+    // `have`, and a `match` on a constructor too, stay as they are. Only with the theorem `f.eq_def` of an
+    // imported file Lean takes the alternative.
+    let def_nm: u32 = arena_ast.name_str(env, nm, b"eq_def");
+    let how: u32 = if olean_io.env_ensure_decl(env, def_nm).is_some() then OPEN_MATCH else OPEN_HEAD;
     let new_ty: u32 = open_const(env, ty, c, 0usize, val, how, &mut hits);
     return if hits == 0u32 then Option.None else Option.Some((new_ty, arena_ast.NONE_ID));
 }
@@ -8685,9 +9929,102 @@ rec fn calls_of(env: &arena_ast.Env, e: u32, nm: u32, arity: usize, out: &mut ve
 const EQN_ANY: u32 = 0u32;             // `f`: the first equation that fits; `f.eq_3` is number 3
 const EQN_WHOLE: u32 = 0xFFFF_FFFFu32; // `f.eq_def`: the whole text of `f`
 
+// Proofs of the equations of `c` for those alternatives of its outer `match` that need others not to fit:
+// `∀ .., (n = 0 → False) → f k n [] = k + 1`
+rec fn conditional_rules(ctx: &mut unify_elab.ElabCtx, env: &mut arena_ast.Env, c: u32) -> vec.Vec<u32> {
+    let mut out = vec.Vec::<u32>.new();
+    let nm: u32 = arena_ast.node(env, c).a;
+    let lvs = arena_ast.ex_get_levels(env, c);
+    let mut rhs: u32 = arena_ast.NONE_ID;
+    let mut pf_fun: u32 = arena_ast.NONE_ID;
+    match recursion_fact(ctx, env, c) {
+        Option.Some(f) => {
+            rhs = f.rhs;
+            pf_fun = f.pf;
+        }
+        Option.None => { rhs = const_value(env, nm, lvs.as_slice()).unwrap_or(arena_ast.NONE_ID); }
+    }
+    if rhs == arena_ast.NONE_ID { return out; }
+    let mut xs = vec.Vec::<u32>.new();
+    let mut body: u32 = rhs;
+    while arena_ast.node(env, body).kind == arena_ast.EK_LAM {
+        let nd: arena_ast.ExprNode = *arena_ast.node(env, body);
+        let x: u32 = arena_ast.env_mk_fvar(env, nd.a, nd.binder_info, nd.b, arena_ast.NONE_ID);
+        xs.push(x);
+        body = lkernel.inst1(env, nd.c, x);
+    }
+    body = arena_ast.ex_consume_mdata(env, body);
+    let (h, args) = arena_ast.ex_get_app_args(env, body);
+    if arena_ast.node(env, h).kind != arena_ast.EK_CONST { return out; }
+    let m_nm: u32 = arena_ast.node(env, h).a;
+    let Option.Some((np, nd, na)) = matcher_shape(env, m_nm) else { return out; };
+    let first: usize = np + 1usize + nd;
+    if args.len() != first + na { return out; }
+    let _ = matcher_equations(ctx, env, m_nm);
+    let Result.Ok(info) = match_info(env, body) else { return out; };
+    let ds: &[u32] = &args.as_slice()[np + 1usize..first];
+    for k in 0usize..nd {
+        if index_in(xs.as_slice(), ds[k]) == xs.len() || index_in(ds, ds[k]) != k { return out; }
+    }
+    let Option.Some(t0) = infer_ty_opt(env, body) else { return out; };
+    let Option.Some(lv) = infer_sort_lv_opt(env, t0) else { return out; };
+    let m_lvs = arena_ast.ex_get_levels(env, h);
+    for i in 0usize..na {
+        if info.alts[i].others.len() == 0usize { continue; }
+        let eq_nm: u32 = simp_engine.condition_name(env, m_nm, i as% u32);
+        if olean_io.env_ensure_decl(env, eq_nm).is_none() { continue; }
+        let pats: &[u32] = info.alts[i].pats.as_slice();
+        let mut hs = vec.Vec::<u32>.new();
+        let h_nm: u32 = arena_ast.name_str(env, 0u32, b"x");
+        for j in 0usize..info.alts[i].others.len() {
+            hs.push(arena_ast.env_mk_fvar(env, h_nm, arena_ast.BI_DEFAULT, info.alts[i].others[j], arena_ast.NONE_ID));
+        }
+        let mut binders = vec.Vec::<u32>.new();
+        let mut here = vec.Vec::<u32>.new();
+        for k in 0usize..xs.len() {
+            if index_in(ds, xs[k]) == nd { binders.push(xs[k]); }
+            here.push(replace_fvars(env, xs[k], ds, pats));
+        }
+        binders.extend_from_slice(info.alts[i].vars.as_slice());
+        binders.extend_from_slice(hs.as_slice());
+        let lhs: u32 = arena_ast.ex_mk_apps(env, c, here.as_slice());
+        let mid: u32 = replace_fvars(env, body, ds, pats);
+        let (_, m_args) = arena_ast.ex_get_app_args(env, mid);
+        let mut alt: u32 = m_args[first + i];
+        if info.alts[i].unit {
+            let Option.Some(c_unit) = mk_const0(env, b"Unit.unit") else { continue; };
+            alt = mk_app1(env, alt, c_unit);
+        } else {
+            alt = arena_ast.ex_mk_apps(env, alt, info.alts[i].vars.as_slice());
+        }
+        let done: u32 = without_mdata(env, alt);
+        let r: u32 = beta_all(env, done);
+        let t: u32 = replace_fvars(env, t0, ds, pats);
+        let mut thm: u32 = arena_ast.ex_const(env, eq_nm, m_lvs.as_slice());
+        thm = arena_ast.ex_mk_apps(env, thm, &m_args.as_slice()[0usize..np + 1usize]);
+        thm = arena_ast.ex_mk_apps(env, thm, &m_args.as_slice()[first..first + na]);
+        thm = arena_ast.ex_mk_apps(env, thm, info.alts[i].vars.as_slice());
+        thm = arena_ast.ex_mk_apps(env, thm, hs.as_slice());
+        let step: u32 = if pf_fun == arena_ast.NONE_ID then mk_eq_refl(env, lv, t, lhs) else beta_apply(env, pf_fun, here.as_slice());
+        let Option.Some(tr) = mk_const1(env, b"Eq.trans", lv) else { continue; };
+        let all: [u32; 6] = [t, lhs, mid, r, step, thm];
+        let pf: u32 = arena_ast.ex_mk_apps(env, tr, &all);
+        out.push(wrap_lambdas_for_fvars(env, pf, binders.as_slice()));
+    }
+    return out;
+}
+
+// The place of `x` in `xs`, or their number
+fn index_in(xs: &[u32], x: u32) -> usize {
+    for i in 0usize..xs.len() {
+        if xs[i] == x { return i; }
+    }
+    return xs.len();
+}
+
 // `rw [f]` for a definition `f`: its equations are the rules, one for each alternative of the matches
 // on its arguments. The first equation that fits somewhere is the one that is used.
-fn rw_definition(ts: &mut TacState, ctx: &mut unify_elab.ElabCtx, env: &mut arena_ast.Env, nm: u32, which: u32, place: Option<u32>) -> Result<(), vec.Vec<u8>> {
+rec fn rw_definition(ts: &mut TacState, ctx: &mut unify_elab.ElabCtx, env: &mut arena_ast.Env, nm: u32, which: u32, place: Option<u32>) -> Result<(), vec.Vec<u8>> {
     let ty: u32 = place_type(ts, ctx, env, place);
     let mut cs = vec.Vec::<u32>.new();
     let mut seen0 = vec.Vec::<u32>.new();
@@ -8762,6 +10099,17 @@ fn rw_definition(ts: &mut TacState, ctx: &mut unify_elab.ElabCtx, env: &mut aren
         }
     }
     if best == arena_ast.NONE_ID {
+        // An alternative that needs others not to fit: that becomes a goal
+        for ci in 0usize..(if which == EQN_ANY then cs.len() else 0usize) {
+            let rules = conditional_rules(ctx, env, cs[ci]);
+            for i in 0usize..rules.len() {
+                let snap = ts_snapshot(ts, ctx, env);
+                let at: usize = ctx.mvars.len();
+                if rewrite_by_proof(ts, ctx, env, rules[i], at, false, place, false).is_ok() { return Result.Ok(()); }
+                env.has_err = false;
+                ts_restore(ts, ctx, env, snap);
+            }
+        }
         let mut m = bytes_util.clone_bytes(b"Failed to rewrite using equation theorems for `");
         let s = arena_ast.name_to_string(env, nm);
         m.extend_from_slice(s.as_slice());
@@ -8802,12 +10150,22 @@ fn matches_on_part(env: &mut arena_ast.Env, e0: u32, args: &[u32]) -> bool {
         return false;
     }
     let h_nm: u32 = arena_ast.node(env, h).a;
-    let Option.Some((np, nd, na)) = matcher_shape(env, h_nm) else { return false; };
-    if margs.len() < np + 1usize + nd + na {
+    let mut from_: usize = 0usize;
+    let mut nd: usize = 1usize;
+    match unify_elab.major_of_cases_on(env, h_nm) {
+        // What this program compiles itself has `casesOn` in the place of a matcher
+        Option.Some(at) => { from_ = at; }
+        Option.None => {
+            let Option.Some((np, n, _)) = matcher_shape(env, h_nm) else { return false; };
+            from_ = np + 1usize;
+            nd = n;
+        }
+    }
+    if margs.len() < from_ + nd {
         return false;
     }
     for i in 0usize..nd {
-        let d: u32 = margs[np + 1usize + i];
+        let d: u32 = margs[from_ + i];
         for k in 0usize..args.len() {
             let mut seen = vec.Vec::<u32>.new();
             if mentions_expr(env, args[k], d, &mut seen) {
@@ -8868,6 +10226,40 @@ struct WithBranch {
     body_end: usize,
 }
 
+// Whether the text before `at` ends with `with`
+fn follows_with(s: &[u8], at: usize) -> bool {
+    let (a, b) = trim_slice(&s[0usize..at]);
+    return b >= a + 5usize && bytes_util.bytes_eq(&s[(b - 4usize)..b], b"with") && is_ws(s[b - 5usize]);
+}
+
+// Whether a line that ends with `=>` opens an alternative or the block of `case`, not the body of a `fun`
+fn opens_alternative(s: &[u8], from_: usize, to: usize) -> bool {
+    let (_, b) = trim_slice(&s[from_..to]);
+    let end: usize = from_ + b;
+    if end < from_ + 2usize || !bytes_util.bytes_eq(&s[(end - 2usize)..end], b"=>") {
+        return false;
+    }
+    let mut line: usize = end;
+    while line > from_ && s[line - 1usize] != 10u8 { line = line - 1usize; }
+    let (la, lb) = trim_slice(&s[line..end]);
+    let text: &[u8] = &s[(line + la)..(line + lb)];
+    // Behind the last alternative of the line
+    let mut last: usize = 0usize;
+    for i in 0usize..text.len() {
+        if text[i] == 124u8 { last = i; }
+    }
+    if find_top_kw(&text[last..text.len()], b"fun").is_some() || find_top_kw(&text[last..text.len()], b"\xCE\xBB").is_some() {
+        return false;
+    }
+    if text.len() > 0usize && text[0usize] == 124u8 {
+        return true;
+    }
+    let (wa, wb) = read_head_word(text);
+    let w: &[u8] = &text[wa..wb];
+    return bytes_util.bytes_eq(w, b"cases") || bytes_util.bytes_eq(w, b"induction") || bytes_util.bytes_eq(w, b"match") || bytes_util.bytes_eq(w, b"case")
+        || bytes_util.bytes_eq(w, b"case'") || bytes_util.bytes_eq(w, b"next");
+}
+
 // The alternatives behind `with`, and the end of the tactic that may stand before the first `|`
 fn parse_with_branches(with_src: &[u8]) -> (vec.Vec<WithBranch>, usize) {
     let mut out = vec.Vec::<WithBranch>.new();
@@ -8914,6 +10306,10 @@ fn parse_with_branches(with_src: &[u8]) -> (vec.Vec<WithBranch>, usize) {
                 first_on_nl = saw_nl;
                 found_first = true;
                 bar_pos.push(i);
+            } else if !in_names && follows_with(with_src, i) {
+                // The body of this alternative stands in the column of the bars, and has alternatives of its own:
+                // they take all that follow
+                if first_on_nl && col <= first_col { break; }
             } else if in_names || !first_on_nl || col <= first_col {
                 bar_pos.push(i);
             }
@@ -8983,12 +10379,26 @@ fn find_branch(branches: &[WithBranch], tag: &[u8]) -> usize {
 }
 
 // The inductive type at the head of the type of `fv`, and its declaration
+fn ind_decl_of(env: &mut arena_ast.Env, nm: u32) -> Option<u32> {
+    let di: u32 = olean_io.env_ensure_decl(env, nm)?;
+    return if env.decls[di as usize].kind == arena_ast.DK_IND then Option.Some(di) else Option.None;
+}
+
 fn inductive_of(env: &mut arena_ast.Env, fv: u32) -> Option<(u32, usize)> {
     let ty0: u32 = hyp_type(env, fv);
-    let ty: u32 = whnf_shown(env, ty0);
-    let h: u32 = arena_ast.ex_get_app_fn(env, ty);
+    let mut ty: u32 = whnf_shown(env, ty0);
+    let mut h: u32 = arena_ast.ex_get_app_fn(env, ty);
     if arena_ast.node(env, h).kind != arena_ast.EK_CONST {
         return Option.None;
+    }
+    let h_nm: u32 = arena_ast.node(env, h).a;
+    if ind_decl_of(env, h_nm).is_none() {
+        // Definitions are opened here as far as needed
+        ty = whnf_safe(env, ty);
+        h = arena_ast.ex_get_app_fn(env, ty);
+        if arena_ast.node(env, h).kind != arena_ast.EK_CONST {
+            return Option.None;
+        }
     }
     let nm: u32 = arena_ast.node(env, h).a;
     let Option.Some(di) = olean_io.env_ensure_decl(env, nm) else { return Option.None; };
@@ -9178,7 +10588,7 @@ fn elim_major(
     let (th, targs) = arena_ast.ex_get_app_args(env, mty);
     let ind_nm: u32 = arena_ast.node(env, th).a;
     if !is_ind && (ind_nm == env.n_eq || name_eq_str(env, ind_nm, b"HEq")) {
-        ts.goals[0usize].tag = bytes_util.clone_bytes(b"refl");
+        ts.goals[0usize].tag = joined_tag(g.tag.as_slice(), b"refl");
         let (r, n) = solve_eq_hyp(ts, ctx, env, major);
         if r == EQ_FAILED {
             return Result.Err(msg_two_terms(env, b"dependent elimination failed: cannot solve the equation ", mty, b" in ", target));
@@ -9353,7 +10763,7 @@ fn elim_major(
             let given: &[u8] = if ci < alt_names.len() && vi < alt_names[ci].len() then alt_names[ci][vi].as_slice() else b"";
             let nm: u32 = script_name(env, given, nm0);
             // `h : p w` of `∃ x, p x` as Lean shows it, with `w` put into `p`
-            let dom: u32 = if vi < nf then beta_all(env, dom0) else open_motive(env, dom0, motive);
+            let dom: u32 = if vi < nf then beta_of(env, dom0, params) else open_motive(env, dom0, motive);
             let fv: u32 = arena_ast.env_mk_fvar(env, nm, bi, dom, arena_ast.NONE_ID);
             binders.push(fv);
             hyps.push(fv);
@@ -9393,7 +10803,7 @@ fn elim_major(
             hyps.push(fv);
             ty = lkernel.inst1(env, next, fv);
         }
-        let ctag = bytes_util.clone_bytes(elim.tags[ci].as_slice());
+        let ctag = joined_tag(g.tag.as_slice(), elim.tags[ci].as_slice());
         let (hid, sfv) = ts_new_hole(ts, ctx, env, ty, ctag.as_slice());
         tmpl = mk_app1(env, tmpl, sfv);
         cur_ty = lkernel.inst1(env, after, sfv);
@@ -9689,6 +11099,48 @@ fn cases_on_term(ts: &mut TacState, ctx: &mut unify_elab.ElabCtx, env: &mut aren
     return Result.Ok(());
 }
 
+// `unsolved goals` and the goals, as Lean writes them, but each hypothesis and target on one line
+fn unsolved(ts: &TacState, ctx: &mut unify_elab.ElabCtx, env: &mut arena_ast.Env) -> vec.Vec<u8> {
+    let mut m = bytes_util.clone_bytes(b"unsolved goals");
+    for i in 0usize..ts.goals.len() {
+        m.extend_from_slice(if i > 0usize then b"\n\n" else b"\n");
+        push_goal(&ts.goals[i], ctx, env, &mut m);
+    }
+    return m;
+}
+
+fn push_goal(g: &Goal, ctx: &mut unify_elab.ElabCtx, env: &mut arena_ast.Env, m: &mut vec.Vec<u8>) {
+    // The first goal of a proof and that of `?_` have no name in Lean
+    if g.tag.len() > 0usize && !bytes_util.bytes_eq(g.tag.as_slice(), b"goal") && !bytes_util.bytes_eq(g.tag.as_slice(), b"_") {
+        m.extend_from_slice(b"case ");
+        m.extend_from_slice(g.tag.as_slice());
+        m.push(10u8);
+    }
+    let hs: &[u32] = g.hyps.as_slice();
+    let mut last = vec.Vec::<u8>.new();
+    for i in 0usize..hs.len() {
+        let nm = delab.show_expr(env, hs[i], hs);
+        let at: usize = fvar_index(env, hs[i]);
+        let ty0: u32 = env.fvar_types[at];
+        let ty: u32 = unify_elab.zonk_expr(ctx, env, ty0);
+        let mut t = bytes_util.clone_bytes(b" : ");
+        t.extend_from_slice(delab.show_expr(env, ty, hs).as_slice());
+        let same: bool = i > 0usize && bytes_util.bytes_eq(t.as_slice(), last.as_slice());
+        if same {
+            // `a b : T`
+            m.truncate(m.len() - t.len() - 1usize);
+            m.push(32u8);
+        }
+        m.extend_from_slice(nm.as_slice());
+        m.extend_from_slice(t.as_slice());
+        m.push(10u8);
+        last = t;
+    }
+    m.extend_from_slice(b"\xe2\x8a\xa2 ");
+    let tz: u32 = unify_elab.zonk_expr(ctx, env, g.target);
+    m.extend_from_slice(delab.show_expr(env, tz, hs).as_slice());
+}
+
 // Run `src` on the only goal of `ts`, which must be solved by it
 rec fn run_to_end(ts: &mut TacState, ctx: &mut unify_elab.ElabCtx, env: &mut arena_ast.Env, src: &[u8], depth: u32) -> Result<(), vec.Vec<u8>> {
     match exec_tac_seq(ts, ctx, env, src, depth + 1u32) {
@@ -9696,10 +11148,7 @@ rec fn run_to_end(ts: &mut TacState, ctx: &mut unify_elab.ElabCtx, env: &mut are
         Result.Err(e) => { return Result.Err(e); }
     }
     if ts.goals.len() > 0usize {
-        let mut m = bytes_util.clone_bytes(b"unsolved goals: ");
-        let tz: u32 = unify_elab.zonk_expr(ctx, env, ts.goals[0usize].target);
-        arena_ast.ex_append_pp(env, tz, &mut m, 9u32);
-        return Result.Err(m);
+        return Result.Err(unsolved(ts, ctx, env));
     }
     return Result.Ok(());
 }
@@ -9772,7 +11221,7 @@ rec fn tac_cases_or_induction(ts: &mut TacState, ctx: &mut unify_elab.ElabCtx, e
         }
         let (sa, sb) = trim_slice(scrut_src);
         let mut major: u32 = 0u32;
-        match elab_in_goal(ctx, env, g.hyps.as_slice(), &scrut_src[sa..sb], arena_ast.NONE_ID) {
+        match elab_value_in_goal(ctx, env, g.hyps.as_slice(), &scrut_src[sa..sb], arena_ast.NONE_ID) {
             Result.Ok(v) => { major = unify_elab.zonk_expr(ctx, env, v); }
             Result.Err(e) => { return Result.Err(e); }
         }
@@ -9862,7 +11311,7 @@ rec fn tac_cases_or_induction(ts: &mut TacState, ctx: &mut unify_elab.ElabCtx, e
         let mut left = vec.Vec::<Goal>.new();
         let (pa, pb) = trim_slice(&with_src[0usize..pre_end]);
         for gi in 0usize..work.len() {
-            let tag = bytes_util.clone_bytes(work[gi].tag.as_slice());
+            let tag = bytes_util.clone_bytes(last_of_tag(work[gi].tag.as_slice()));
             ts.goals.clear();
             ts.goals.push(clone_goal(&work[gi]));
             if pa < pb {
@@ -10141,7 +11590,7 @@ rec fn run_patterns(ts: &mut TacState, ctx: &mut unify_elab.ElabCtx, env: &mut a
     for gi in 0usize..work.len() {
         let mut next = vec.Vec::<PatTask>.new();
         for ci in 0usize..n_ctors {
-            if !bytes_util.bytes_eq(elim.tags[ci].as_slice(), work[gi].tag.as_slice()) { continue; }
+            if !bytes_util.bytes_eq(elim.tags[ci].as_slice(), last_of_tag(work[gi].tag.as_slice())) { continue; }
             for vi in 0usize..names[ci].len() {
                 next.push(PatTask.{ name: bytes_util.clone_bytes(names[ci][vi].as_slice()), pat: bytes_util.clone_bytes(pats[ci][vi].as_slice()) });
             }
@@ -10198,16 +11647,21 @@ rec fn tac_rcases(ts: &mut TacState, ctx: &mut unify_elab.ElabCtx, env: &mut are
     }
     let mut want: u32 = arena_ast.NONE_ID;
     if want_src.len() > 0usize {
-        match elab_in_goal(ctx, env, hyps.as_slice(), want_src, arena_ast.NONE_ID) {
+        match elab_type_in_goal(ctx, env, hyps.as_slice(), want_src) {
             Result.Ok(v) => { want = v; }
             Result.Err(e) => { return Result.Err(e); }
         }
     }
     let (ta, tb) = trim_slice(term_src);
     let mut fv: u32 = 0u32;
-    match elab_in_goal(ctx, env, hyps.as_slice(), &term_src[ta..tb], want) {
+    match elab_value_in_goal(ctx, env, hyps.as_slice(), &term_src[ta..tb], want) {
         Result.Ok(v) => { fv = unify_elab.zonk_expr(ctx, env, v); }
         Result.Err(e) => { return Result.Err(e); }
+    }
+    if want == arena_ast.NONE_ID && !(ta < tb && term_src[ta] == 64u8) {
+        // What the hidden arguments are may show later
+        let whole: u32 = unify_elab.with_hidden_args(ctx, env, fv, true);
+        fv = unify_elab.zonk_expr(ctx, env, whole);
     }
     if want != arena_ast.NONE_ID {
         match infer_ty_full_opt(env, fv) {
@@ -10665,6 +12119,9 @@ rec fn tac_generalize(ts: &mut TacState, ctx: &mut unify_elab.ElabCtx, env: &mut
         if meant {
             for k in 0usize..es.len() {
                 let ty: u32 = hyp_type(env, hyps[i]);
+                if unify_elab.expr_has_unassigned_mvar(ctx, env, es[k]) {
+                    es[k] = filled_from(ctx, env, es[k], ty);
+                }
                 let _ = abstract_expr_mode(env, ty, es[k], 0u32, MATCH_REDUCIBLE, &mut hits, false);
             }
         }
@@ -10724,7 +12181,7 @@ fn tac_rename_i(ts: &mut TacState, ctx: &mut unify_elab.ElabCtx, env: &mut arena
         let fv: u32 = ts.goals[0usize].hyps[i];
         let nm: u32 = env.fvar_names[fvar_index(env, fv)];
         let s = arena_ast.name_last_str(env, nm);
-        let hidden: bool = has_dagger(s.as_slice()) || unify_elab.u32_vec_contains(seen.as_slice(), nm);
+        let hidden: bool = has_dagger(s.as_slice()) || bytes_util.bytes_eq(s.as_slice(), b"_") || unify_elab.u32_vec_contains(seen.as_slice(), nm);
         seen.push(nm);
         if hidden {
             left = left - 1usize;
@@ -10756,52 +12213,54 @@ rec fn tac_case(ts: &mut TacState, ctx: &mut unify_elab.ElabCtx, env: &mut arena
     if arrow == src.len() {
         return err_bytes(b"case/next: expected '=>'");
     }
-    let mut names: &[u8] = &src[0usize..arrow];
-    let mut at: usize = 0usize;
-    if has_tag {
-        let toks = split_ws_tokens(names);
-        if toks.len() == 0usize {
-            return err_bytes(b"case: expected a tag");
-        }
-        let tag: &[u8] = &names[toks[0usize].0..toks[0usize].1];
-        if !bytes_util.bytes_eq(tag, b"_") {
-            at = ts.goals.len();
-            for gi in 0usize..ts.goals.len() {
-                if bytes_util.bytes_eq(ts.goals[gi].tag.as_slice(), tag) {
-                    at = gi;
-                    break;
+    let head: &[u8] = &src[0usize..arrow];
+    let body = laid_out(src, arrow + 2usize, src.len());
+    // `case a x | b y => ..` runs the same tactics for each of the tags
+    let alts = split_top_pipes(head);
+    let mut left = vec.Vec::<Goal>.new();
+    for ai in 0usize..alts.len() {
+        let mut names: &[u8] = &head[alts[ai].0..alts[ai].1];
+        let mut at: usize = 0usize;
+        if has_tag {
+            let toks = split_ws_tokens(names);
+            if toks.len() == 0usize {
+                return err_bytes(b"case: expected a tag");
+            }
+            let tag: &[u8] = &names[toks[0usize].0..toks[0usize].1];
+            if !bytes_util.bytes_eq(tag, b"_") {
+                at = goal_by_tag(ts.goals.as_slice(), tag).unwrap_or(ts.goals.len());
+                if at == ts.goals.len() {
+                    let mut m = bytes_util.clone_bytes(b"case: tag not found: ");
+                    m.extend_from_slice(tag);
+                    return Result.Err(m);
                 }
             }
-            if at == ts.goals.len() {
-                let mut m = bytes_util.clone_bytes(b"case: tag not found: ");
-                m.extend_from_slice(tag);
-                return Result.Err(m);
-            }
+            names = &names[toks[0usize].1..names.len()];
         }
-        names = &names[toks[0usize].1..names.len()];
-    }
-    if at >= ts.goals.len() {
-        return no_goals_err();
-    }
-    let all = goals_take(ts);
-    ts.goals.push(clone_goal(&all[at]));
-    if split_ws_tokens(names).len() > 0usize {
-        match tac_rename_i(ts, ctx, env, names) {
-            Result.Ok(()) => {}
-            Result.Err(e) => { return Result.Err(e); }
+        if at >= ts.goals.len() {
+            return no_goals_err();
+        }
+        let all = goals_take(ts);
+        ts.goals.push(clone_goal(&all[at]));
+        if split_ws_tokens(names).len() > 0usize {
+            tac_rename_i(ts, ctx, env, names)?;
+        }
+        // `case' tag => ..` may leave goals
+        if to_end {
+            run_to_end(ts, ctx, env, body.as_slice(), depth)?;
+        } else {
+            exec_tac_seq(ts, ctx, env, body.as_slice(), depth + 1u32)?;
+        }
+        let more = goals_take(ts);
+        for gi in 0usize..more.len() { left.push(clone_goal(&more[gi])); }
+        for gi in 0usize..all.len() {
+            if gi != at { ts.goals.push(clone_goal(&all[gi])); }
         }
     }
-    // `case' tag => ..` may leave goals
-    let body = laid_out(src, arrow + 2usize, src.len());
-    match if to_end then run_to_end(ts, ctx, env, body.as_slice(), depth) else exec_tac_seq(ts, ctx, env, body.as_slice(), depth + 1u32) {
-        Result.Ok(()) => {}
-        Result.Err(e) => { return Result.Err(e); }
-    }
-    for gi in 0usize..all.len() {
-        if gi != at { ts.goals.push(clone_goal(&all[gi])); }
-    }
+    goals_prepend(&mut ts.goals, left.as_slice());
     return Result.Ok(());
 }
+
 fn tac_omega(ts: &mut TacState, ctx: &mut unify_elab.ElabCtx, env: &mut arena_ast.Env) -> Result<(), vec.Vec<u8>> {
     if ts.goals.len() == 0usize {
         return Result.Err(bytes_util.clone_bytes(b"no goals to be solved"));
@@ -10845,12 +12304,33 @@ rec fn exec_tac_seq(ts: &mut TacState, ctx: &mut unify_elab.ElabCtx, env: &mut a
     if depth > MAX_MACRO_DEPTH {
         return Result.Err(bytes_util.clone_bytes(b"tactic recursion depth exceeded"));
     }
+    let outer: bool = ctx.classical;
+    let r = exec_tac_lines(ts, ctx, env, src, depth);
+    ctx.classical = outer;
+    return r;
+}
+
+rec fn exec_tac_lines(ts: &mut TacState, ctx: &mut unify_elab.ElabCtx, env: &mut arena_ast.Env, src: &[u8], depth: u32) -> Result<(), vec.Vec<u8>> {
     let stmts = split_tac_sequence(src);
     for i in 0usize..stmts.len() {
         let st = laid_out(src, stmts[i].0, stmts[i].1);
+        ctx.failed_tac.clear();
+        // For the rest of the block
+        ctx.classical = ctx.classical || bytes_util.bytes_eq(trimmed_pattern(st.as_slice()), b"classical");
         match exec_single_tac(ts, ctx, env, st.as_slice(), depth + 1u32) {
-            Result.Ok(()) => { drop_assigned_goals(ts, ctx, env); }
-            Result.Err(e) => { return Result.Err(e); }
+            Result.Ok(()) => {
+                ctx.failed_tac.clear();
+                drop_assigned_goals(ts, ctx, env);
+            }
+            Result.Err(e) => {
+                if ctx.failed_tac.len() == 0usize {
+                    let (a, b) = trim_slice(st.as_slice());
+                    let mut to: usize = a;
+                    while to < b && st[to] != 10u8 { to = to + 1usize; }
+                    ctx.failed_tac.extend_from_slice(&st.as_slice()[a..to]);
+                }
+                return Result.Err(e);
+            }
         }
     }
     return Result.Ok(());
@@ -10873,6 +12353,332 @@ fn drop_assigned_goals(ts: &mut TacState, ctx: &mut unify_elab.ElabCtx, env: &mu
             };
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// `ac_rfl`: both sides with the arguments of every associative operation in one order
+// ---------------------------------------------------------------------------
+
+struct AcOp {
+    op: u32,
+    ty: u32,
+    lv: u32,
+    assoc: u32,
+    comm: u32, // NONE_ID for an operation that is not commutative
+    idem: u32,
+}
+
+// `op l r` for `op : A → A → A`
+fn as_binary(env: &mut arena_ast.Env, e: u32) -> Option<(u32, u32, u32)> {
+    if arena_ast.node(env, e).kind != arena_ast.EK_APP { return Option.None; }
+    let (fl, r) = (arena_ast.node(env, e).a, arena_ast.node(env, e).b);
+    if arena_ast.node(env, fl).kind != arena_ast.EK_APP { return Option.None; }
+    return Option.Some((arena_ast.node(env, fl).a, arena_ast.node(env, fl).b, r));
+}
+
+fn ac_instance(ctx: &mut unify_elab.ElabCtx, env: &mut arena_ast.Env, class: &[u8], lv: u32, args: &[u32]) -> u32 {
+    let Option.Some(c) = mk_const1(env, class, lv) else { return arena_ast.NONE_ID; };
+    let goal: u32 = arena_ast.ex_mk_apps(env, c, args);
+    let snap = unify_elab.ctx_snapshot(ctx, env);
+    match unify_elab.synth_typeclass(ctx, env, goal) {
+        Option.Some(i) => { return unify_elab.zonk_expr(ctx, env, i); }
+        Option.None => {
+            unify_elab.ctx_restore(ctx, env, &snap);
+            return arena_ast.NONE_ID;
+        }
+    }
+}
+
+fn ac_same(env: &mut arena_ast.Env, a: u32, b: u32) -> bool {
+    return a == b || (arena_ast.ex_loose_bvar_range(env, a) == 0u32 && def_eq_safe(env, a, b));
+}
+
+// What is known about `op`, asked once
+fn ac_op(ctx: &mut unify_elab.ElabCtx, env: &mut arena_ast.Env, op: u32, known: &mut vec.Vec<AcOp>) -> Option<usize> {
+    for i in 0usize..known.len() {
+        if known[i].op == op { return if known[i].assoc == arena_ast.NONE_ID then Option.None else Option.Some(i); }
+    }
+    let mut a = AcOp.{ op: op, ty: arena_ast.NONE_ID, lv: env.l_zero, assoc: arena_ast.NONE_ID, comm: arena_ast.NONE_ID, idem: arena_ast.NONE_ID };
+    // Not from `l` and `r`: their types may be written in another way
+    match infer_ty_opt(env, op) {
+        Option.Some(ty0) => {
+            let (t1, rest) = (arena_ast.node(env, ty0).b, arena_ast.node(env, ty0).c);
+            let two: bool = arena_ast.node(env, ty0).kind == arena_ast.EK_FORALL && arena_ast.node(env, rest).kind == arena_ast.EK_FORALL;
+            match if two then infer_sort_lv_opt(env, t1) else Option.None {
+                Option.Some(lv) => {
+                    let (t2, t3) = (arena_ast.node(env, rest).b, arena_ast.node(env, rest).c);
+                    if ac_same(env, t2, t1) && ac_same(env, t3, t1) {
+                        let args: [u32; 2] = [t1, op];
+                        a.ty = t1;
+                        a.lv = lv;
+                        a.assoc = ac_instance(ctx, env, b"Std.Associative", lv, &args);
+                        if a.assoc != arena_ast.NONE_ID {
+                            a.comm = ac_instance(ctx, env, b"Std.Commutative", lv, &args);
+                            a.idem = ac_instance(ctx, env, b"Std.IdempotentOp", lv, &args);
+                        }
+                    }
+                }
+                Option.None => {}
+            }
+        }
+        Option.None => {}
+    }
+    let found: bool = a.assoc != arena_ast.NONE_ID;
+    known.push(a);
+    return if found then Option.Some(known.len() - 1usize) else Option.None;
+}
+
+// The leaves of `e` for the operation, left to right, and `e` as an `AC.Expr` over their numbers
+rec fn ac_leaves(env: &mut arena_ast.Env, op: u32, e: u32, atoms: &mut vec.Vec<u32>, order: &mut vec.Vec<usize>, tree: &mut vec.Vec<u32>) {
+    match as_binary(env, e) {
+        Option.Some((op2, l, r)) => {
+            if op2 == op || (arena_ast.node(env, op2).kind == arena_ast.EK_APP && def_eq_safe(env, op2, op)) {
+                ac_leaves(env, op, l, atoms, order, tree);
+                ac_leaves(env, op, r, atoms, order, tree);
+                tree.push(arena_ast.NONE_ID);
+                return;
+            }
+        }
+        Option.None => {}
+    }
+    let mut i: usize = 0usize;
+    while i < atoms.len() && atoms[i] != e { i = i + 1usize; }
+    if i == atoms.len() { atoms.push(e); }
+    order.push(i);
+    tree.push(e);
+}
+
+fn ac_option(env: &mut arena_ast.Env, prop: u32, proof: u32) -> Option<u32> {
+    let zero: u32 = env.l_zero;
+    let lift: u32 = mk_const1(env, b"PLift", zero)?;
+    let ty: u32 = mk_app1(env, lift, prop);
+    if proof == arena_ast.NONE_ID {
+        let none: u32 = mk_const1(env, b"Option.none", zero)?;
+        return Option.Some(mk_app1(env, none, ty));
+    }
+    let up: u32 = mk_const1(env, b"PLift.up", zero)?;
+    let lifted: u32 = mk_app2(env, up, prop, proof);
+    let some: u32 = mk_const1(env, b"Option.some", zero)?;
+    return Option.Some(mk_app2(env, some, ty, lifted));
+}
+
+fn ac_var(env: &mut arena_ast.Env, i: usize) -> Option<u32> {
+    let c: u32 = mk_const0(env, b"Lean.Data.AC.Expr.var")?;
+    let n: u32 = mk_small_lit(env, i);
+    return Option.Some(mk_app1(env, c, n));
+}
+
+// `e` with the arguments of its operation in order, and a proof that this is equal; none if it is so already
+fn ac_sorted(ctx: &mut unify_elab.ElabCtx, env: &mut arena_ast.Env, a: &AcOp, e: u32) -> Option<(u32, u32)> {
+    let mut found = vec.Vec::<u32>.new();
+    let mut found_order = vec.Vec::<usize>.new();
+    let mut tree = vec.Vec::<u32>.new();
+    ac_leaves(env, a.op, e, &mut found, &mut found_order, &mut tree);
+    // Any fixed order of the terms does, as only equality is asked for
+    let mut atoms = vec.Vec::<u32>.new();
+    for i in 0usize..found.len() {
+        let mut at: usize = 0usize;
+        while at < atoms.len() && atoms[at] < found[i] { at = at + 1usize; }
+        atoms.push(0u32);
+        let mut j: usize = atoms.len() - 1usize;
+        while j > at { atoms[j] = atoms[j - 1usize]; j = j - 1usize; }
+        atoms[at] = found[i];
+    }
+    let mut neutral = vec.Vec::<u32>.new();
+    for i in 0usize..atoms.len() {
+        let args: [u32; 3] = [a.ty, a.op, atoms[i]];
+        let plain: bool = arena_ast.node(env, atoms[i]).kind == arena_ast.EK_FVAR;
+        neutral.push(if plain then arena_ast.NONE_ID else ac_instance(ctx, env, b"Std.LawfulIdentity", a.lv, &args));
+    }
+    // `Lean.Data.AC.norm`
+    let mut xs = vec.Vec::<usize>.new();
+    let mut first: usize = 0usize;
+    for i in 0usize..found_order.len() {
+        let x: u32 = found[found_order[i]];
+        let mut n: usize = 0usize;
+        while atoms[n] != x { n = n + 1usize; }
+        if i == 0usize { first = n; }
+        if neutral[n] != arena_ast.NONE_ID { continue; }
+        let mut at: usize = xs.len();
+        if a.comm != arena_ast.NONE_ID {
+            while at > 0usize && xs[at - 1usize] > n { at = at - 1usize; }
+        }
+        xs.push(0usize);
+        let mut j: usize = xs.len() - 1usize;
+        while j > at { xs[j] = xs[j - 1usize]; j = j - 1usize; }
+        xs[at] = n;
+    }
+    if xs.len() == 0usize { xs.push(first); }
+    if a.idem != arena_ast.NONE_ID {
+        let mut less = vec.Vec::<usize>.new();
+        for i in 0usize..xs.len() {
+            if i == 0usize || xs[i] != xs[i - 1usize] { less.push(xs[i]); }
+        }
+        xs = less;
+    }
+    let mut out: u32 = atoms[xs[xs.len() - 1usize]];
+    let mut k: usize = xs.len() - 1usize;
+    while k > 0usize {
+        k = k - 1usize;
+        out = mk_app2(env, a.op, atoms[xs[k]], out);
+    }
+    if out == e { return Option.None; }
+    // The proof speaks about variables, so that the kernel does not look into the terms
+    let mut vars = vec.Vec::<u32>.new();
+    let mut binders = vec.Vec::<u32>.new();
+    let mut args = vec.Vec::<u32>.new();
+    let var_c: u32 = mk_const1(env, b"Lean.Data.AC.Variable", a.lv)?;
+    let var_ty: u32 = mk_app2(env, var_c, a.ty, a.op);
+    let nil: u32 = mk_const1(env, b"List.nil", a.lv)?;
+    let mut list: u32 = mk_app1(env, nil, var_ty);
+    let mut entries = vec.Vec::<u32>.new();
+    for i in 0usize..atoms.len() {
+        let nm: u32 = arena_ast.name_str(env, 0u32, b"x");
+        let x: u32 = arena_ast.env_mk_fvar(env, nm, arena_ast.BI_DEFAULT, a.ty, arena_ast.NONE_ID);
+        vars.push(x);
+        binders.push(x);
+        args.push(atoms[i]);
+        let class: u32 = mk_const1(env, b"Std.LawfulIdentity", a.lv)?;
+        let prop: u32 = mk_app3(env, class, a.ty, a.op, x);
+        let mut proof: u32 = arena_ast.NONE_ID;
+        if neutral[i] != arena_ast.NONE_ID {
+            proof = arena_ast.env_mk_fvar(env, nm, arena_ast.BI_DEFAULT, prop, arena_ast.NONE_ID);
+            binders.push(proof);
+            args.push(neutral[i]);
+        }
+        let option: u32 = ac_option(env, prop, proof)?;
+        let mk: u32 = mk_const1(env, b"Lean.Data.AC.Variable.mk", a.lv)?;
+        entries.push(mk_app4(env, mk, a.ty, a.op, x, option));
+    }
+    let cons: u32 = mk_const1(env, b"List.cons", a.lv)?;
+    for j in 0usize..entries.len() { list = mk_app3(env, cons, var_ty, entries[entries.len() - 1usize - j], list); }
+    let comm_c: u32 = mk_const1(env, b"Std.Commutative", a.lv)?;
+    let comm_ty: u32 = mk_app2(env, comm_c, a.ty, a.op);
+    let comm: u32 = ac_option(env, comm_ty, a.comm)?;
+    let idem_c: u32 = mk_const1(env, b"Std.IdempotentOp", a.lv)?;
+    let idem_ty: u32 = mk_app2(env, idem_c, a.ty, a.op);
+    let idem: u32 = ac_option(env, idem_ty, a.idem)?;
+    let ctx_c: u32 = mk_const1(env, b"Lean.Data.AC.Context.mk", a.lv)?;
+    let parts: [u32; 7] = [a.ty, a.op, a.assoc, comm, idem, list, vars[0usize]];
+    let context: u32 = arena_ast.ex_mk_apps(env, ctx_c, &parts);
+    let op_c: u32 = mk_const0(env, b"Lean.Data.AC.Expr.op")?;
+    // The left side: its text, and what it says about the variables
+    let mut texts = vec.Vec::<u32>.new();
+    let mut sides = vec.Vec::<u32>.new();
+    for i in 0usize..tree.len() {
+        if tree[i] != arena_ast.NONE_ID {
+            let mut n: usize = 0usize;
+            while atoms[n] != tree[i] { n = n + 1usize; }
+            texts.push(ac_var(env, n)?);
+            sides.push(vars[n]);
+            continue;
+        }
+        let (t2, t1) = (texts.pop()?, texts.pop()?);
+        texts.push(mk_app2(env, op_c, t1, t2));
+        let (s2, s1) = (sides.pop()?, sides.pop()?);
+        sides.push(mk_app2(env, a.op, s1, s2));
+    }
+    let mut r_text: u32 = ac_var(env, xs[xs.len() - 1usize])?;
+    let mut r_side: u32 = vars[xs[xs.len() - 1usize]];
+    k = xs.len() - 1usize;
+    while k > 0usize {
+        k = k - 1usize;
+        let v: u32 = ac_var(env, xs[k])?;
+        r_text = mk_app2(env, op_c, v, r_text);
+        r_side = mk_app2(env, a.op, vars[xs[k]], r_side);
+    }
+    let bool_ty: u32 = mk_bool_ty(env);
+    let yes: u32 = mk_bool_true(env);
+    let one: u32 = env.l_one;
+    let refl: u32 = mk_eq_refl(env, one, bool_ty, yes);
+    let thm: u32 = mk_const1(env, b"Lean.Data.AC.Context.eq_of_norm", a.lv)?;
+    let l_text: u32 = texts.pop()?;
+    let given: [u32; 5] = [a.ty, context, l_text, r_text, refl];
+    let proof: u32 = arena_ast.ex_mk_apps(env, thm, &given);
+    let l_side: u32 = sides.pop()?;
+    let says: u32 = mk_eq_ty(env, a.lv, a.ty, l_side, r_side);
+    let zero: u32 = env.l_zero;
+    let id_c: u32 = mk_const1(env, b"id", zero)?;
+    let stated: u32 = mk_app2(env, id_c, says, proof);
+    let general: u32 = wrap_lambdas_for_fvars(env, stated, binders.as_slice());
+    return Option.Some((out, arena_ast.ex_mk_apps(env, general, args.as_slice())));
+}
+
+// The innermost part of `e` with an associative operation whose arguments are not in order
+rec fn ac_find(ctx: &mut unify_elab.ElabCtx, env: &mut arena_ast.Env, e0: u32, parent: u32, known: &mut vec.Vec<AcOp>, seen: &mut vec.Vec<u32>) -> Option<(u32, u32, u32)> {
+    let e: u32 = arena_ast.ex_consume_mdata(env, e0);
+    let k: u32 = arena_ast.node(env, e).kind;
+    let (na, nb, nc) = (arena_ast.node(env, e).a, arena_ast.node(env, e).b, arena_ast.node(env, e).c);
+    if k == arena_ast.EK_LAM || k == arena_ast.EK_FORALL {
+        match ac_find(ctx, env, nb, arena_ast.NONE_ID, known, seen) {
+            Option.Some(r) => { return Option.Some(r); }
+            Option.None => { return ac_find(ctx, env, nc, arena_ast.NONE_ID, known, seen); }
+        }
+    }
+    if k == arena_ast.EK_PROJ { return ac_find(ctx, env, nc, arena_ast.NONE_ID, known, seen); }
+    if k != arena_ast.EK_APP { return Option.None; }
+    let mut op: u32 = arena_ast.NONE_ID;
+    let mut which: usize = 0usize;
+    if arena_ast.ex_loose_bvar_range(env, e) == 0u32 {
+        match as_binary(env, e) {
+            Option.Some((o, _, _)) => {
+                match ac_op(ctx, env, o, known) {
+                    Option.Some(i) => {
+                        op = o;
+                        which = i;
+                    }
+                    Option.None => {}
+                }
+            }
+            Option.None => {}
+        }
+    }
+    if op == arena_ast.NONE_ID || op != parent {
+        if unify_elab.u32_vec_contains(seen.as_slice(), e) { return Option.None; }
+        seen.push(e);
+    }
+    if op != arena_ast.NONE_ID {
+        let l: u32 = arena_ast.node(env, na).b;
+        match ac_find(ctx, env, l, op, known, seen) {
+            Option.Some(r) => { return Option.Some(r); }
+            Option.None => {}
+        }
+        match ac_find(ctx, env, nb, op, known, seen) {
+            Option.Some(r) => { return Option.Some(r); }
+            Option.None => {}
+        }
+        if op == parent { return Option.None; }
+        let a = AcOp.{ op: op, ty: known[which].ty, lv: known[which].lv, assoc: known[which].assoc, comm: known[which].comm, idem: known[which].idem };
+        let (to, pf) = ac_sorted(ctx, env, &a, e)?;
+        return Option.Some((e, to, pf));
+    }
+    match ac_find(ctx, env, na, arena_ast.NONE_ID, known, seen) {
+        Option.Some(r) => { return Option.Some(r); }
+        Option.None => {}
+    }
+    return ac_find(ctx, env, nb, arena_ast.NONE_ID, known, seen);
+}
+
+fn tac_ac_rfl(ts: &mut TacState, ctx: &mut unify_elab.ElabCtx, env: &mut arena_ast.Env) -> Result<(), vec.Vec<u8>> {
+    if ts.goals.len() == 0usize { return no_goals_err(); }
+    let mut known = vec.Vec::<AcOp>.new();
+    for _ in 0u32..1000u32 {
+        let old_ty: u32 = place_type(ts, ctx, env, Option.None);
+        let mut seen = vec.Vec::<u32>.new();
+        let hyps = lkernel.clone_u32_vec(ts.goals[0usize].hyps.as_slice());
+        let outer = enter_goal(ctx, env, hyps.as_slice());
+        let hit = ac_find(ctx, env, old_ty, arena_ast.NONE_ID, &mut known, &mut seen);
+        leave_goal(ctx, outer);
+        let Option.Some((old, to, pf)) = hit else { break; };
+        let Option.Some((new_ty, whole)) = rewrite_exact(env, old_ty, old, to, pf) else {
+            return Result.Err(msg_two_terms(env, b"ac_rfl: cannot put ", to, b" in the place of ", old));
+        };
+        match put_type(ts, ctx, env, Option.None, old_ty, new_ty, whole) {
+            Result.Ok(_) => {}
+            Result.Err(m) => { return Result.Err(m); }
+        }
+    }
+    return tac_rfl(ts, ctx, env);
 }
 
 // `match e with | p => tac`: the term with `by tac` in the alternatives. The block starts on a line of
@@ -11331,11 +13137,8 @@ fn tac_congr(ts: &mut TacState, ctx: &mut unify_elab.ElabCtx, env: &mut arena_as
         ts_close_goal(ts, ctx, env, pf);
         return Result.Ok(());
     }
-    if !moved && depth > 0u32 {
-        let mut m = bytes_util.clone_bytes(b"Tactic `congr` failed: Failed to apply congruence to\n  ");
-        arena_ast.ex_append_pp(env, target, &mut m, 9u32);
-        return Result.Err(m);
-    }
+    // Where no congruence fits, Lean leaves the goal and does not fail
+    let _ = moved;
     ts_replace_goal(ts, g.hole_id, pf, slots, goals);
     return Result.Ok(());
 }
@@ -11568,7 +13371,7 @@ rec fn tac_suffices(ts: &mut TacState, ctx: &mut unify_elab.ElabCtx, env: &mut a
     let others = goals_isolate(ts);
     let g: Goal = clone_goal(&ts.goals[0usize]);
     let mut ty: u32 = 0u32;
-    match elab_in_goal(ctx, env, g.hyps.as_slice(), ty_src, arena_ast.NONE_ID) {
+    match elab_type_in_goal(ctx, env, g.hyps.as_slice(), ty_src) {
         Result.Ok(t) => { ty = unify_elab.zonk_expr(ctx, env, t); }
         Result.Err(e) => { return Result.Err(e); }
     }
@@ -12730,7 +14533,7 @@ rec fn exec_single_tac(ts: &mut TacState, ctx: &mut unify_elab.ElabCtx, env: &mu
     if bytes_util.bytes_eq(head, b"skip") { return Result.Ok(()); }
     if bytes_util.bytes_eq(head, b"done") {
         if ts.goals.len() == 0usize { return Result.Ok(()); }
-        return Result.Err(bytes_util.clone_bytes(b"done failed: unsolved goals remain"));
+        return Result.Err(unsolved(ts, ctx, env));
     }
     if bytes_util.bytes_eq(head, b"try") {
         let snap = ts_snapshot(ts, ctx, env);
@@ -12885,6 +14688,22 @@ rec fn exec_single_tac(ts: &mut TacState, ctx: &mut unify_elab.ElabCtx, env: &mu
     if bytes_util.bytes_eq(head, b"symm") { return tac_symm(ts, ctx, env, rest, depth); }
     if bytes_util.bytes_eq(head, b"nomatch") { return tac_nomatch(ts, ctx, env, rest); }
     if bytes_util.bytes_eq(head, b"rename") { return tac_rename(ts, ctx, env, rest); }
+    if bytes_util.bytes_eq(head, b"ac_rfl") { return tac_ac_rfl(ts, ctx, env); }
+    if bytes_util.bytes_eq(head, b"classical") {
+        // `exec_tac_seq` has taken care of the tactics on the next lines
+        let outer: bool = ctx.classical;
+        ctx.classical = true;
+        let r = if rest.len() > 0usize then exec_tac_seq(ts, ctx, env, rest, depth + 1u32) else Result.Ok(());
+        ctx.classical = outer;
+        return r;
+    }
+    if bytes_util.bytes_eq(head, b"set_option") {
+        // The options change limits and messages, not proofs
+        let Option.Some(at) = find_top_kw(rest, b"in") else { return err_bytes(b"set_option: expected `in`"); };
+        let (a, b) = trim_slice(&rest[(at + 2usize)..rest.len()]);
+        let what = laid_out(rest, at + 2usize + a, at + 2usize + b);
+        return if a < b then exec_tac_seq(ts, ctx, env, what.as_slice(), depth + 1u32) else Result.Ok(());
+    }
     if bytes_util.bytes_eq(head, b"eq_refl") || bytes_util.bytes_eq(head, b"apply_rfl") { return tac_rfl(ts, ctx, env); }
     if bytes_util.bytes_eq(head, b"refine'") { return tac_refine(ts, ctx, env, rest); }
     if bytes_util.bytes_eq(head, b"rfl") { return tac_rfl(ts, ctx, env); }
@@ -12932,6 +14751,15 @@ rec fn exec_single_tac(ts: &mut TacState, ctx: &mut unify_elab.ElabCtx, env: &mu
     if bytes_util.bytes_eq(head, b"erw") { return tac_rw(ts, ctx, env, rest, false); }
     if bytes_util.bytes_eq(head, b"simp") { return tac_simp(ts, ctx, env, rest, SIMP_PLAIN); }
     if bytes_util.bytes_eq(head, b"push_cast") { return tac_simp(ts, ctx, env, rest, SIMP_CASTS); }
+    if bytes_util.bytes_eq(head, b"norm_cast0") { return tac_simp(ts, ctx, env, rest, SIMP_NORM); }
+    if bytes_util.bytes_eq(head, b"norm_cast") || bytes_util.bytes_eq(head, b"assumption_mod_cast") {
+        let full: bool = bytes_util.bytes_eq(head, b"norm_cast");
+        let mut text = bytes_util.clone_bytes(b"norm_cast0 ");
+        text.extend_from_slice(rest);
+        text.extend_from_slice(if full then b" <;> try trivial" else b" at * <;> assumption");
+        return exec_tac_seq(ts, ctx, env, text.as_slice(), depth + 1u32);
+    }
+    if bytes_util.bytes_eq(head, b"exact_mod_cast") { return tac_exact_mod_cast(ts, ctx, env, rest); }
     if bytes_util.bytes_eq(head, b"simp_all") { return tac_simp(ts, ctx, env, rest, SIMP_ALL); }
     if bytes_util.bytes_eq(head, b"simpa") { return tac_simp(ts, ctx, env, rest, SIMP_SIMPA); }
     if bytes_util.bytes_eq(head, b"constructor") { return tac_constructor(ts, ctx, env); }
@@ -13653,12 +15481,6 @@ pub rec fn prove_by_tactic_src(
         init_hyps.push(ctx.local_fvars[i]);
     }
     zonk_hyps(ctx, env, init_hyps.as_slice());
-    for i in 0usize..init_hyps.len() {
-        let at: usize = fvar_index(env, init_hyps[i]);
-        let ty: u32 = env.fvar_types[at];
-        let plain: u32 = beta_all(env, ty);
-        env.fvar_types[at] = plain;
-    }
     // `⟨a, by tac⟩` for `∃ x, p x` asks for `(fun x => p x) a`
     let root_z: u32 = unify_elab.zonk_expr(ctx, env, goal_ty);
     let root_ty: u32 = simp_engine.head_beta(env, root_z);
@@ -13676,7 +15498,7 @@ pub rec fn prove_by_tactic_src(
         Result.Err(e) => { return Result.Err(e); }
     }
     if ts.goals.len() > 0usize {
-        return Result.Err(bytes_util.clone_bytes(b"unsolved goals remaining"));
+        return Result.Err(unsolved(&ts, ctx, env));
     }
     let mut pf: u32 = 0u32;
     match materialize_hole(ctx, env, ts.holes.as_slice(), root_hid) {

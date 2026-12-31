@@ -70,7 +70,7 @@ view struct Infix {
 }
 impl Copy for Infix {}
 
-static INFIX: [Infix; 47] = [
+static INFIX: [Infix; 48] = [
     Infix.{ name: b"Eq", op: b"=", prec: 50u32, left: 51u32, right: 51u32 },
     Infix.{ name: b"Ne", op: b"\xe2\x89\xa0", prec: 50u32, left: 51u32, right: 51u32 },
     Infix.{ name: b"And", op: b"\xe2\x88\xa7", prec: 35u32, left: 36u32, right: 35u32 },
@@ -97,6 +97,7 @@ static INFIX: [Infix; 47] = [
     Infix.{ name: b"HAppend.hAppend", op: b"++", prec: 65u32, left: 65u32, right: 66u32 },
     Infix.{ name: b"HSMul.hSMul", op: b"\xe2\x80\xa2", prec: 73u32, left: 74u32, right: 73u32 },
     Infix.{ name: b"Bool.and", op: b"&&", prec: 35u32, left: 35u32, right: 36u32 },
+    Infix.{ name: b"Bool.xor", op: b"^^", prec: 33u32, left: 33u32, right: 34u32 },
     Infix.{ name: b"Bool.or", op: b"||", prec: 30u32, left: 30u32, right: 31u32 },
     Infix.{ name: b"Dvd.dvd", op: b"\xe2\x88\xa3", prec: 50u32, left: 51u32, right: 51u32 },
     Infix.{ name: b"List.cons", op: b"::", prec: 67u32, left: 68u32, right: 67u32 },
